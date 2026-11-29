@@ -1,0 +1,21 @@
+# Claude Code, installed from npm exactly as a user would.
+FROM ubuntu:22.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates curl git python3 \
+    && curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
+    && apt-get install -y --no-install-recommends nodejs \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN npm install -g @anthropic-ai/claude-code
+
+# A non-root user, because Claude Code REFUSES to run with
+# --dangerously-skip-permissions as root: "cannot be used with root/sudo
+# privileges". Measured — every task failed in 0.6s with that message and the
+# run looked like nine wrong answers.
+RUN useradd --create-home --uid 1000 agent
+USER agent
+
+WORKDIR /work
+ENTRYPOINT ["/bin/bash"]

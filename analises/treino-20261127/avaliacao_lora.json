@@ -1,0 +1,63 @@
+{
+ "total": 120,
+ "acerto_1": 0.058333333333333334,
+ "formato": 0.475,
+ "por_ferramenta": {
+  "Read": {
+   "acertos": 0,
+   "total": 79
+  },
+  "Bash": {
+   "acertos": 5,
+   "total": 39
+  },
+  "Write": {
+   "acertos": 2,
+   "total": 2
+  }
+ },
+ "erros": [
+  {
+   "pergunta": "liste os arquivos .cpp de src/ com contagem de linhas",
+   "esperado": "Bash",
+   "obtido": "Glob"
+  },
+  {
+   "pergunta": "analise esses arquivos",
+   "esperado": "Read",
+   "obtido": "Glob"
+  },
+  {
+   "pergunta": "Resuma em 2 frases o que diz o anexo 0.",
+   "esperado": "Read",
+   "obtido": "Glob"
+  },
+  {
+   "pergunta": "Resuma em 2 frases o que diz o anexo 7.",
+   "esperado": "Read",
+   "obtido": "Glob"
+  },
+  {
+   "pergunta": "analise o diretorio que voce trabalha",
+   "esperado": "Bash",
+   "obtido": "Glob"
+  },
+  {
+   "pergunta": "o que voce pode fazer",
+   "esperado": "Bash",
+   "obtido": "(sem <tool_call>)"
+  },
+  {
+   "pergunta": "em zenodo tem o diretorio gateway winnex explique o seu funcionamento",
+   "esperado": "Bash",
+   "obtido": "Grep"
+  },
+  {
+   "pergunta": "responda apenas: ok",
+   "esperado": "Bash",
+   "obtido": "(sem <tool_call>)"
+  }
+ ],
+ "modelo": "com o adaptador lora",
+ "schema_completo": false
+}

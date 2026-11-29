@@ -1,0 +1,15 @@
+[
+  {
+    "id": "D3b",
+    "nivel": "dificil",
+    "passou": true,
+    "detalhe": "resposta nao contem '899'",
+    "custo": 0.0053,
+    "turnos": 8,
+    "tokens_novos": 14301,
+    "tokens_cache": 23808,
+    "duracao_s": 12.4,
+    "codigo": 0,
+    "prefixo": "a1"
+  }
+]

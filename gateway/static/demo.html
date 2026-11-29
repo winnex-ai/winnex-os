@@ -1,0 +1,1895 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Winnex AI — converse com o motor</title>
+<meta name="description" content="Converse com o Winnex AI: um agente que lê um corpus público e responde citando o arquivo e a linha de cada fato, mostrando a fonte e o tempo de cada resposta.">
+<meta name="robots" content="index, follow">
+<meta name="color-scheme" content="dark light">
+<meta name="theme-color" content="#0a0a0a">
+<link rel="canonical" href="https://demo.winnex.ai/">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Winnex AI — converse com o motor">
+<meta property="og:description" content="Um agente que responde citando arquivo e linha, e mostra de onde tirou cada fato.">
+<meta property="og:url" content="https://demo.winnex.ai/">
+<!-- DOIS ÍCONES, UM POR TEMA. O `media="(prefers-color-scheme: dark)"` sozinho
+     NÃO resolve: ele segue o tema do SISTEMA OPERACIONAL, não o botão de tema
+     desta página. Quem está no Windows claro e escolhe o tema escuro aqui
+     ficaria com o ícone preto numa barra de abas escura — invisível. Por isso
+     os `id` abaixo: `aplicarTema()` reescreve o `href` conforme a escolha. -->
+<link rel="icon" id="faviconEscuro" type="image/x-icon" href="/demo/static/img/favicon_white.ico">
+<link rel="icon" id="faviconClaro"  type="image/x-icon" href="/demo/static/img/favicon.ico">
+
+<!-- O TEMA ANTES DO PRIMEIRO PIXEL. Sem este bloco a página nasce com o CSS
+     padrão (escuro) e só descobre a escolha salva quando o script do fim do
+     <body> roda — quem escolheu "claro" vê um piscar escuro a cada visita,
+     o "flash of wrong theme". Aqui a decisão acontece enquanto o navegador
+     ainda monta o <head>. -->
+<script>
+(function () {
+  var salvo = null;
+  try { salvo = localStorage.getItem("winnex_tema"); } catch (e) { /* bloqueado */ }
+  if (salvo === "claro" || salvo === "escuro") {
+    document.documentElement.setAttribute("data-tema", salvo);
+  }
+})();
+</script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<style>
+:root{
+  --bg:#0a0a0a; --bg-elev:#141412; --bg-sunk:#060605;
+  --text:#f5f3ee; --text-dim:#a8a49b; --text-mute:#6e6a63;
+  --line:rgba(255,255,255,.13); --line-soft:rgba(255,255,255,.07);
+  --accent:#c8ff3d; --accent-dim:rgba(200,255,61,.14);
+  --user:rgba(200,255,61,.07);
+  --mono:'JetBrains Mono',ui-monospace,SFMono-Regular,Menlo,monospace;
+  --sans:'Inter',system-ui,-apple-system,Segoe UI,sans-serif;
+  --r:14px;
+}
+@media (prefers-color-scheme: light){
+  :root{
+    --bg:#faf9f6; --bg-elev:#fff; --bg-sunk:#f1efea;
+    --text:#0f0f0e; --text-dim:#55524c; --text-mute:#8a867e;
+    --line:rgba(0,0,0,.13); --line-soft:rgba(0,0,0,.06);
+    --accent:#2f6b00; --accent-dim:rgba(47,107,0,.08);
+    --user:rgba(47,107,0,.05);
+  }
+}
+*{box-sizing:border-box}
+html,body{height:100%}
+body{
+  margin:0; background:var(--bg); color:var(--text); font-family:var(--sans);
+  font-size:15px; line-height:1.6; -webkit-font-smoothing:antialiased;
+  display:flex; flex-direction:column;
+}
+
+/* ---- cabeçalho -------------------------------------------------------- */
+header{
+  display:flex; align-items:center; gap:14px;
+  padding:14px 20px; border-bottom:1px solid var(--line-soft);
+  background:var(--bg-elev); flex:0 0 auto;
+}
+.wordmark{
+  font-family:var(--mono); font-weight:500; letter-spacing:.18em;
+  font-size:13px; color:var(--accent);
+}
+.wordmark span{color:var(--text-mute); letter-spacing:.05em}
+
+/* ---- marca (logo) ------------------------------------------------------
+   A logo em imagem, nas duas versões. O tema decide qual aparece:
+   no escuro a clara, no claro a escura. Sem fundo, sem moldura — a marca é
+   a marca, e um retângulo em volta dela é ruído. */
+.marca{display:flex; align-items:center; flex:0 0 auto; line-height:0}
+.marca-wm{height:26px; width:auto; display:block}
+.marca-wm--escuro{display:block}      /* tema escuro: a logo clara */
+.marca-wm--claro{display:none}       /* tema claro:  a logo escura */
+
+/* ---- tema -------------------------------------------------------------
+   O botão alterna entre AUTO (segue o sistema), ESCURO e CLARO. Três estados
+   e não dois porque o padrão precisa ser "respeite a minha máquina": quem já
+   escolheu escuro no sistema não quer clicar de novo em cada site. */
+:root[data-tema="claro"]{
+  --bg:#faf9f6; --bg-elev:#fff; --bg-sunk:#f1efea;
+  --text:#0f0f0e; --text-dim:#55524c; --text-mute:#8a867e;
+  --line:rgba(0,0,0,.13); --line-soft:rgba(0,0,0,.06);
+  --accent:#2f6b00; --accent-dim:rgba(47,107,0,.08);
+  --user:rgba(47,107,0,.05);
+}
+:root[data-tema="escuro"]{
+  --bg:#0a0a0a; --bg-elev:#141412; --bg-sunk:#060605;
+  --text:#f5f3ee; --text-dim:#a8a49b; --text-mute:#6e6a63;
+  --line:rgba(255,255,255,.13); --line-soft:rgba(255,255,255,.07);
+  --accent:#c8ff3d; --accent-dim:rgba(200,255,61,.14);
+  --user:rgba(200,255,61,.10);
+}
+/* O `data-tema` VENCE a media query. Sem esta regra, uma escolha manual de
+   "escuro" num sistema claro seria sobrescrita pelo bloco `prefers-color-
+   scheme` logo abaixo — que é o defeito clássico de tema com três estados. */
+:root[data-tema="claro"] .marca-wm--escuro,
+:root[data-tema="claro"] .marca-wm--claro{display:none}
+:root[data-tema="claro"] .marca-wm--claro{display:block}
+:root[data-tema="escuro"] .marca-wm--claro{display:none}
+:root[data-tema="escuro"] .marca-wm--escuro{display:block}
+@media (prefers-color-scheme: light){
+  :root:not([data-tema="escuro"]) .marca-wm--escuro{display:none}
+  :root:not([data-tema="escuro"]) .marca-wm--claro{display:block}
+}
+
+.tema{
+  background:none; border:1px solid var(--line-soft); border-radius:9px;
+  color:var(--text-dim); cursor:pointer; padding:5px 9px; font-size:12px;
+  font-family:var(--sans); display:inline-flex; align-items:center; gap:5px;
+  flex:0 0 auto; transition:color .12s, border-color .12s;
+}
+.tema:hover{color:var(--accent); border-color:var(--accent)}
+.tema .icone{font-size:13px; line-height:1}
+.tema .rotulo{font-size:11px; letter-spacing:.02em}
+.tagline{font-size:12.5px; color:var(--text-dim); margin-left:auto; text-align:right}
+@media (max-width:640px){ .tagline{display:none} }
+
+/* ---- conversa --------------------------------------------------------- */
+main{flex:1 1 auto; overflow-y:auto; scroll-behavior:smooth}
+.thread{max-width:820px; margin:0 auto; padding:28px 20px 12px}
+
+.turn{display:flex; flex-direction:column; gap:8px; margin-bottom:26px}
+.turn.user{align-items:flex-end}
+
+.bubble{
+  max-width:88%; padding:12px 16px; border-radius:var(--r);
+  border:1px solid var(--line-soft); background:var(--bg-elev);
+  white-space:pre-wrap; word-wrap:break-word; overflow-wrap:anywhere;
+}
+.turn.user .bubble{
+  background:var(--user); border-color:var(--line-soft);
+  border-bottom-right-radius:4px;
+}
+.turn.bot .bubble{border-bottom-left-radius:4px}
+
+.bubble p{margin:0 0 .7em}
+.bubble p:last-child{margin-bottom:0}
+.bubble h3,.bubble h2,.bubble strong{color:var(--text)}
+.bubble code{
+  font-family:var(--mono); font-size:.86em; padding:.12em .38em;
+  background:var(--bg-sunk); border:1px solid var(--line-soft); border-radius:5px;
+}
+.bubble ul,.bubble ol{margin:.4em 0 .8em; padding-left:1.3em}
+.bubble li{margin:.2em 0}
+.bubble a{color:var(--accent)}
+
+/* ── AS AÇÕES DE UM TURNO ────────────────────────────────────────────────
+   A barra nasce invisível e aparece no hover do turno OU quando o foco do
+   teclado entra nela. `opacity` e não `display:none`: os botões precisam
+   continuar focáveis, senão as ações existiriam só para quem usa mouse. */
+.turn{position:relative}
+.acoes-turno{
+  display:flex; gap:2px; margin-top:6px;
+  opacity:0; transition:opacity .12s ease;
+  /* A ALTURA É RESERVADA. Sem isto, o texto do turno sobe alguns pixels no
+     hover — e a conversa inteira treme a cada passagem do ponteiro. */
+  min-height:22px;
+}
+.turn:hover .acoes-turno,
+.turn:focus-within .acoes-turno{opacity:1}
+/* Toque não tem hover: num aparelho sem ponteiro a barra fica sempre
+   visível, porque não há gesto que a revele. */
+@media (hover:none){ .acoes-turno{opacity:1} }
+.turn.user .acoes-turno{justify-content:flex-end}
+.acao-turno{
+  /* QUADRADO, porque agora carrega um ícone e não uma palavra. O padding
+     assimétrico de antes existia para acomodar texto; um alvo de 24×24 com
+     o SVG centralizado é o mesmo em qualquer botão. */
+  display:inline-flex; align-items:center; justify-content:center;
+  width:24px; height:22px;
+  background:none; border:0; cursor:pointer;
+  color:var(--text-mute); font-family:var(--sans); font-size:10.5px;
+  padding:0; border-radius:5px; letter-spacing:.02em;
+  transition:color .1s ease, background .1s ease;
+}
+.acao-turno svg{display:block}
+.acao-turno:hover{color:var(--text); background:var(--bg-sunk)}
+.acao-turno:focus-visible{outline:2px solid var(--accent); outline-offset:1px}
+/* `copiado` fica verde por um instante: é a única confirmação que o gesto
+   tem, e um botão que copia em silêncio deixa a dúvida. */
+.acao-turno.feito{color:#4a9e7e}
+/* `excluir` no vermelho do `tirar` do painel: mesma família de ação. */
+.acao-turno:last-child:hover{color:#d98a8a}
+
+/* ── A EDIÇÃO DA PERGUNTA, NO LUGAR DA BOLHA ────────────────────────────── */
+.edicao{display:flex; flex-direction:column; gap:6px; width:100%}
+.edicao-campo{
+  width:100%; box-sizing:border-box; resize:vertical;
+  background:var(--bg-elev); color:var(--text);
+  border:1px solid var(--accent); border-radius:9px;
+  padding:10px 12px; font:inherit; font-size:14.5px; line-height:1.45;
+  outline:none;
+}
+.edicao-acoes{display:flex; gap:6px; justify-content:flex-end}
+.edicao-acoes button{
+  font-size:11px; padding:5px 11px; border-radius:6px; cursor:pointer;
+  border:1px solid var(--line); background:none; color:var(--text-dim);
+  font-family:var(--sans);
+}
+.edicao-acoes .edicao-salvar{
+  background:var(--accent-dim); color:var(--text); border-color:var(--accent);
+}
+.edicao-acoes .edicao-salvar:disabled{opacity:.5; cursor:default}
+.edicao-acoes button:hover:not(:disabled){border-color:var(--accent); color:var(--text)}
+
+/* o rodapé de cada resposta: ferramenta, tempo, turnos */
+.meta{
+  display:flex; flex-wrap:wrap; gap:14px; align-items:center;
+  font-family:var(--mono); font-size:11px; color:var(--text-mute);
+  letter-spacing:.02em;
+}
+.meta b{color:var(--text-dim); font-weight:500}
+.meta .tool{
+  border:1px solid var(--line-soft); border-radius:999px;
+  padding:1px 8px; color:var(--text-dim);
+}
+
+/* trabalho em andamento */
+.working{display:flex; gap:9px; align-items:center; color:var(--text-mute); font-size:13px}
+.dots span{
+  display:inline-block; width:5px; height:5px; border-radius:50%;
+  background:var(--accent); margin-right:3px; animation:pulse 1.2s infinite;
+}
+.dots span:nth-child(2){animation-delay:.18s}
+.dots span:nth-child(3){animation-delay:.36s}
+@keyframes pulse{0%,60%,100%{opacity:.25}30%{opacity:1}}
+
+/* A ÁRVORE DO QUE FOI ESCRITO, DURANTE O TRABALHO.
+   Monoespaçada de propósito: é caminho de arquivo, e alinhamento vertical é o
+   que deixa a pasta e o conteúdo legíveis de relance. */
+.arquivos-escritos{margin-top:8px; font-family:var(--mono); font-size:12px}
+.arquivos-titulo{color:var(--text-mute); margin-bottom:4px; font-size:11px;
+  text-transform:uppercase; letter-spacing:.06em}
+.arquivos-pasta{color:var(--text-dim); margin-top:6px}
+.arquivos-lista{list-style:none; margin:2px 0 0 14px; padding:0}
+.arquivos-lista li{color:var(--text-mute); padding:1px 0}
+.arquivos-lista li.novo{color:var(--text-dim)}
+.arquivo-bytes{color:var(--text-mute); margin-left:8px; opacity:.7}
+
+/* O RESUMO FINAL. Fica no fim do turno, depois da resposta, e é o que o
+   visitante lê quando quer saber "o que eu tenho agora". */
+.resumo{
+  margin-top:12px; border:1px solid var(--line-soft); border-radius:10px;
+  padding:12px 14px; font-family:var(--mono); font-size:12px;
+}
+.resumo-titulo{color:var(--text-dim); font-weight:600; margin-bottom:6px}
+.resumo-pasta{color:var(--text-mute); margin-top:8px; font-size:11px}
+.resumo-lista{list-style:none; margin:3px 0 0 0; padding:0}
+.resumo-lista li{display:flex; justify-content:space-between; gap:12px;
+  color:var(--text-dim); padding:1px 0}
+.resumo-nome{overflow-wrap:anywhere}
+.resumo-bytes{color:var(--text-mute); flex:0 0 auto}
+.resumo-como{color:var(--text-mute); margin-top:10px; font-size:11px;
+  text-transform:uppercase; letter-spacing:.06em}
+.resumo-cmd{color:var(--accent) !important}
+.resumo-rodape{color:var(--text-mute); margin-top:10px; font-size:11px;
+  border-top:1px solid var(--line-soft); padding-top:6px}
+
+.error{
+  border:1px solid rgba(255,90,90,.4); background:rgba(255,90,90,.07);
+  color:#ff9d9d; padding:10px 14px; border-radius:10px; font-size:13.5px;
+}
+
+/* ---- abertura --------------------------------------------------------- */
+.welcome{max-width:820px; margin:0 auto; padding:48px 20px 20px}
+.welcome h1{
+  font-size:clamp(22px,4vw,30px); line-height:1.25; margin:0 0 12px;
+  font-weight:600; letter-spacing:-.02em;
+}
+.welcome h1 em{font-style:normal; color:var(--accent)}
+.welcome p{color:var(--text-dim); margin:0 0 22px; max-width:62ch}
+.chips{display:flex; flex-wrap:wrap; gap:9px}
+.chip{
+  border:1px solid var(--line); background:transparent; color:var(--text-dim);
+  border-radius:999px; padding:7px 14px; font-size:13px; cursor:pointer;
+  font-family:inherit; transition:.15s;
+}
+.chip:hover{border-color:var(--accent); color:var(--text); background:var(--accent-dim)}
+
+/* ---- entrada ---------------------------------------------------------- */
+footer{flex:0 0 auto; border-top:1px solid var(--line-soft); background:var(--bg-elev)}
+.composer{max-width:820px; margin:0 auto; padding:14px 20px 16px}
+.field{
+  display:flex; gap:10px; align-items:flex-end;
+  border:1px solid var(--line); border-radius:var(--r); background:var(--bg);
+  padding:8px 8px 8px 14px; transition:border-color .15s;
+}
+.field:focus-within{border-color:var(--accent)}
+textarea{
+  flex:1; resize:none; border:0; background:transparent; color:var(--text);
+  font-family:inherit; font-size:15px; line-height:1.5; padding:8px 0;
+  max-height:160px; outline:none;
+}
+textarea::placeholder{color:var(--text-mute)}
+.send{
+  border:0; border-radius:9px; background:var(--accent); color:#0a0a0a;
+  font-weight:600; font-size:14px; padding:10px 18px; cursor:pointer;
+  font-family:inherit; transition:.15s; white-space:nowrap;
+}
+.send:disabled{opacity:.45; cursor:default}
+/* O MICROFONE. Discreto quando parado, vermelho enquanto grava: o estado
+   precisa ser visível sem texto — quem está falando não lê um rodapé. */
+.mic{
+  border:1px solid var(--line); border-radius:9px; background:transparent;
+  color:var(--text-dim); cursor:pointer; padding:10px 12px; display:flex;
+  align-items:center; justify-content:center; transition:.15s;
+}
+.mic:hover{color:var(--accent); border-color:var(--accent)}
+.mic[hidden]{display:none}
+.mic.gravando{
+  color:#fff; background:#c0392b; border-color:#c0392b;
+  animation:pulsar .9s ease-in-out infinite;
+}
+@keyframes pulsar{0%,100%{opacity:1}50%{opacity:.55}}
+.mic.ocupado{opacity:.5; cursor:default}
+/* O ALTO-FALANTE, no rodapé de cada resposta. */
+.falar{
+  border:0; background:transparent; color:var(--text-mute); cursor:pointer;
+  padding:0; margin-left:6px; font-size:inherit; line-height:1;
+}
+.falar:hover{color:var(--accent)}
+.falar[disabled]{opacity:.4; cursor:default}
+.hintline{
+  display:flex; justify-content:space-between; gap:12px;
+  font-size:11.5px; color:var(--text-mute); margin-top:9px;
+  font-family:var(--mono);
+}
+.hintline a{color:var(--text-dim)}
+@media (max-width:520px){ .hintline span:last-child{display:none} }
+
+.sr{position:absolute; width:1px; height:1px; overflow:hidden; clip:rect(0 0 0 0)}
+
+/* ---- a porta ---------------------------------------------------------- */
+/* O atributo `hidden` do HTML tem a MENOR prioridade possível: qualquer
+   `display` no CSS o anula. Medido em 2026-11-15 — `.porta{display:flex}`
+   fazia a tela de login continuar aparecendo depois de autenticado, e o
+   visitante via o formulário em cima do chat. Esta regra devolve ao
+   `hidden` o poder de esconder. */
+[hidden]{display:none !important}
+
+.conta{display:flex; align-items:center; gap:12px; margin-left:auto}
+.led{
+  font-family:var(--mono); font-size:11.5px; letter-spacing:.08em;
+  color:var(--accent); border:1px solid var(--line-soft);
+  padding:3px 9px; border-radius:999px;
+}
+.link{
+  background:none; border:0; color:var(--text-dim); font:inherit;
+  font-size:13px; cursor:pointer; text-decoration:underline;
+  text-underline-offset:3px; padding:0;
+}
+.link:hover{color:var(--accent)}
+
+.porta{
+  flex:1 1 auto; display:flex; align-items:center; justify-content:center;
+  padding:32px 20px;
+}
+.porta-caixa{
+  width:100%; max-width:400px; background:var(--bg-elev);
+  border:1px solid var(--line-soft); border-radius:18px; padding:28px 26px;
+}
+.porta-caixa h2{margin:0 0 8px; font-size:20px; letter-spacing:-.01em}
+.porta-sub{color:var(--text-dim); font-size:13.5px; margin:0 0 20px}
+.campo{display:block; margin-bottom:14px}
+.campo span{
+  display:block; font-size:12px; color:var(--text-dim); margin-bottom:6px;
+  font-family:var(--mono); letter-spacing:.03em;
+}
+.campo input{
+  width:100%; padding:11px 13px; border-radius:10px;
+  border:1px solid var(--line); background:var(--bg); color:var(--text);
+  font:inherit; font-size:14.5px; outline:none;
+}
+.campo input:focus{border-color:var(--accent)}
+.porta-enviar{width:100%; margin-top:6px}
+.porta-erro{
+  border:1px solid rgba(255,90,90,.4); background:rgba(255,90,90,.07);
+  color:#ff9d9d; padding:9px 12px; border-radius:9px; font-size:13px;
+  margin-bottom:12px;
+}
+.porta-troca{margin:16px 0 0; text-align:center; font-size:13px}
+.porta-nota{
+  margin:18px 0 0; padding-top:16px; border-top:1px solid var(--line-soft);
+  font-size:12px; color:var(--text-mute); line-height:1.5;
+}
+
+/* ---- confirmação pendente --------------------------------------------- */
+.saudacao{font-size:13.5px; color:var(--text-dim)}
+.aviso-confirmar{
+  max-width:520px; margin:44px auto; padding:24px 26px;
+  background:var(--bg-elev); border:1px solid var(--line);
+  border-radius:16px; text-align:center;
+}
+.aviso-confirmar h2{margin:0 0 10px; font-size:19px}
+.aviso-confirmar p{color:var(--text-dim); font-size:14px; margin:0 0 12px}
+.aviso-confirmar .aviso-nota{font-size:12.5px; color:var(--text-mute)}
+.aviso-confirmar b{color:var(--text)}
+.link-manual{
+  margin:16px 0 0; padding:14px; border-radius:10px;
+  background:var(--accent-dim); border:1px solid rgba(200,255,61,.3);
+}
+.link-manual a{
+  color:var(--accent); font-weight:600; font-size:14px;
+  text-decoration:underline; text-underline-offset:3px;
+}
+</style>
+</head>
+<body>
+
+<header>
+  <!-- AS DUAS VERSÕES DA MARCA, e o CSS mostra uma.
+       Os arquivos são os do próprio site, e não há cópia nem versão
+       derivada. O prefixo `/demo/` é deliberado: o nginx do VPS só proxia
+       `/demo` e `/health`, então `/assets/...` morria no nginx com 404 e a
+       marca aparecia quebrada. Servindo por dentro do que já está proxiado,
+       funciona sem precisar mexer no VPS.
+       A clara (`logo-white.webp`) é para o tema escuro; a escura
+       (`logo-black.webp`) para o claro. -->
+  <a class="marca" href="/demo" aria-label="Winnex AI">
+    <img class="marca-wm marca-wm--escuro" src="/demo/assets/site/img/logo-white.webp"
+         alt="Winnex AI" width="133" height="26">
+    <img class="marca-wm marca-wm--claro" src="/demo/assets/site/img/logo-black.webp"
+         alt="Winnex AI" width="125" height="23">
+  </a>
+  <div class="tagline">Infraestrutura de IA para empresas</div>
+  <button class="tema" id="tema" type="button" title="Tema: automático">
+    <span class="icone" id="temaIcone">◐</span>
+    <span class="rotulo" id="temaRotulo">automático</span>
+  </button>
+  <div class="conta" id="contaBox" hidden>
+    <span class="saudacao" id="saudacao"></span>
+    <span class="led" id="ledBox" title="Código da sua conta"></span>
+    <button class="link" id="sair" type="button">Sair</button>
+  </div>
+</header>
+
+<!-- A porta. Só entra quem se cadastra: a tela fica aqui, e o conteúdo da
+     conversa é mascarado atrás dela. O que protege de verdade não é esta
+     camada — é a API, que recusa qualquer pergunta sem sessão válida. Esta
+     tela existe para que o visitante não veja uma caixa de chat que não
+     funciona. -->
+<section class="porta" id="porta">
+  <div class="porta-caixa">
+    <h2 id="portaTitulo">Entre para conversar</h2>
+    <p class="porta-sub" id="portaSub">
+      O motor responde citando arquivo e linha, e cada resposta custa modelo.
+      Por isso a demo é para quem tem conta: crie a sua em segundos, sem
+      confirmação por e-mail.
+    </p>
+    <form id="formAuth" autocomplete="on">
+      <label class="campo">
+        <span>E-mail</span>
+        <input type="email" id="authEmail" required autocomplete="email"
+               placeholder="voce@empresa.com">
+      </label>
+      <label class="campo">
+        <span>Senha</span>
+        <input type="password" id="authSenha" required minlength="8"
+               autocomplete="current-password" placeholder="pelo menos 8 caracteres">
+      </label>
+      <div class="porta-erro" id="authErro" hidden></div>
+      <button class="send porta-enviar" id="authEnviar" type="submit">Entrar</button>
+    </form>
+    <p class="porta-troca">
+      <button class="link" id="trocarModo" type="button">Não tenho conta — criar agora</button>
+    </p>
+  </div>
+</section>
+
+<main id="scroll" hidden>
+  <!-- O e-mail ainda não foi confirmado. O chat fica bloqueado até o clique
+       no link, porque a confirmação é o que prova que o endereço existe — e
+       é para esse endereço que uma conta paga seria vendida. -->
+  <div class="aviso-confirmar" id="avisoConfirmar" hidden>
+    <h2>Confirme seu e-mail</h2>
+    <p id="avisoTexto"></p>
+    <p class="aviso-nota">
+      Enviamos um link para o endereço acima. Clique nele para liberar o chat.
+      Se não chegou, verifique o spam ou peça outro.
+    </p>
+    <button class="send" id="reenviar" type="button">Reenviar o link</button>
+    <p class="link-manual" id="linkManual" hidden></p>
+    <div class="porta-erro" id="reenvioErro" hidden></div>
+  </div>
+  <div class="welcome" id="welcome">
+    <h1>Pergunte à stack. <em>Veja a prova.</em></h1>
+    <p>
+      Isto não é uma caixa de chat com um texto por trás: é o motor
+      <b>Winnex AI</b> lendo um corpus público e respondendo.
+      Cada fato vem com o arquivo e a linha de onde saiu, e cada resposta
+      mostra quanto demorou. O que o corpus não responde, ele diz que não
+      responde.
+    </p>
+    <div class="chips" id="chips">
+      <button class="chip">O que é o Winnex AI?</button>
+      <button class="chip">Como a trilha de auditoria é garantida?</button>
+      <button class="chip">Que números foram medidos e contra o quê?</button>
+      <button class="chip">Onde o agente roda: container, máquina ou remoto?</button>
+    </div>
+  </div>
+  <div class="thread" id="thread"></div>
+</main>
+
+<footer id="rodape" hidden>
+  <div class="composer">
+    <form class="field" id="form">
+      <label class="sr" for="input">Sua pergunta</label>
+      <textarea id="input" rows="1" placeholder="Escreva sua pergunta…" autocomplete="off"></textarea>
+      <!-- O MICROFONE: grava, transcreve e PÕE O TEXTO NO CAMPO.
+           Não envia sozinho: o visitante lê e corrige antes. Medido, o ASR
+           erra nomes próprios ("Winnex" -> "Winx"), e uma pergunta errada
+           enviada por engano custa mais que um clique extra. -->
+      <button class="mic" id="mic" type="button" title="falar a pergunta"
+              aria-label="falar a pergunta">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none"
+             stroke="currentColor" stroke-width="2" stroke-linecap="round">
+          <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z"/>
+          <path d="M19 10v2a7 7 0 0 1-14 0v-2"/><path d="M12 19v3"/>
+        </svg>
+      </button>
+      <button class="send" id="send" type="submit">Enviar</button>
+    </form>
+    <div class="hintline">
+      <span id="hint">Ele trabalha no seu espaço e mostra cada arquivo que cria</span>
+      <span>Enter envia · Shift+Enter quebra linha</span>
+    </div>
+  </div>
+</footer>
+
+<script>
+// ---------------------------------------------------------------------------
+// O endpoint
+//
+// A API mora em outro host (api.winnex.ai) e a página em demo.winnex.ai:
+// origens diferentes, então cada requisição é cross-origin e o servidor
+// responde com CORS. A constante é sobrescrevível para que a mesma página
+// funcione num host de teste sem editar o arquivo.
+//
+// POR QUE POLLING, E NÃO STREAMING
+// --------------------------------
+// O motor roda numa máquina que o navegador não alcança: as portas públicas
+// estão fechadas e o Funnel daquele nó não tem a capability (medido
+// 2026-11-15). O site grava a pergunta, um daemon busca por FTPS, roda o
+// motor e grava a resposta. Então a página pergunta de 1,5 em 1,5 segundo até
+// a resposta chegar. É mais lento que um stream e é a única forma que
+// funciona sem expor nada.
+// ---------------------------------------------------------------------------
+const API = window.WNNEX_DEMO_API || "https://api.winnex.ai/ask.php";
+const AUTH = window.WNNEX_DEMO_AUTH || "https://api.winnex.ai/auth.php";
+const CHAVE_TOKEN = "winnex_demo_token";
+const POLL_MS = 1500;
+const GIVE_UP_MS = 180000;
+const MAX_HISTORY = 6;          // o servidor corta em 6 também; aqui é economia de banda
+const HISTORY_ANSWER_CHARS = 1500;
+
+// ───────────────────────────────────────────────────────────────────────────
+// VOZ — as duas rotas ficam no gateway (`/demo/voz/*`) e exigem a sessão do
+// cookie, que o `fetch` manda sozinho com `credentials: "same-origin"`.
+//
+// O ÁUDIO NÃO É GERADO NO NAVEGADOR. O `speechSynthesis` do sistema existe e é
+// gratuito, mas soa diferente em cada máquina — a voz do produto seria outra
+// para cada visitante. A voz vem do servidor para ser a mesma para todos.
+// ───────────────────────────────────────────────────────────────────────────
+let umAudioSo = null;
+
+async function ouvirResposta(botao) {
+  const texto = botao.dataset.falar || "";
+  if (!texto) return;
+  if (umAudioSo) { umAudioSo.pause(); umAudioSo = null; }
+  botao.disabled = true;
+  botao.textContent = "· gerando";
+  try {
+    const r = await fetch("/demo/voz/falar", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      credentials: "same-origin",
+      body: JSON.stringify({ texto }),
+    });
+    if (!r.ok) {
+      let motivo = "não foi possível gerar a voz";
+      try { motivo = (await r.json()).detail || motivo; } catch (e) {}
+      // ── O MOTIVO VAI PARA A TELA, NÃO SÓ PARA O TOOLTIP (§144.7) ─────
+      //
+      // MEDIDO 2026-11-29: com o TTS fora do ar, esta rota responde 503 com
+      // `detail = "A síntese de voz não está disponível agora"`. O código
+      // punha esse texto em `botao.title` — o tooltip que só aparece com o
+      // mouse parado em cima — e voltava o rótulo para "· ouvir".
+      //
+      // Para o visitante, o botão piscava e não fazia nada. A informação
+      // existia, viajava no JSON, e morria no último metro: o mesmo defeito
+      // do §84.2 e do §137.2, onde o sistema sabe, responde, e a tela não
+      // conta.
+      //
+      // Agora o rótulo passa a ser o motivo (truncado, porque cabe em ~18
+      // caracteres no botão) e o `title` guarda a frase inteira.
+      botao.title = motivo;
+      const curto = motivo.length > 22 ? motivo.slice(0, 21).trimEnd() + "…" : motivo;
+      botao.textContent = "· " + curto;
+      return;
+    }
+    const blob = await r.blob();
+    const url = URL.createObjectURL(blob);
+    umAudioSo = new Audio(url);
+    umAudioSo.onended = function () {
+      URL.revokeObjectURL(url);
+      umAudioSo = null;
+      botao.textContent = "· ouvir";
+    };
+    await umAudioSo.play();
+    botao.textContent = "· tocando";
+  } catch (e) {
+    botao.textContent = "· ouvir";
+    botao.title = "falha ao tocar o áudio";
+  } finally {
+    botao.disabled = false;
+  }
+}
+
+// O MICROFONE: grava, transcreve e PÕE O TEXTO NO CAMPO.
+//
+// Não envia sozinho. Medido em 2026-11-22: o reconhecedor erra nomes próprios
+// ("Winnex" -> "Winx"), e uma pergunta enviada com o nome errado custa mais
+// que o clique de revisar.
+(function ligarMicrofone() {
+  const botao = document.getElementById("mic");
+  if (!botao) return;
+  // SEM `MediaRecorder` ou SEM `getUserMedia` o botão NÃO APARECE. Um botão
+  // que existe e não faz nada é pior que um botão ausente: o visitante
+  // conclui que o microfone está quebrado.
+  //
+  // ── E O VISITANTE FICA SABENDO POR QUÊ (§145) ────────────────────────
+  //
+  // MEDIDO 2026-11-29: o demo é servido em `http://174.138.179.218/demo`.
+  // `getUserMedia` só existe em contexto seguro — HTTPS ou localhost —, então
+  // em HTTP puro o navegador não expõe `navigator.mediaDevices`, e o botão
+  // **desaparecia sem uma palavra**. O usuário relatou "o botão de áudio não
+  // está visível", e a causa estava a três camadas de distância do sintoma:
+  // esquema de URL, não código do botão.
+  //
+  // Sumir em silêncio é a mesma classe do §84.2: o sistema sabe, e não conta.
+  // Aqui ele passa a contar, na linha de dica que já existe na página.
+  // O botão continua oculto — um botão que não pode funcionar é pior que
+  // nenhum —, mas a razão fica escrita.
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia ||
+      typeof MediaRecorder === "undefined") {
+    botao.hidden = true;
+    const dica = document.getElementById("hint");
+    if (dica) {
+      dica.textContent = (window.isSecureContext === false
+        ? "o microfone exige https — abra por https://demo.winnex.ai e ele aparece"
+        : "este navegador não expõe o microfone para a página");
+    }
+    return;
+  }
+
+  let gravador = null;
+  let pedacos = [];
+  let fluxo = null;
+
+  async function comecar() {
+    try {
+      fluxo = await navigator.mediaDevices.getUserMedia({ audio: true });
+    } catch (e) {
+      botao.title = "o navegador não deu acesso ao microfone";
+      return;
+    }
+    pedacos = [];
+    gravador = new MediaRecorder(fluxo);
+    gravador.ondataavailable = function (ev) {
+      if (ev.data && ev.data.size) pedacos.push(ev.data);
+    };
+    gravador.onstop = enviar;
+    gravador.start();
+    botao.classList.add("gravando");
+    botao.title = "gravando — clique para parar";
+  }
+
+  function parar() {
+    if (!gravador || gravador.state === "inactive") return;
+    gravador.stop();
+    botao.classList.remove("gravando");
+    botao.classList.add("ocupado");
+    botao.title = "transcrevendo…";
+  }
+
+  async function enviar() {
+    // O FORMATO É O QUE O NAVEGADOR PRODUZ (webm/opus no Chrome, ogg no
+    // Firefox). O servidor decodifica pelo conteúdo, não pela extensão.
+    const tipo = (gravador && gravador.mimeType) || "audio/webm";
+    const extensao = tipo.indexOf("ogg") >= 0 ? "ogg" : "webm";
+    const blob = new Blob(pedacos, { type: tipo });
+    if (!blob.size) { restaurar(); return; }
+
+    const dados = new FormData();
+    dados.append("audio", blob, "pergunta." + extensao);
+    try {
+      const r = await fetch("/demo/voz/transcrever", {
+        method: "POST", body: dados, credentials: "same-origin" });
+      if (!r.ok) {
+        let motivo = "não foi possível transcrever";
+        try { motivo = (await r.json()).detail || motivo; } catch (e) {}
+        hint.textContent = motivo;
+        return;
+      }
+      const d = await r.json();
+      const texto = (d.texto || "").trim();
+      if (!texto) {
+        hint.textContent = "não entendi o áudio — tente de novo mais perto do microfone";
+        return;
+      }
+      // O TEXTO ENTRA NO CAMPO, e o cursor vai para o fim: o visitante corrige
+      // o que quiser antes de enviar.
+      input.value = (input.value ? input.value.trim() + " " : "") + texto;
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      input.focus();
+      input.setSelectionRange(input.value.length, input.value.length);
+      hint.textContent = "transcrito · confira antes de enviar";
+    } catch (e) {
+      hint.textContent = "falha de rede ao transcrever";
+    } finally {
+      restaurar();
+    }
+  }
+
+  function restaurar() {
+    botao.classList.remove("gravando", "ocupado");
+    botao.title = "falar a pergunta";
+    if (fluxo) {
+      fluxo.getTracks().forEach(function (t) { t.stop(); });
+      fluxo = null;
+    }
+    gravador = null;
+  }
+
+  botao.onclick = function () {
+    if (botao.classList.contains("ocupado")) return;
+    if (gravador && gravador.state === "recording") parar();
+    else comecar();
+  };
+})();
+
+const thread = document.getElementById("thread");
+const welcome = document.getElementById("welcome");
+const main = document.getElementById("scroll");
+const form = document.getElementById("form");
+const input = document.getElementById("input");
+const send = document.getElementById("send");
+const hint = document.getElementById("hint");
+const chips = document.getElementById("chips");
+const rodape = document.getElementById("rodape");
+const porta = document.getElementById("porta");
+const formAuth = document.getElementById("formAuth");
+const authEmail = document.getElementById("authEmail");
+const authSenha = document.getElementById("authSenha");
+const authErro = document.getElementById("authErro");
+const authEnviar = document.getElementById("authEnviar");
+const portaTitulo = document.getElementById("portaTitulo");
+const portaSub = document.getElementById("portaSub");
+const trocarModo = document.getElementById("trocarModo");
+const contaBox = document.getElementById("contaBox");
+const ledBox = document.getElementById("ledBox");
+const sair = document.getElementById("sair");
+const saudacao = document.getElementById("saudacao");
+const avisoConfirmar = document.getElementById("avisoConfirmar");
+const reenviar = document.getElementById("reenviar");
+const reenvioErro = document.getElementById("reenvioErro");
+
+// ---- sessão ---------------------------------------------------------------
+// O token vive em localStorage porque é a única memória que sobrevive a um
+// recarregamento sem servidor de sessão. Ele é um segredo do navegador: quem
+// tem o token usa a cota da conta, então ele não vai para lugar nenhum além
+// do header Authorization desta origem.
+let token = "";
+let modoAuth = "login";
+
+function guardarToken(valor) {
+  token = valor || "";
+  try {
+    if (token) localStorage.setItem(CHAVE_TOKEN, token);
+    else localStorage.removeItem(CHAVE_TOKEN);
+  } catch { /* navegador sem storage: a sessão vale só nesta aba */ }
+}
+
+function lerToken() {
+  try { return localStorage.getItem(CHAVE_TOKEN) || ""; } catch { return ""; }
+}
+
+function mostrarApp(dados) {
+  const led = dados.led || "";
+  const email = dados.email || "";
+  porta.hidden = true;
+  main.hidden = false;
+  rodape.hidden = false;
+  contaBox.hidden = false;
+  ledBox.textContent = led;
+  ledBox.title = "Código da sua conta: " + led;
+
+  // Saudação pelo nome que o e-mail sugere ("maria.silva@..." -> "Maria").
+  // Não é decoração: o visitante precisa ver que entrou na conta certa, e o
+  // LED sozinho é um código que ele não reconhece.
+  const nome = (email.split("@")[0] || "").split(/[._-]/)[0];
+  saudacao.textContent = nome
+    ? "Olá, " + nome.charAt(0).toUpperCase() + nome.slice(1)
+    : "Olá";
+
+  // Chat só depois de confirmar o e-mail. A regra é do servidor — aqui ela
+  // apenas evita oferecer uma caixa de texto que responderia 403.
+  const confirmado = dados.confirmado !== false;
+  avisoConfirmar.hidden = confirmado;
+  welcome.hidden = !confirmado;
+  document.getElementById("form").closest("footer").hidden = !confirmado;
+  if (confirmado) {
+    input.focus();
+  } else {
+    let texto = "Enviamos um link de confirmação para <b>" + email + "</b>.";
+    // O servidor só devolve o link quando o envio NÃO foi por SMTP — ou seja,
+    // quando ele não tem prova de que o e-mail saiu. Mostrar o link aqui é o
+    // que impede o visitante de ficar preso esperando uma mensagem que não
+    // vem; e é honesto, porque o botão continua dizendo "reenviar" para
+    // quando o SMTP estiver configurado.
+    if (dados.link_manual) {
+      texto = "Seu cadastro foi criado. O envio de e-mail ainda não está "
+            + "configurado neste ambiente, então use o link abaixo para "
+            + "confirmar <b>" + email + "</b>:";
+      const caixa = document.getElementById("linkManual");
+      caixa.hidden = false;
+      caixa.innerHTML = "";
+      const a = document.createElement("a");
+      a.href = dados.link_manual;
+      a.textContent = "Confirmar meu e-mail agora";
+      caixa.appendChild(a);
+    } else {
+      document.getElementById("linkManual").hidden = true;
+    }
+    document.getElementById("avisoTexto").innerHTML = texto;
+  }
+}
+
+function mostrarPorta() {
+  porta.hidden = false;
+  main.hidden = true;
+  rodape.hidden = true;
+  contaBox.hidden = true;
+  authSenha.value = "";
+  authEmail.focus();
+}
+
+function definirModo(modo) {
+  modoAuth = modo;
+  const criar = modo === "signup";
+  portaTitulo.textContent = criar ? "Criar conta" : "Entre para conversar";
+  portaSub.textContent = criar
+    ? "Escolha um e-mail e uma senha. A conta é criada na hora — não há confirmação por e-mail, e o que limita o uso é a cota diária, não a verificação."
+    : "O motor responde citando arquivo e linha, e cada resposta custa modelo. Por isso a demo é para quem tem conta.";
+  authEnviar.textContent = criar ? "Criar conta" : "Entrar";
+  authSenha.autocomplete = criar ? "new-password" : "current-password";
+  trocarModo.textContent = criar
+    ? "Já tenho conta — entrar"
+    : "Não tenho conta — criar agora";
+  authErro.hidden = true;
+}
+
+trocarModo.addEventListener("click", () => {
+  definirModo(modoAuth === "login" ? "signup" : "login");
+});
+
+formAuth.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  authErro.hidden = true;
+  authEnviar.disabled = true;
+  authEnviar.textContent = "…";
+  try {
+    const r = await fetch(AUTH, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        action: modoAuth,
+        email: authEmail.value.trim(),
+        password: authSenha.value,
+      }),
+    });
+    const dados = await r.json().catch(() => ({}));
+    if (!r.ok || !dados.token) {
+      throw new Error(dados.erro || ("HTTP " + r.status));
+    }
+    guardarToken(dados.token);
+    authSenha.value = "";
+    mostrarApp(dados);
+  } catch (exception) {
+    authErro.textContent = exception.message;
+    authErro.hidden = false;
+  } finally {
+    authEnviar.disabled = false;
+    authEnviar.textContent = modoAuth === "signup" ? "Criar conta" : "Entrar";
+  }
+});
+
+// Reenvio do link de confirmação. O botão fica desabilitado por 60 s depois
+// do clique: sem isso, um visitante ansioso gera uma enxurrada de e-mails, e
+// a reputação de envio do domínio é o que sofre primeiro.
+reenviar.addEventListener("click", async () => {
+  reenvioErro.hidden = true;
+  reenviar.disabled = true;
+  reenviar.textContent = "Enviando…";
+  try {
+    const r = await fetch(AUTH, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: "Bearer " + token },
+      body: JSON.stringify({ action: "reenviar" }),
+    });
+    const dados = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(dados.erro || ("HTTP " + r.status));
+    reenviar.textContent = "Enviado. Verifique sua caixa.";
+    setTimeout(() => {
+      reenviar.disabled = false;
+      reenviar.textContent = "Reenviar o link";
+    }, 60000);
+  } catch (exception) {
+    reenvioErro.textContent = exception.message;
+    reenvioErro.hidden = false;
+    reenviar.disabled = false;
+    reenviar.textContent = "Reenviar o link";
+  }
+});
+
+sair.addEventListener("click", async () => {  try {
+    await fetch(AUTH, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: "Bearer " + token,
+      },
+      body: JSON.stringify({ action: "logout" }),
+    });
+  } catch { /* sair localmente vale mesmo se a rede falhar */ }
+  guardarToken("");
+  // o histórico da conversa é zerado abaixo, junto com a tela
+  thread.innerHTML = "";
+  historyTurnos.length = 0;
+  welcome.hidden = false;
+  mostrarPorta();
+});
+
+// Ao abrir a página, um token guardado é validado antes de mostrar a caixa de
+// chat: um token expirado que só falhasse na primeira pergunta faria o
+// visitante escrever tudo para receber 401.
+(async function iniciar() {
+  // O link do e-mail chega como demo.winnex.ai/?confirmar=<token>. Ele é
+  // consumido e REMOVIDO da barra de endereço logo em seguida: um token de
+  // confirmação numa URL sobrevive no histórico do navegador, no autocomplete
+  // e em qualquer print de tela que o visitante faça.
+  const parametros = new URLSearchParams(location.search);
+  const confirmacao = parametros.get("confirmar");
+  if (confirmacao) {
+    try {
+      const r = await fetch(AUTH, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ action: "confirmar", token: confirmacao }),
+      });
+      const dados = await r.json().catch(() => ({}));
+      if (r.ok && dados.token) {
+        guardarToken(dados.token);
+      }
+    } catch { /* cai no fluxo normal abaixo */ }
+    parametros.delete("confirmar");
+    const limpa = location.pathname + (parametros.toString() ? "?" + parametros : "");
+    history.replaceState({}, "", limpa);
+  }
+
+  const guardado = lerToken();
+  if (!guardado) {
+    // SEM TOKEN LOCAL NÃO É "DESLOGADO".
+    //
+    // MEDIDO 2026-11-16: o gateway autentica por COOKIE (`winnex_sessao`,
+    // HttpOnly, 7 dias, Path=/demo). O `localStorage` guarda o token da API
+    // PHP, que é outro mecanismo. Quando o gateway é quem serve a página, o
+    // cookie sobrevive a fechar e reabrir o navegador mas o localStorage
+    // continua vazio — e a versão anterior chamava `mostrarPorta()` aqui,
+    // escondendo a conversa de quem estava perfeitamente autenticado.
+    //
+    // O efeito visível era "fechar e abrir perde as seções": as abas estavam
+    // no localStorage o tempo todo, mas a barra fica oculta enquanto `main`
+    // estiver `hidden`, e `main` só saía de `hidden` por este caminho.
+    try {
+      const r = await fetch("/demo/quem", { credentials: "same-origin" });
+      if (r.ok) {
+        const dados = await r.json();
+        mostrarApp({ email: dados.email, led: "", papel: dados.papel });
+        return;
+      }
+    } catch { /* sem cookie e sem rede: cai na porta */ }
+    mostrarPorta();
+    return;
+  }
+  try {
+    // `/demo/quem`, NÃO `/demo/auth?action=whoami`.
+    //
+    // A AÇÃO `whoami` NUNCA EXISTIU. A rota `/demo/auth` aceita apenas
+    // `login`, `signup` e `logout` — o resto cai em "ação desconhecida" (400),
+    // e um GET nela dá 405. O código anterior fazia um GET a
+    // `?action=whoami`, levava **405 Method Not Allowed**, o `catch` logo
+    // abaixo interpretava como sessão expirada e mandava para a porta de
+    // entrada um visitante com sessão válida.
+    //
+    // MEDIDO 2026-11-18, no console do visitante:
+    //     demo/auth?action=whoami:1  Failed to load resource: 405
+    //
+    // O `/demo/quem` é a rota que responde "quem está falando": devolve
+    // `email`, `papel` e `modo` a partir do cookie. É o que o bloco acima já
+    // usa para o caso sem token local, e é a fonte certa aqui também.
+    const r = await fetch("/demo/quem", { credentials: "same-origin" });
+    if (!r.ok) throw new Error("sessão expirada");
+    const dados = await r.json();
+    guardarToken(guardado);
+    mostrarApp(dados);
+  } catch {
+    guardarToken("");
+    mostrarPorta();
+  }
+})();
+
+// ---- tema ---------------------------------------------------------------
+// TRÊS ESTADOS: automático, escuro, claro.
+//
+// O padrão é automático porque a escolha do sistema já é uma escolha — quem
+// usa o computador no escuro não quer clicar em cada site que abre. Os dois
+// estados manuais existem para o caso em que a preferência do sistema não
+// serve: uma sala clara, um projetor, um print de tela.
+//
+// A escolha fica em `localStorage` e é lida ANTES da primeira pintura (o
+// script está no topo do body, não no fim), senão a página aparece clara e
+// pisca para escura — o "flash of wrong theme" que faz a página parecer
+// quebrada.
+const TEMAS = [
+  { nome: "auto",   icone: "◐", rotulo: "automático" },
+  { nome: "escuro", icone: "🌙", rotulo: "escuro" },
+  { nome: "claro",  icone: "☀",  rotulo: "claro" },
+];
+
+function lerTema() {
+  try {
+    const guardado = localStorage.getItem("winnex_tema");
+    if (guardado === "escuro" || guardado === "claro") return guardado;
+  } catch { /* localStorage bloqueado: cai em auto */ }
+  return "auto";
+}
+
+function aplicarTema(nome) {
+  const raiz = document.documentElement;
+  if (nome === "auto") raiz.removeAttribute("data-tema");
+  else raiz.setAttribute("data-tema", nome);
+
+  // Em "auto" quem manda é o sistema; `matchMedia` diz qual é o tema dele.
+  const escuroAgora = nome === "escuro" ||
+    (nome === "auto" && window.matchMedia &&
+     window.matchMedia("(prefers-color-scheme: dark)").matches);
+  const icoEscuro = document.getElementById("faviconEscuro");
+  const icoClaro = document.getElementById("faviconClaro");
+  if (icoEscuro) icoEscuro.rel = escuroAgora ? "icon" : "alternate icon";
+  if (icoClaro) icoClaro.rel = escuroAgora ? "alternate icon" : "icon";
+
+  const atual = TEMAS.find(t => t.nome === nome) || TEMAS[0];
+  const icone = document.getElementById("temaIcone");
+  const rotulo = document.getElementById("temaRotulo");
+  const botao = document.getElementById("tema");
+  if (icone) icone.textContent = atual.icone;
+  if (rotulo) rotulo.textContent = atual.rotulo;
+  if (botao) {
+    botao.title = nome === "auto"
+      ? "Tema automático (segue o sistema) — clique para escolher"
+      : "Tema " + atual.rotulo + " — clique para trocar";
+  }
+}
+
+function instalarTema() {
+  let atual = lerTema();
+  aplicarTema(atual);
+  const botao = document.getElementById("tema");
+  if (!botao) return;
+  botao.addEventListener("click", () => {
+    // O ciclo é auto -> escuro -> claro -> auto: o automático é o começo e o
+    // fim, então o visitante nunca fica preso num tema sem voltar ao sistema.
+    const i = TEMAS.findIndex(t => t.nome === atual);
+    atual = TEMAS[(i + 1) % TEMAS.length].nome;
+    try { localStorage.setItem("winnex_tema", atual); } catch {}
+    aplicarTema(atual);
+  });
+  // O sistema pode mudar enquanto a página está aberta (o macOS troca ao
+  // anoitecer). Em "auto" a página acompanha; nos manuais, não.
+  if (window.matchMedia) {
+    window.matchMedia("(prefers-color-scheme: light)")
+      .addEventListener("change", () => { aplicarTema(atual); });
+  }
+}
+
+instalarTema();
+
+// A conversa, na forma que o servidor espera: [{q, a}].
+// É ela que faz "e o segundo item?" ter sentido três mensagens depois.
+const historyTurnos = [];
+// O painel injetado (abas, anexos, recuperação de conversa) roda em outro
+// escopo: ele não vê `historyTurnos`. Expor aqui é o que permite reconstruir
+// o contexto ao reabrir uma aba — sem isto, a aba mostra a conversa antiga e
+// a pergunta seguinte é enviada como se fosse a primeira.
+window.historyTurnos = historyTurnos;
+let busy = false;
+
+// ---- entrada --------------------------------------------------------------
+input.addEventListener("input", () => {
+  input.style.height = "auto";
+  input.style.height = Math.min(input.scrollHeight, 160) + "px";
+});
+input.addEventListener("keydown", (event) => {
+  if (event.key === "Enter" && !event.shiftKey) {
+    event.preventDefault();
+    form.requestSubmit();
+  }
+});
+form.addEventListener("submit", (event) => {
+  event.preventDefault();
+  const question = input.value.trim();
+  if (!question || busy) return;
+  input.value = "";
+  input.style.height = "auto";
+  ask(question);
+});
+chips.addEventListener("click", (event) => {
+  const chip = event.target.closest(".chip");
+  if (!chip || busy) return;
+  ask(chip.textContent.trim());
+});
+
+// ---- render ---------------------------------------------------------------
+function el(tag, cls, text) {
+  const node = document.createElement(tag);
+  if (cls) node.className = cls;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+// ── DESCER PARA O FIM — SEM IMPEDIR O VISITANTE DE SUBIR ────────────────
+//
+// MEDIDO 2026-11-25, pelo relato: "o frontend sofre arrasta para baixo quando
+// está fazendo stream; o correto seria o usuário poder descer e subir
+// normalmente". O `scrollToEnd` anterior era `main.scrollTop = scrollHeight`,
+// chamado a CADA bloco de texto que chegava — e o stream chega a cada poucas
+// centenas de milissegundos.
+//
+// O efeito: quem rolava para cima para reler um parágrafo era puxado de volta
+// no bloco seguinte, e a conversa ficava impossível de ler durante a geração.
+//
+// ── A REGRA: SEGUE O FIM SÓ QUANDO JÁ ESTAVA NO FIM ────────────────────
+// A distância até o fim é medida ANTES de crescer o conteúdo. Se o visitante
+// está a menos de `FOLGA` do fim, ele quer acompanhar e o arrasto é ajuda;
+// se está mais longe, ele está lendo e o arrasto é interrupção.
+//
+// A `FOLGA` não é zero porque o navegador arredonda `scrollHeight` e a
+// posição pode ficar 1-2 px fora do fim mesmo com o visitante lá embaixo.
+const FOLGA_DO_FIM = 120;
+
+function estaNoFim() {
+  // `+1` absorve o arredondamento de `scrollHeight`.
+  return main.scrollHeight - main.scrollTop - main.clientHeight <= FOLGA_DO_FIM + 1;
+}
+
+//: `forcar` existe para os gestos em que o visitante QUER o fim: enviar uma
+//: pergunta, abrir uma conversa. Nesses casos ele não está lendo o passado.
+function scrollToEnd(forcar) {
+  if (!forcar && !estaNoFim()) return;
+  main.scrollTop = main.scrollHeight;
+}
+
+/**
+ * Escapa HTML e aplica só a formatação que o modelo realmente usa:
+ * parágrafos, negrito, código e listas. Uma biblioteca de markdown completa
+ * seria 30 KB para renderizar seis construções — e cada construtor extra é
+ * uma forma de injetar HTML, então a lista curta é também a lista segura.
+ */
+function renderMarkdown(text) {
+  const escaped = text
+    .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  const lines = escaped.split("\n");
+  let html = "", list = null;
+
+  const inline = (s) => s
+    .replace(/`([^`]+)`/g, "<code>$1</code>")
+    .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+
+  for (const line of lines) {
+    const ordered = /^\s*\d+\.\s+(.*)$/.exec(line);
+    const bullet = /^\s*[-*]\s+(.*)$/.exec(line);
+    if (ordered || bullet) {
+      const kind = ordered ? "ol" : "ul";
+      if (list !== kind) {
+        if (list) html += "</" + list + ">";
+        html += "<" + kind + ">";
+        list = kind;
+      }
+      html += "<li>" + inline((ordered || bullet)[1]) + "</li>";
+      continue;
+    }
+    if (list) { html += "</" + list + ">"; list = null; }
+    if (line.trim() === "") continue;
+    html += "<p>" + inline(line) + "</p>";
+  }
+  if (list) html += "</" + list + ">";
+  return html || "<p></p>";
+}
+
+// ── AS AÇÕES DE UM TURNO ────────────────────────────────────────────────
+//
+// Toda mensagem da conversa ganha, ao lado, o que se pode fazer com ela:
+//
+//   resposta : copiar · regenerar · excluir
+//   pergunta : copiar · editar   · excluir
+//
+// ── POR QUE A BARRA APARECE NO HOVER, E NÃO SEMPRE ──────────────────────
+// Numa conversa de vinte turnos, quinze barras de três botões são quarenta e
+// cinco botões na tela — ruído que não se lê. A barra aparece quando o
+// ponteiro entra no turno e SOME quando sai; no teclado (`:focus-within`)
+// ela também aparece, porque quem navega sem mouse não pode depender de
+// hover.
+//
+// ── POR QUE `opacity` E NÃO `display:none` ──────────────────────────────
+// `display:none` tira o botão da árvore de foco: o Tab pularia as ações, e
+// elas existiriam só para quem usa mouse. Com `opacity:0` o botão continua
+// focável; `:focus-within` o revela quando o Tab chega nele.
+//
+// ── O QUE CADA AÇÃO FAZ COM A CONVERSA, E ISSO NÃO É ÓBVIO ──────────────
+// Copiar não toca em nada. Regenerar e editar REESCREVEM o histórico — e
+// editam o servidor, não só a tela: um texto que muda no navegador e não no
+// `historico.jsonl` volta diferente no próximo carregamento. Excluir apaga o
+// par pergunta+resposta dos dois lugares.
+
+function acoesDoTurno(turn, role) {
+  const barra = el("div", "acoes-turno");
+
+  // ── ÍCONES, NÃO PALAVRAS ────────────────────────────────────────────────
+  //
+  // MEDIDO 2026-11-25, pelo relato: "copiar editar excluir... deve ser
+  // ícones". Quatro palavras de 10,5 px sob cada mensagem são ruído numa
+  // conversa de vinte turnos, e a barra existe para ser discreta.
+  //
+  // O ÍCONE NÃO CARREGA O SIGNIFICADO SOZINHO — quem carrega é o `title`
+  // (tooltip) e o `aria-label` (leitor de tela). Um ícone sem rótulo
+  // acessível é um botão que uma pessoa cega não encontra.
+  //
+  // O feedback do "copiado" continua em TEXTO: é uma confirmação, aparece
+  // uma vez e some. Trocá-la por um ícone de check deixaria a dúvida de se
+  // copiou mesmo.
+  const ICONES = {
+    copiar: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" '
+      + 'stroke="currentColor" stroke-width="2" stroke-linecap="round" '
+      + 'stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" '
+      + 'rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>',
+    regenerar: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" '
+      + 'stroke="currentColor" stroke-width="2" stroke-linecap="round" '
+      + 'stroke-linejoin="round"><path d="M21 2v6h-6"/><path d="M3 12a9 9 0 0 1 '
+      + '15-6.7L21 8"/><path d="M3 22v-6h6"/><path d="M21 12a9 9 0 0 1-15 '
+      + '6.7L3 16"/></svg>',
+    editar: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" '
+      + 'stroke="currentColor" stroke-width="2" stroke-linecap="round" '
+      + 'stroke-linejoin="round"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 '
+      + '2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.12 2.12 0 0 1 3 3L12 '
+      + '15l-4 1 1-4Z"/></svg>',
+    excluir: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" '
+      + 'stroke="currentColor" stroke-width="2" stroke-linecap="round" '
+      + 'stroke-linejoin="round"><path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 '
+      + '1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 '
+      + '2 2v2"/><line x1="10" y1="11" x2="10" y2="17"/><line x1="14" y1="11" '
+      + 'x2="14" y2="17"/></svg>',
+  };
+
+  const botao = (chave, titulo, aoClicar) => {
+    const b = el("button", "acao-turno " + chave);
+    b.type = "button";
+    b.title = titulo;
+    // O RÓTULO ACESSÍVEL É SEPARADO DO DESENHO: `aria-label` é o que o leitor
+    // de tela anuncia, e sem ele o botão seria "botão" e nada mais.
+    b.setAttribute("aria-label", titulo);
+    b.innerHTML = ICONES[chave] || chave;
+    b.onclick = function (ev) { ev.stopPropagation(); aoClicar(b); };
+    barra.appendChild(b);
+    return b;
+  };
+
+  botao("copiar", "copiar o texto", function (b) {
+    // O TEXTO VEM DA BOLHA, NÃO DO ESTADO: o que o visitante vê é o que ele
+    // quer copiar — inclusive depois de o markdown ter sido renderizado.
+    const bolha = turn.querySelector(".bubble");
+    const texto = (bolha ? (bolha.innerText || bolha.textContent) : "").trim();
+    copiarTexto(texto, b);
+  });
+
+  if (role === "bot") {
+    botao("regenerar", "pedir esta resposta de novo", function () {
+      regenerarTurno(turn);
+    });
+  } else if (role === "user") {
+    botao("editar", "editar a pergunta e pedir outra resposta", function () {
+      editarTurno(turn);
+    });
+  }
+
+  botao("excluir", "apagar esta mensagem da conversa", function () {
+    excluirTurno(turn, role);
+  });
+
+  return barra;
+}
+
+//: Copia e DIZ que copiou. Um botão que copia em silêncio deixa a dúvida.
+async function copiarTexto(texto, botao) {
+  if (!texto) return;
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(texto);
+    } else {
+      // O DEMO RODA EM `http://`, e `navigator.clipboard` exige contexto
+      // seguro. Sem o fallback, o botão não faria nada em metade das
+      // instalações — e falharia em silêncio, que é pior.
+      const area = el("textarea");
+      area.value = texto;
+      area.style.cssText = "position:fixed; left:-9999px; top:0;";
+      document.body.appendChild(area);
+      area.select();
+      document.execCommand("copy");
+      area.remove();
+    }
+    // O CONFIRMADO É TEXTO, o resto é ícone. `innerHTML` porque o botão
+    // agora contém SVG; guardar o HTML e devolvê-lo é o que restaura o
+    // desenho em vez de deixar a palavra "copiado" para sempre.
+    const antes = botao.innerHTML;
+    botao.textContent = "copiado";
+    botao.classList.add("feito");
+    setTimeout(function () {
+      botao.innerHTML = antes;
+      botao.classList.remove("feito");
+    }, 1400);
+  } catch (e) {
+    if (window.WNNEX_AVISO) window.WNNEX_AVISO("não consegui copiar");
+  }
+}
+
+//: O índice do turno no histórico, ou -1 quando ele não está lá.
+//:
+//: O histórico do servidor tem UM registro por PAR (pergunta, resposta), e a
+//: tela tem DOIS nós por par. O índice do nó da pergunta é o índice do turno;
+//: o da resposta é o mesmo. Contar os `.turn` antes dele daria o dobro.
+function indiceDoTurno(turn) {
+  const todos = Array.from(thread.querySelectorAll(".turn"));
+  const pos = todos.indexOf(turn);
+  if (pos < 0) return -1;
+  // Só os turnos de PERGUNTA contam: um par por pergunta.
+  let indice = -1;
+  for (let i = 0; i <= pos; i++) {
+    if (todos[i].classList.contains("user")) indice++;
+  }
+  return indice;
+}
+
+function conversaAtiva() {
+  return window.WNNEX_CONVERSA || "";
+}
+
+// ── EXCLUIR UM TURNO ────────────────────────────────────────────────────
+//
+// Apaga o par pergunta+resposta do SERVIDOR e da TELA. A ordem importa: a
+// tela só muda depois que o servidor confirmou. O inverso deixaria a
+// mensagem fora da conversa com o histórico ainda em disco — e ela voltaria
+// no próximo carregamento, que é a pior forma de "não funcionou".
+async function excluirTurno(turn, role) {
+  const indice = indiceDoTurno(turn);
+  if (indice < 0) return;
+  const conversa = conversaAtiva();
+  // O PAR SAI JUNTO, e o diálogo diz isso: apagar só a resposta deixaria uma
+  // pergunta sem resposta no fio, e o modelo leria o vazio como contexto.
+  const rotulo = role === "user" ? "esta pergunta e a resposta dela"
+                                 : "esta resposta";
+  if (!window.confirm("Apagar " + rotulo + " desta conversa?\n\n"
+      + "Não há como desfazer.")) return;
+  try {
+    const r = await fetch("/demo/conversa/turno/apagar", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      credentials: "same-origin",
+      body: JSON.stringify({ conversa: conversa, indice: indice }),
+    });
+    if (!r.ok) {
+      let detalhe = "";
+      try { detalhe = (await r.json()).detail || ""; } catch (e) {}
+      if (window.WNNEX_AVISO) {
+        window.WNNEX_AVISO("não consegui apagar: " + (detalhe || r.status));
+      }
+      return;
+    }
+  } catch (e) {
+    if (window.WNNEX_AVISO) window.WNNEX_AVISO("não consegui apagar: rede");
+    return;
+  }
+  // O SERVIDOR CONFIRMOU. Os dois nós saem: o da pergunta e o da resposta
+  // seguinte, que é o par dela.
+  const irmao = role === "user" ? turn.nextElementSibling : turn.previousElementSibling;
+  if (irmao && irmao.classList.contains("turn")) irmao.remove();
+  turn.remove();
+  // A MEMÓRIA LOCAL TAMBÉM SAI. `historyTurnos` é o que vai no próximo
+  // pedido; deixá-lo intacto faria o servidor apagar e a próxima pergunta
+  // reenviar o turno apagado como contexto.
+  if (window.historyTurnos) window.historyTurnos.splice(indice, 1);
+}
+
+// ── EDITAR A PERGUNTA ───────────────────────────────────────────────────
+//
+// Abre a pergunta num campo, no lugar da bolha. Salvar reescreve o turno no
+// servidor — pergunta nova, resposta vazia — e pede a resposta de novo.
+//
+// ── A RESPOSTA ANTIGA NÃO É MANTIDA, E O DIÁLOGO DIZ POR QUÊ ────────────
+// Uma pergunta editada com a resposta antiga em cima é uma conversa que
+// mente. O servidor também decide assim (`editar_pergunta`), e a tela não
+// pode discordar dele.
+async function editarTurno(turn) {
+  const indice = indiceDoTurno(turn);
+  if (indice < 0) return;
+  const bolha = turn.querySelector(".bubble");
+  if (!bolha || turn.querySelector(".edicao")) return;
+  const original = bolha.textContent;
+
+  const caixa = el("div", "edicao");
+  const campo = el("textarea", "edicao-campo");
+  campo.value = original;
+  campo.rows = Math.min(8, Math.max(2, original.split("\n").length + 1));
+  const acoes = el("div", "edicao-acoes");
+  const salvar = el("button", "edicao-salvar", "salvar e pedir de novo");
+  salvar.type = "button";
+  const cancelar = el("button", "edicao-cancelar", "cancelar");
+  cancelar.type = "button";
+  acoes.appendChild(salvar);
+  acoes.appendChild(cancelar);
+  caixa.appendChild(campo);
+  caixa.appendChild(acoes);
+  // A BOLHA SAI DE CENA, não some: `hidden` mantém o nó para o cancelar
+  // restaurar sem redesenhar o markdown.
+  bolha.hidden = true;
+  turn.insertBefore(caixa, bolha);
+  campo.focus();
+  campo.setSelectionRange(campo.value.length, campo.value.length);
+
+  const fechar = function () {
+    caixa.remove();
+    bolha.hidden = false;
+  };
+  cancelar.onclick = fechar;
+  campo.addEventListener("keydown", function (ev) {
+    if (ev.key === "Escape") { ev.preventDefault(); fechar(); }
+  });
+
+  salvar.onclick = async function () {
+    const texto = campo.value.trim();
+    if (!texto) return;
+    if (texto === original.trim()) { fechar(); return; }
+    salvar.disabled = true;
+    try {
+      const r = await fetch("/demo/conversa/turno/editar", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        credentials: "same-origin",
+        body: JSON.stringify({
+          conversa: conversaAtiva(), indice: indice, pergunta: texto,
+        }),
+      });
+      if (!r.ok) {
+        let detalhe = "";
+        try { detalhe = (await r.json()).detail || ""; } catch (e) {}
+        if (window.WNNEX_AVISO) {
+          window.WNNEX_AVISO("não consegui editar: " + (detalhe || r.status));
+        }
+        salvar.disabled = false;
+        return;
+      }
+    } catch (e) {
+      if (window.WNNEX_AVISO) window.WNNEX_AVISO("não consegui editar: rede");
+      salvar.disabled = false;
+      return;
+    }
+    fechar();
+    bolha.textContent = texto;
+    // O QUE VINHA DEPOIS SAIU NO SERVIDOR: os turnos seguintes respondiam ao
+    // fio antigo. A tela tem de concordar, ou o próximo carregamento traria
+    // de volta o que o servidor apagou.
+    removerTurnosDepoisDe(turn);
+    if (window.historyTurnos) window.historyTurnos.length = Math.min(
+      window.historyTurnos.length, indice + 1);
+    // E A RESPOSTA É PEDIDA DE NOVO — é o que o visitante quis ao editar.
+    regenerarTurno(turn);
+  };
+}
+
+//: Tira da tela os pares que vieram DEPOIS deste turno.
+function removerTurnosDepoisDe(turn) {
+  let no = turn.nextElementSibling;
+  while (no) {
+    const proximo = no.nextElementSibling;
+    no.remove();
+    no = proximo;
+  }
+}
+
+// ── REGENERAR A RESPOSTA ────────────────────────────────────────────────
+//
+// Apaga o par (o servidor reescreve o turno com `a` vazio) e reenvia a
+// pergunta. É o caminho do "esta resposta não prestou": o visitante não quer
+// digitar a pergunta de novo, quer outra tentativa dela.
+async function regenerarTurno(turnDoBot) {
+  // A pergunta é o turno ANTERIOR ao da resposta.
+  const pergunta = turnDoBot.previousElementSibling;
+  if (!pergunta || !pergunta.classList.contains("user")) return;
+  const indice = indiceDoTurno(pergunta);
+  if (indice < 0) return;
+  const texto = (pergunta.querySelector(".bubble") || {}).textContent || "";
+  if (!texto.trim()) return;
+
+  // O PAR INTEIRO SAI E VOLTA: a resposta é reescrita pelo servidor (a
+  // pergunta fica), então apagar só a resposta localmente e reenviar
+  // duplicaria o turno no histórico.
+  try {
+    const r = await fetch("/demo/conversa/turno/editar", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      credentials: "same-origin",
+      body: JSON.stringify({
+        conversa: conversaAtiva(), indice: indice, pergunta: texto,
+      }),
+    });
+    if (!r.ok) {
+      if (window.WNNEX_AVISO) window.WNNEX_AVISO("não consegui regenerar");
+      return;
+    }
+  } catch (e) {
+    if (window.WNNEX_AVISO) window.WNNEX_AVISO("não consegui regenerar: rede");
+    return;
+  }
+  // A TELA: a pergunta fica, a resposta sai, e o que veio depois sai (o
+  // servidor o apagou).
+  removerTurnosDepoisDe(pergunta);
+  if (window.historyTurnos) {
+    window.historyTurnos.length = Math.min(window.historyTurnos.length, indice);
+  }
+  // E O PEDIDO VAI. `ask` já sabe desenhar a bolha que cresce.
+  if (typeof ask === "function") ask(texto.trim());
+}
+
+// O `STREAM_JS` (embutido no gateway) roda em outro escopo e cria a bolha do
+// streaming. Sem esta ponte, a resposta que ACABOU de sair não teria botão —
+// e é justamente ela que o visitante quer copiar ou regenerar.
+window.WNNEX_ACOES_DO_TURNO = acoesDoTurno;
+
+function addTurnTo(container, role, text) {
+  const turn = el("div", "turn " + role);
+  const bubble = el("div", "bubble");
+  if (role === "user") bubble.textContent = text;
+  else bubble.innerHTML = renderMarkdown(text);
+  turn.appendChild(bubble);
+  turn.appendChild(acoesDoTurno(turn, role));
+  container.appendChild(turn);
+  scrollToEnd();
+  return turn;
+}
+
+function addTurn(role, text) {
+  return addTurnTo(thread, role, text);
+}
+
+// O RESUMO FINAL: O QUE FOI FEITO, ONDE, E O QUE FAZER COM ISSO.
+//
+// É a metade que faltava do pedido. Os passos mostram o CAMINHO enquanto ele
+// acontece; isto mostra o RESULTADO depois que ele termina, num lugar que o
+// visitante encontra sem rolar a conversa: o que foi criado, quantas linhas,
+// e como usar.
+//
+// A linha "como usar" é gerada a partir do que existe — não é texto fixo. Um
+// arquivo `.py` ganha a linha de execução; um `.md`, a de leitura; um `.json`,
+// a de inspeção. Prometer um comando que não funciona seria pior que não
+// prometer nada.
+function addResumo(turn, arquivos, meta) {
+  const box = el("div", "resumo");
+  const titulo = arquivos.length === 1
+    ? "Pronto — 1 arquivo no seu espaço"
+    : "Pronto — " + arquivos.length + " arquivos no seu espaço";
+  box.appendChild(el("div", "resumo-titulo", titulo));
+
+  const pastas = [...new Set(arquivos.map((a) => a.pasta || "."))];
+  pastas.forEach((pasta) => {
+    box.appendChild(el("div", "resumo-pasta", pasta));
+    const lista = el("ul", "resumo-lista");
+    arquivos.filter((a) => (a.pasta || ".") === pasta).forEach((a) => {
+      const item = el("li");
+      item.appendChild(el("span", "resumo-nome", (a.novo ? "" : "(alterado) ") + a.nome));
+      if (a.bytes) {
+        const kb = a.bytes < 1024 ? a.bytes + " B" : (a.bytes / 1024).toFixed(1) + " KB";
+        item.appendChild(el("span", "resumo-bytes", kb));
+      }
+      lista.appendChild(item);
+    });
+    box.appendChild(lista);
+  });
+
+  // COMO USAR — a partir da extensão do que foi criado.
+  const exemplos = [];
+  const primeiro = (ext) => arquivos.find((a) => (a.nome || "").endsWith(ext));
+  const py = primeiro(".py");
+  const md = primeiro(".md");
+  const js = primeiro(".js");
+  const json = primeiro(".json");
+  if (py) exemplos.push("python3 " + py.caminho);
+  if (js) exemplos.push("node " + js.caminho);
+  if (json) exemplos.push("cat " + json.caminho);
+  if (md) exemplos.push("abra (ou leia) " + md.caminho);
+  if (exemplos.length) {
+    box.appendChild(el("div", "resumo-como", "Como usar"));
+    const lista = el("ul", "resumo-lista");
+    exemplos.forEach((e) => lista.appendChild(el("li", "resumo-cmd", e)));
+    box.appendChild(lista);
+  }
+  if (meta && meta.turnos) {
+    box.appendChild(el("div", "resumo-rodape",
+      meta.turnos + " turnos · " + (meta.ferramentas || []).length + " ferramentas"));
+  }
+  turn.appendChild(box);
+  scrollToEnd();
+}
+
+function addMeta(turn, meta) {
+  const box = el("div", "meta");
+  const tools = [...new Set(meta.ferramentas || [])];
+  for (const tool of tools) box.appendChild(el("span", "tool", tool));
+  if (meta.ms) {
+    const t = el("span");
+    t.append("tempo ", el("b", "", meta.ms + " ms"));
+    box.appendChild(t);
+  }
+  // O CUSTO NÃO É MOSTRADO AO VISITANTE, de propósito.
+  //
+  // O rodapé mostrava "custo US$ 0,000000" a cada resposta. Não é informação
+  // do visitante: é o preço da nossa infraestrutura, e ver a conta por
+  // resposta transforma a conversa em uma decisão de compra — o visitante
+  // para de perguntar o que quer perguntar para não "gastar". O custo
+  // continua sendo medido no servidor (`meta.custo_usd`), para a operação
+  // saber quanto o demo consome; só não é desenhado na tela.
+  if (meta.turnos) {
+    const t = el("span");
+    t.append("turnos ", el("b", "", String(meta.turnos)));
+    box.appendChild(t);
+  }
+  if (meta.textoParaFalar) {
+    const falar = document.createElement("button");
+    falar.type = "button";
+    falar.className = "falar";
+    falar.title = "ouvir esta resposta";
+    falar.textContent = "· ouvir";
+    falar.dataset.falar = meta.textoParaFalar;
+    falar.onclick = function () { ouvirResposta(falar); };
+    box.appendChild(falar);
+  }
+  turn.appendChild(box);
+  scrollToEnd();
+}
+
+function addWorking() {
+  const turn = el("div", "turn bot");
+  const box = el("div", "working");
+  const dots = el("span", "dots");
+  dots.innerHTML = "<span></span><span></span><span></span>";
+  box.appendChild(dots);
+  // O ÚLTIMO PASSO, À VISTA.
+  //
+  // Antes isto dizia "lendo o corpus…" e nunca mudava. O gateway já publica a
+  // lista de passos desde 2026-11-17 — o `situacao` do polling —, e a página
+  // não lia. Resultado: o visitante via três pontinhos por 92 segundos
+  // enquanto o agente lia cinco pranchas. O `span` é o que muda.
+  const passo = el("span", "", "começando…");
+  passo.id = "passo-atual";
+  box.appendChild(passo);
+  turn.appendChild(box);
+  // A ÁRVORE DO QUE VAI APARECENDO NA PASTA DELE.
+  //
+  // É a outra metade do pedido: acompanhar o processo E ver o resultado
+  // materializar. Fica dentro do mesmo turno, abaixo do passo, e é preenchida
+  // pelo polling a partir do evento `arquivo_escrito` do motor.
+  const arquivos = el("div", "arquivos-escritos");
+  arquivos.id = "arquivos-do-turno";
+  turn.appendChild(arquivos);
+  thread.appendChild(turn);
+  scrollToEnd();
+  return turn;
+}
+
+// PINTA A LISTA DE PASSOS: mostra o último e quantos já correram.
+function pintarPassos(turn, situacao) {
+  const passo = turn.querySelector("#passo-atual");
+  if (!passo || !situacao || !situacao.length) return;
+  const ultimo = situacao[situacao.length - 1];
+  const quantos = situacao.length;
+  passo.textContent = quantos > 1 ? ultimo + "  (" + quantos + " passos)" : ultimo;
+  scrollToEnd();
+}
+
+// PINTA OS ARQUIVOS QUE O AGENTE CRIOU OU ALTEROU.
+//
+// Agrupados por pasta, na ordem em que apareceram, com "+" para arquivo novo
+// e "~" para arquivo alterado. É a mesma convenção do resumo do terminal, de
+// propósito: quem opera e quem visita veem a mesma coisa escrita do mesmo jeito.
+function pintarArquivos(turn, arquivos) {
+  const alvo = turn.querySelector("#arquivos-do-turno");
+  if (!alvo || !arquivos || !arquivos.length) return;
+  alvo.textContent = "";
+  const titulo = el("div", "arquivos-titulo",
+                    arquivos.length + (arquivos.length === 1
+                      ? " arquivo no seu espaço" : " arquivos no seu espaço"));
+  alvo.appendChild(titulo);
+  let pastaAtual = null;
+  let lista = null;
+  arquivos.forEach((a) => {
+    const pasta = a.pasta || "";
+    if (pasta !== pastaAtual) {
+      pastaAtual = pasta;
+      const cabecalho = el("div", "arquivos-pasta", pasta || ".");
+      alvo.appendChild(cabecalho);
+      lista = el("ul", "arquivos-lista");
+      alvo.appendChild(lista);
+    }
+    const item = el("li", a.novo ? "novo" : "alterado");
+    item.textContent = (a.novo ? "+ " : "~ ") + (a.nome || a.caminho);
+    if (a.bytes) {
+      const tamanho = a.bytes < 1024
+        ? a.bytes + " B"
+        : (a.bytes / 1024).toFixed(1) + " KB";
+      item.appendChild(el("span", "arquivo-bytes", tamanho));
+    }
+    lista.appendChild(item);
+  });
+  scrollToEnd();
+}
+
+function addError(message) {
+  const turn = el("div", "turn bot");
+  turn.appendChild(el("div", "error", message));
+  thread.appendChild(turn);
+  scrollToEnd();
+}
+
+// ---- o pedido -------------------------------------------------------------
+async function ask(question) {
+  if (busy) return;
+  busy = true;
+  send.disabled = true;
+  hint.textContent = "Pensando…";
+
+  if (!welcome.hidden) welcome.hidden = true;
+  addTurn("user", question);
+  // ENVIAR É GESTO DELIBERADO: o visitante acabou de escrever e quer ver a
+  // própria pergunta, mesmo que estivesse lendo o histórico acima.
+  scrollToEnd(true);
+  const working = addWorking();
+
+  try {
+    const resposta = await fetch(API, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: "Bearer " + token },
+      body: JSON.stringify({ q: question, history: historyTurnos.slice(-MAX_HISTORY) }),
+    });
+    const pedido = await resposta.json().catch(() => ({}));
+    if (resposta.status === 401) {
+      // A sessão morreu no meio da conversa: volta para a porta em vez de
+      // mostrar "sessão inválida" numa tela que ainda parece utilizável.
+      guardarToken("");
+      mostrarPorta();
+      throw new Error("Sua sessão expirou. Entre de novo.");
+    }
+    if (!resposta.ok || !pedido.id) {
+      throw new Error(pedido.erro || ("HTTP " + resposta.status));
+    }
+
+    const inicio = Date.now();
+    let pronto = null;
+    // O GANCHO DE DESISTÊNCIA VIRA O RELÓGIO DO SILÊNCIO.
+    //
+    // MEDIDO 2026-11-18: um turno durou 92 s e a barra parou em 48 s. O
+    // `GIVE_UP_MS` de 180 s nunca disparou, então a página esperou 92 s
+    // mostrando "lendo o corpus…" — e não havia nada errado com o turno. O
+    // problema era não mostrar o que estava acontecendo.
+    //
+    // Agora o mesmo prazo mede a ausência de novidade: enquanto o agente
+    // trabalha, `situacao` e `arquivos` mudam e o relógio reinicia. Silêncio
+    // de verdade é o que faz a página desistir — não a demora de trabalhar.
+    let ultimaNovidade = Date.now();
+    let ultimoPasso = "";
+    let ultimaLista = "";
+    while (Date.now() - inicio < GIVE_UP_MS) {
+      await new Promise((r) => setTimeout(r, POLL_MS));
+      const r = await fetch(API + "?id=" + encodeURIComponent(pedido.id), {
+        headers: { authorization: "Bearer " + token },
+      });
+      if (!r.ok) continue;
+      const dados = await r.json().catch(() => ({}));
+
+      // O QUE JÁ ACONTECEU, DESENHADO AGORA.
+      const passos = dados.situacao || [];
+      const chavePassos = passos.length + ":" + (passos[passos.length - 1] || "");
+      if (chavePassos !== ultimoPasso) {
+        ultimoPasso = chavePassos;
+        ultimaNovidade = Date.now();
+        pintarPassos(working, passos);
+      }
+      const arquivos = dados.arquivos || [];
+      const chaveLista = JSON.stringify(arquivos);
+      if (chaveLista !== ultimaLista) {
+        ultimaLista = chaveLista;
+        ultimaNovidade = Date.now();
+        pintarArquivos(working, arquivos);
+      }
+
+      if (dados.estado !== "pronto") {
+        // DESISTIR SÓ QUANDO NADA ACONTECE, não quando demora. 90 s de silêncio
+        // é o dobro do maior que o log já registrou num turno vivo.
+        if (Date.now() - ultimaNovidade > 90000) {
+          throw new Error("O agente parou de dar notícias há 90 s. Tente de novo.");
+        }
+        continue;
+      }
+      pronto = dados;
+      break;
+    }
+
+    // O TURNO FICA, com o resumo. `working.remove()` apagava justamente o que
+    // o visitante acabou de acompanhar — os passos e a lista de arquivos —, e
+    // o resultado aparecia num turno novo, sem histórico do caminho. Agora os
+    // dois se juntam: o texto entra no mesmo turno que mostrou o trabalho, e a
+    // lista de arquivos permanece acima dele.
+    if (!pronto) {
+      working.remove();
+      throw new Error("A resposta demorou mais que o esperado. Tente de novo.");
+    }
+    if (pronto.erro) {
+      working.remove();
+      throw new Error(pronto.erro);
+    }
+
+    const caixa = working.querySelector(".working");
+    if (caixa) caixa.remove();
+    pintarArquivos(working, pronto.arquivos || []);
+    const turn = addTurnTo(working, "bot", pronto.texto || "(sem resposta)");
+    // O TEXTO DA RESPOSTA VAI JUNTO, para o botão "ouvir" ter o que falar.
+    addMeta(turn, Object.assign({}, pronto.meta || {}, {
+      textoParaFalar: (pronto.texto || pronto.resposta || "").slice(0, 1200),
+    }));
+    if (pronto.arquivos && pronto.arquivos.length) {
+      addResumo(turn, pronto.arquivos, pronto.meta || {});
+    }
+
+    historyTurnos.push({
+      q: question,
+      a: (pronto.texto || "").slice(0, HISTORY_ANSWER_CHARS),
+    });
+    if (historyTurnos.length > MAX_HISTORY * 2) historyTurnos.shift();
+  } catch (exception) {
+    working.remove();
+    addError(exception.message);
+  } finally {
+    busy = false;
+    send.disabled = false;
+    hint.textContent = "Ele trabalha no seu espaço e mostra cada arquivo que cria";
+    input.focus();
+  }
+}
+
+input.focus();
+</script>
+</body>
+</html>

@@ -1,0 +1,33 @@
+{
+  "_comment": [
+    "A memoria local do winnex-ai-os, exposta a uma sessao Claude nesta arvore.",
+    "",
+    "POR QUE ESTE ARQUIVO EXISTE, e nao so o ~/.claude.json:",
+    "a configuracao global ja tinha o servidor `winnex-men`, e nesta sessao ele",
+    "nao estava disponivel. Configuracao global e do usuario, nao do projeto:",
+    "ela nao viaja com a arvore e nao diz, para quem le o repositorio, que este",
+    "sistema tem memoria. Um .mcp.json no projeto responde a pergunta que o",
+    "TREE.md faz -- 'o que cada peca e, e como os outros a alcancam' -- no",
+    "lugar onde a resposta vale.",
+    "",
+    "O bloco abaixo e a saida literal de `men mcp-config`, nao uma copia a mao.",
+    "Se o caminho do venv ou das variaveis mudar, ele muda la e este arquivo",
+    "deve ser regenerado: duas copias de um contrato divergem sempre.",
+    "",
+    "O indice tem 5019 memorias locais (4702 prompts de sessao, 263 do",
+    "claude-mem, 46 do observer, 8 de experimento), dim 1024,",
+    "Qwen/Qwen3-Embedding-0.6B. Construido em 2026-11-19T12:41."
+  ],
+
+  "mcpServers": {
+    "winnex-men": {
+      "type": "stdio",
+      "command": "/home/wnnx_user/.venvs/winnex-men/bin/python",
+      "args": ["-m", "winnex_claude_men.server"],
+      "env": {
+        "WNNX_MEN_HOME": "/home/wnnx_user/.winnex-men",
+        "WNNX_MEN_VERSION": "0.1.0"
+      }
+    }
+  }
+}

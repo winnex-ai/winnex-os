@@ -1,0 +1,19 @@
+MEMORIAL DESCRITIVO - ESTRUTURA DE CONCRETO ARMADO
+Obra: Edifício Comercial Vila Nova, 8 pavimentos
+Responsável técnico: Eng. Carlos Mendes, CREA 5061234567
+
+NORMAS: NBR 6118:2023 (projeto de estruturas de concreto)
+NBR 6120:2019 (ações para cálculo de estruturas)
+
+MATERIAIS:
+Concreto C30 (fck 30 MPa) nos pilares.
+Concreto C25 (fck 25 MPa) nas lajes.
+Aço CA-50 para armadura longitudinal.
+Aço CA-60 para estribos.
+
+CARGAS ADOTADAS:
+Carga permanente da laje: 4,5 kN/m2
+Carga acidental (escritório): 2,5 kN/m2
+
+FUNDAÇÃO: Sapata isolada em concreto armado, fck 30 MPa,
+  dimensões 200x200x60cm nos pilares centrais.

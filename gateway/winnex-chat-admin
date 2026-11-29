@@ -1,0 +1,55 @@
+#!/usr/bin/env python3
+"""
+winnex-chat-admin — gerencia papéis das contas do demo.
+
+POR QUE UM BINÁRIO SEPARADO, E NÃO UMA ROTA
+-------------------------------------------
+Virar `admin` não pode ser um POST: uma rota que promove conta é uma rota que
+qualquer um alcança, e "só o dono vai usar" não é um controle. O papel é
+alterado no arquivo de contas, por quem tem acesso ao serviço — que é a
+mesma pessoa que já pode ler o arquivo inteiro.
+
+Uso:
+    winnex-chat-admin listar
+    winnex-chat-admin papel <email> admin|user
+"""
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import winnex_demo_auth as auth          # noqa: E402
+
+
+def main() -> int:
+    args = sys.argv[1:]
+    if not args or args[0] not in ("listar", "papel"):
+        print(__doc__)
+        return 2
+
+    if args[0] == "listar":
+        contas = auth._ler_jsonl(auth.ARQUIVO_CONTAS)
+        if not contas:
+            print("nenhuma conta criada ainda")
+            return 0
+        print(f"{'e-mail':40s} {'papel':8s} {'modo':10s} criada em")
+        for conta in contas:
+            email = conta.get("email", "")
+            papel = auth.papel_de(email)
+            import time as _t
+            quando = _t.strftime("%Y-%m-%d %H:%M", _t.localtime(conta.get("criado", 0)))
+            print(f"{email:40s} {papel:8s} {auth.modo_do_papel(papel):10s} {quando}")
+        return 0
+
+    if len(args) != 3:
+        print("uso: winnex-chat-admin papel <email> admin|user")
+        return 2
+    ok, motivo = auth.definir_papel(args[1], args[2])
+    if not ok:
+        print("erro:", motivo)
+        return 1
+    print(f"{args[1]} agora é {args[2]} (modo {auth.modo_do_papel(args[2])})")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

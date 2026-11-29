@@ -1,0 +1,120 @@
+{
+  "_comment": [
+    "Every path and endpoint this tree depends on that is NOT inside it.",
+    "",
+    "WHY THIS FILE EXISTS: before it, the same fact lived in five places -- a",
+    "systemd unit, ~/.config/winnex-demo/env, a default in gateway.py, an",
+    "absolute RUNPATH compiled into the binary, and a symlink that made an old",
+    "path resolve to a new one. Measured 2026-11-19: WINNEX_WORKSPACE still",
+    "named zenodo/winnex-code-cpp and worked only because the symlink existed.",
+    "Five places for one fact is five chances to disagree.",
+    "",
+    "THE RULE: a path here is absolute and verified. A model may live outside",
+    "the tree; code may not. `tools/checklist.py` checks every entry.",
+    "",
+    "Modelos ficam fora da arvore por serem dados, nao codigo: 7,6 GB moveis,",
+    "versionados pelo fornecedor, e identicos entre duas instalacoes."
+  ],
+  "models": {
+    "ocr": {
+      "path": "/home/wnnx_user/winnex-models/deepseek-ocr/DeepSeek-OCR-Q8_0.gguf",
+      "mmproj": "/home/wnnx_user/winnex-models/deepseek-ocr/mmproj-DeepSeek-OCR-Q8_0.gguf",
+      "bytes": 3126139712,
+      "how": "in-process, libllama, CPU (WINNEX_OCR_GPU_LAYERS=0)",
+      "used_by": "core: anexos.cpp, when a PDF has no usable text layer"
+    },
+    "nano": {
+      "path": "/home/wnnx_user/winnex-models/qwen3-4b",
+      "how": "in-process, winnex_men_nano.server on 10.100.0.1:8091",
+      "used_by": "men-nano: the memory index and local inference"
+    },
+    "sg_core": {
+      "binary": "/home/wnnx_user/winnex-ai-os/sg-core/build/sg-core",
+      "source": "/home/wnnx_user/winnex-ai-os/sg-core",
+      "how": "motor de inferencia nativo em C++: ForwardEngine + Safetensors por mmap + OpenCL (headers vendorizados, dlopen). Sem Python, sem CUDA, sem container.",
+      "routes": [
+        "/v1/models",
+        "/v1/messages",
+        "/v1/chat/completions",
+        "/health"
+      ],
+      "state": "provado em CPU/stream (paridade max|d|=0.000e+00). O caminho GPU (residente) tem double free no prefill, nao localizado.",
+      "port": 30001
+    },
+    "asr": {
+      "path": "/home/wnnx_user/winnex-models/qwen3-asr/Qwen3-ASR-0.6B-Q8_0.gguf",
+      "mmproj": "/home/wnnx_user/winnex-models/qwen3-asr/mmproj-Qwen3-ASR-0.6B-Q8_0.gguf",
+      "how": "llama.cpp mtmd (llama-server) - fala -> texto. O MESMO llama.cpp do OCR, sem dependencia nova.",
+      "used_by": "gateway: /demo/voz/transcrever (a construir)",
+      "route": "/v1/audio/transcriptions",
+      "port": 30003,
+      "state": "medido 2026-11-22: 0,40 s para 4 s de audio; erra 'Winnex' -> 'Winx' e 'apolice vence' -> 'Apolicevence' (modelo 0.6B; o 1.7B existe)"
+    },
+    "tts": {
+      "path": "/home/wnnx_user/winnex-models/qwen3-tts/Qwen3-TTS-12Hz-1.7B-Base-Q8_0.gguf",
+      "mmproj": "/home/wnnx_user/winnex-models/qwen3-tts/mmproj-Qwen3-TTS-12Hz-1.7B-Base-Q8_0.gguf",
+      "how": "llama.cpp mtmd (llama-server) - texto -> fala",
+      "used_by": "gateway: /demo/voz/falar (a construir)",
+      "route": "/v1/audio/speech",
+      "port": 30004,
+      "state": "medido 2026-11-22: 3,95 s para uma frase de 8 palavras, 172 KB de WAV 24 kHz"
+    }
+  },
+  "engine": {
+    "binary": "/home/wnnx_user/.local/bin/winnex-code",
+    "source": "/home/wnnx_user/winnex-ai-os/core",
+    "part_of_tree": true
+  },
+  "runtime": {
+    "ocr_libraries": "/home/wnnx_user/winnex-ai-os/ocr/llama.cpp/build/bin",
+    "part_of_tree": true,
+    "_note": "linked into the engine, resolved at run time by RUNPATH"
+  },
+  "services": {
+    "gateway": {
+      "port": 8084,
+      "bind": "10.100.0.1",
+      "unit": "winnex-ai-gateway"
+    },
+    "nano": {
+      "port": 8091,
+      "bind": "10.100.0.1",
+      "unit": "winnex-men-nano"
+    },
+    "demo": {
+      "unit": "winnex-demo",
+      "workspace": "/home/wnnx_user/winnex-ai-os/demo/workspace"
+    },
+    "asr": {
+      "port": 30003,
+      "bind": "10.100.0.1",
+      "unit": "winnex-asr",
+      "vram_mb": 1000
+    },
+    "tts": {
+      "port": 30004,
+      "bind": "10.100.0.1",
+      "unit": "winnex-tts",
+      "vram_mb": 2200
+    }
+  },
+  "outside_the_tree": {
+    "_comment": "Things the system uses that were deliberately not moved. Each states why.",
+    "winnex-mail": {
+      "path": "/home/wnnx_user/winnex-mail",
+      "why": "separate product: mail intake and prospecting, not part of the agent"
+    },
+    "credentials": {
+      "path": "/home/wnnx_user/.config/winnex-code/credentials",
+      "why": "user data, mode 0600, never in version control"
+    },
+    "state": {
+      "path": "/home/wnnx_user/.winnex-agent",
+      "why": "the audit chain and the attachment registry: written at run time"
+    },
+    "gateway_env": {
+      "path": "/home/wnnx_user/.config/winnex-demo/env",
+      "why": "secrets for the demo daemon; reading it from the tree would put it in version control"
+    }
+  }
+}

@@ -1,0 +1,25 @@
+{
+  "instances": [
+    {
+      "name": "build-box",
+      "kind": "machine",
+      "host": "root@10.0.0.10",
+      "directory": "/srv/project",
+      "mode": "container"
+    },
+    {
+      "name": "gpu-01",
+      "kind": "machine",
+      "host": "winnex@gpu.example.com",
+      "directory": "/home/winnex/work",
+      "mode": "device"
+    },
+    {
+      "name": "dev",
+      "kind": "container",
+      "parent": "build-box",
+      "image": "winnex-code-cpp:xy",
+      "directory": "/work"
+    }
+  ]
+}

@@ -1,0 +1,614 @@
+<title>Winnex AI OS</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600;700&display=swap">
+<style>
+/* ── PLANO DE DESENHO ──────────────────────────────────────────────────
+   Cor   : papel frio (cinza-azulado), grafite, acento em azul-tinta profundo,
+           e um cobre quente só para "dado em movimento".
+   Tipo  : IBM Plex Sans (texto) + IBM Plex Mono (identificadores, portas,
+           números). A família é de engenharia por desenho, não decorativa.
+   Layout: esquema vertical — o dado desce, as peças ficam em colunas ao lado.
+   ─────────────────────────────────────────────────────────────────── */
+:root{
+  --bg:#f7f8f9; --bg-raised:#ffffff; --bg-sunk:#eef0f2;
+  --fg:#14171a; --fg-soft:#4a5257; --fg-faint:#7b8489;
+  --rule:#d8dde1; --rule-soft:#e6eaed;
+  --accent:#1b4d6b; --accent-soft:#e3edf3;
+  --flow:#a3562a; --flow-soft:#f6ebe3;
+  --ok:#2f6b45; --ok-soft:#e4efe8;
+  --warn:#8a5a10;
+  --mono:"IBM Plex Mono",ui-monospace,SFMono-Regular,Menlo,monospace;
+  --sans:"IBM Plex Sans",-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
+  color-scheme:light;
+}
+@media (prefers-color-scheme:dark){
+  :root:not([data-theme="light"]){
+    --bg:#101315; --bg-raised:#171b1e; --bg-sunk:#0b0e10;
+    --fg:#e8ecee; --fg-soft:#a4aeb3; --fg-faint:#6f7a80;
+    --rule:#283036; --rule-soft:#1e252a;
+    --accent:#6ba8c9; --accent-soft:#152530;
+    --flow:#d08a5a; --flow-soft:#2a1d14;
+    --ok:#6fbf8f; --ok-soft:#14261c;
+    --warn:#d8a656;
+    color-scheme:dark;
+  }
+}
+:root[data-theme="dark"]{
+  --bg:#101315; --bg-raised:#171b1e; --bg-sunk:#0b0e10;
+  --fg:#e8ecee; --fg-soft:#a4aeb3; --fg-faint:#6f7a80;
+  --rule:#283036; --rule-soft:#1e252a;
+  --accent:#6ba8c9; --accent-soft:#152530;
+  --flow:#d08a5a; --flow-soft:#2a1d14;
+  --ok:#6fbf8f; --ok-soft:#14261c;
+  --warn:#d8a656;
+  color-scheme:dark;
+}
+
+*{box-sizing:border-box}
+body{
+  margin:0;
+  background:var(--bg); color:var(--fg);
+  font-family:var(--sans); font-size:15px; line-height:1.55;
+  padding-left:max(16px,env(safe-area-inset-left,0px));
+  padding-right:max(16px,env(safe-area-inset-right,0px));
+  padding-block:0;
+  -webkit-font-smoothing:antialiased;
+}
+.wrap{max-width:1080px;margin:0 auto;padding-block:56px 80px}
+
+/* ── cabeçalho ─────────────────────────────────────────────────────── */
+.eyebrow{
+  font-family:var(--mono);font-size:11px;font-weight:500;
+  letter-spacing:.14em;text-transform:uppercase;color:var(--fg-faint);
+  display:flex;gap:10px;align-items:center;flex-wrap:wrap;
+}
+.eyebrow .dot{width:5px;height:5px;background:var(--flow);border-radius:50%}
+h1{
+  font-size:clamp(30px,5vw,46px);line-height:1.06;letter-spacing:-.022em;
+  font-weight:600;margin:14px 0 0;text-wrap:balance;
+}
+.lede{
+  font-size:clamp(15px,1.9vw,17px);color:var(--fg-soft);max-width:62ch;
+  margin:14px 0 0;
+}
+.lede strong{color:var(--fg);font-weight:600}
+
+/* ── métricas ──────────────────────────────────────────────────────── */
+.metrics{
+  display:grid;grid-template-columns:repeat(auto-fit,minmax(132px,1fr));
+  gap:1px;background:var(--rule);border:1px solid var(--rule);
+  border-radius:3px;overflow:hidden;margin-top:34px;
+}
+.metric{background:var(--bg-raised);padding:14px 16px}
+.metric dt{
+  font-family:var(--mono);font-size:10.5px;letter-spacing:.09em;
+  text-transform:uppercase;color:var(--fg-faint);
+}
+.metric dd{
+  margin:5px 0 0;font-family:var(--mono);font-size:21px;font-weight:600;
+  font-variant-numeric:tabular-nums;letter-spacing:-.02em;
+}
+.metric dd small{font-size:11.5px;font-weight:400;color:var(--fg-faint);
+  letter-spacing:0;display:block;margin-top:2px}
+
+/* ── seções ────────────────────────────────────────────────────────── */
+section{margin-top:64px}
+h2{
+  font-size:12px;font-family:var(--mono);font-weight:600;letter-spacing:.13em;
+  text-transform:uppercase;color:var(--fg-faint);
+  margin:0 0 4px;padding-top:14px;border-top:1px solid var(--rule);
+}
+h2 + p.sub{margin:0 0 24px;color:var(--fg-soft);font-size:14px;max-width:64ch}
+
+/* ── diagrama ──────────────────────────────────────────────────────── */
+.flow{
+  display:grid;gap:0;margin-top:8px;
+  border:1px solid var(--rule);border-radius:3px;overflow:hidden;
+  background:var(--bg-raised);
+}
+.layer{
+  display:grid;grid-template-columns:112px 1fr;gap:0;
+  border-bottom:1px solid var(--rule-soft);
+}
+.layer:last-child{border-bottom:0}
+.layer-tag{
+  font-family:var(--mono);font-size:10px;letter-spacing:.1em;
+  text-transform:uppercase;color:var(--fg-faint);
+  padding:16px 12px;border-right:1px solid var(--rule-soft);
+  background:var(--bg-sunk);
+  display:flex;align-items:flex-start;
+}
+.layer-body{padding:14px 16px;display:flex;gap:10px;flex-wrap:wrap;align-items:stretch}
+
+.node{
+  flex:1 1 168px;min-width:0;
+  border:1px solid var(--rule);border-radius:2px;
+  padding:10px 12px;background:var(--bg);
+  display:flex;flex-direction:column;gap:3px;
+}
+.node .id{
+  font-family:var(--mono);font-size:12.5px;font-weight:600;
+  letter-spacing:-.01em;
+}
+.node .role{font-size:12.5px;color:var(--fg-soft);line-height:1.4}
+.node .meta{
+  font-family:var(--mono);font-size:11px;color:var(--fg-faint);
+  font-variant-numeric:tabular-nums;margin-top:auto;padding-top:5px;
+}
+.node.is-core{border-color:var(--accent);border-left-width:3px;
+  background:var(--accent-soft)}
+.node.is-core .id{color:var(--accent)}
+.node.is-flow{border-color:var(--flow);background:var(--flow-soft)}
+.node.is-flow .id{color:var(--flow)}
+
+.arrow{
+  display:flex;align-items:center;justify-content:center;gap:8px;
+  padding:7px 0 7px 112px;
+  font-family:var(--mono);font-size:10.5px;letter-spacing:.06em;
+  color:var(--fg-faint);text-transform:uppercase;
+  border-bottom:1px solid var(--rule-soft);
+}
+.arrow::before{content:"↓";color:var(--flow);font-size:13px;line-height:1}
+
+/* ── tabela de peças ───────────────────────────────────────────────── */
+.scroll{overflow-x:auto;margin-top:8px;
+  border:1px solid var(--rule);border-radius:3px}
+table{border-collapse:collapse;width:100%;min-width:620px;
+  font-size:13.5px;background:var(--bg-raised)}
+th{
+  text-align:left;font-family:var(--mono);font-size:10px;letter-spacing:.1em;
+  text-transform:uppercase;color:var(--fg-faint);font-weight:500;
+  padding:10px 14px;border-bottom:1px solid var(--rule);
+  background:var(--bg-sunk);white-space:nowrap;
+}
+td{padding:11px 14px;border-bottom:1px solid var(--rule-soft);
+  vertical-align:top;color:var(--fg-soft)}
+tr:last-child td{border-bottom:0}
+td.piece{font-family:var(--mono);font-weight:600;color:var(--fg);
+  white-space:nowrap;font-size:13px}
+td.num{font-family:var(--mono);font-variant-numeric:tabular-nums;
+  white-space:nowrap;color:var(--fg-faint);font-size:12.5px}
+
+/* ── sequência do turno ────────────────────────────────────────────── */
+.steps{list-style:none;padding:0;margin:8px 0 0;counter-reset:s}
+.steps li{
+  position:relative;padding:11px 0 11px 44px;
+  border-bottom:1px solid var(--rule-soft);font-size:14px;color:var(--fg-soft);
+}
+.steps li:last-child{border-bottom:0}
+.steps li::before{
+  counter-increment:s;content:counter(s,decimal-leading-zero);
+  position:absolute;left:0;top:11px;
+  font-family:var(--mono);font-size:11px;font-weight:600;
+  color:var(--flow);font-variant-numeric:tabular-nums;
+}
+.steps b{color:var(--fg);font-weight:600}
+.steps code{
+  font-family:var(--mono);font-size:12.5px;background:var(--bg-sunk);
+  padding:1px 5px;border-radius:2px;color:var(--fg);
+  overflow-wrap:anywhere;
+}
+
+/* ── regras ────────────────────────────────────────────────────────── */
+.laws{display:grid;gap:1px;background:var(--rule);border:1px solid var(--rule);
+  border-radius:3px;overflow:hidden;margin-top:8px}
+.law{background:var(--bg-raised);padding:14px 16px;
+  display:grid;grid-template-columns:auto 1fr;gap:14px;align-items:start}
+.law .n{font-family:var(--mono);font-size:11px;font-weight:600;
+  color:var(--accent);padding-top:2px}
+.law .t{font-weight:600;font-size:14px;margin-bottom:3px}
+.law .d{font-size:13px;color:var(--fg-soft);line-height:1.5}
+.law .d em{color:var(--fg);font-style:normal;font-weight:500}
+
+/* ── estado / verificação ──────────────────────────────────────────── */
+.verify{
+  margin-top:8px;border:1px solid var(--rule);border-radius:3px;
+  background:var(--bg-sunk);overflow-x:auto;
+}
+pre{
+  margin:0;padding:16px;font-family:var(--mono);font-size:12px;
+  line-height:1.65;color:var(--fg-soft);min-width:min-content;
+}
+pre .k{color:var(--ok)}
+pre .f{color:var(--flow)}
+pre .c{color:var(--fg-faint)}
+
+.zero{display:flex;gap:8px;flex-wrap:wrap;margin-top:14px}
+.chip{
+  font-family:var(--mono);font-size:11.5px;padding:4px 9px;
+  border-radius:2px;border:1px solid var(--ok);color:var(--ok);
+  background:var(--ok-soft);font-variant-numeric:tabular-nums;
+  white-space:nowrap;
+}
+
+footer{
+  margin-top:72px;padding-top:18px;border-top:1px solid var(--rule);
+  font-family:var(--mono);font-size:11.5px;color:var(--fg-faint);
+  display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap;
+}
+
+@media (max-width:620px){
+  .layer{grid-template-columns:1fr}
+  .layer-tag{border-right:0;border-bottom:1px solid var(--rule-soft);
+    padding:8px 14px}
+  .arrow{padding-left:0;justify-content:flex-start;padding-left:14px}
+  .wrap{padding-block:36px 56px}
+}
+</style>
+
+<div class="wrap">
+
+  <div class="eyebrow">
+    <span class="dot"></span>
+    <span>arquitetura · medida em 27 nov 2026</span>
+  </div>
+
+  <h1>Winnex AI OS</h1>
+  <p class="lede">
+    Um sistema, nove serviços, uma placa. O motor é C++ próprio e fala
+    <strong>OpenCL</strong> — nenhum processo carrega CUDA ou torch. O que o
+    visitante vê em <code style="font-family:var(--mono);font-size:13px">/demo</code>
+    é esta máquina, atrás de um proxy.
+  </p>
+
+  <dl class="metrics">
+    <div class="metric"><dt>serviços</dt><dd>9<small>todos ativos</small></dd></div>
+    <div class="metric"><dt>peças versionadas</dt><dd>7<small>fingerprint por código</small></dd></div>
+    <div class="metric"><dt>ferramentas</dt><dd>11<small>no agente</small></dd></div>
+    <div class="metric"><dt>rotas HTTP</dt><dd>48<small>todas alcançáveis</small></dd></div>
+    <div class="metric"><dt>torch · cuda</dt><dd>0<small>em todo processo</small></dd></div>
+  </dl>
+
+  <!-- ─── diagrama ─── -->
+  <section>
+    <h2>O caminho de um turno</h2>
+    <p class="sub">Do navegador ao modelo e de volta. Cada caixa é um processo
+      real; a porta está ao lado do nome.</p>
+
+    <div class="flow">
+      <div class="layer">
+        <div class="layer-tag">origem</div>
+        <div class="layer-body">
+          <div class="node is-flow">
+            <span class="id">navegador</span>
+            <span class="role">A página do demo. Fala SSE com o gateway e não
+              recebe token nenhum — só um id de pedido.</span>
+          </div>
+          <div class="node is-flow">
+            <span class="id">VPS · nginx</span>
+            <span class="role">174.138.179.218. Termina TLS e faz proxy para
+              esta máquina por WireGuard.</span>
+            <span class="meta">html idêntico ao local</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="arrow">HTTP · multipart com anexos</div>
+
+      <div class="layer">
+        <div class="layer-tag">porta</div>
+        <div class="layer-body">
+          <div class="node is-core">
+            <span class="id">gateway</span>
+            <span class="role">A única porta do sistema. Recebe o pedido, grava
+              o upload, consulta o cache de vetores, sobe o motor e repassa o
+              stream.</span>
+            <span class="meta">:8084 · Python/FastAPI · 48 rotas</span>
+          </div>
+          <div class="node">
+            <span class="id">men-nano</span>
+            <span class="role">RAG local do site: índice de documentos e modelo
+              pequeno para responder de contexto recuperado.</span>
+            <span class="meta">:8091 · 95.924 docs</span>
+          </div>
+          <div class="node">
+            <span class="id">demo</span>
+            <span class="role">Daemon FTPS do site institucional. Lê pedidos,
+              escreve respostas.</span>
+            <span class="meta">sem porta · 8,3 MB</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="arrow">um subprocesso por turno</div>
+
+      <div class="layer">
+        <div class="layer-tag">agente</div>
+        <div class="layer-body">
+          <div class="node is-core">
+            <span class="id">winnex-code</span>
+            <span class="role">O motor. Laço de até 40 turnos, 11 ferramentas,
+              registro de anexos, trilha de auditoria encadeada.</span>
+            <span class="meta">C++20 · 46 fontes · 2,9 MB</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="arrow">protocolo OpenAI · prompt montado</div>
+
+      <div class="layer">
+        <div class="layer-tag">inferência</div>
+        <div class="layer-body">
+          <div class="node is-core">
+            <span class="id">sg-core</span>
+            <span class="role">O forward completo em C++ próprio: 36 camadas,
+              KV cache, atenção causal. Acelera por OpenCL via
+              <code style="font-family:var(--mono);font-size:11.5px">dlopen</code>,
+              sem CUDA.</span>
+            <span class="meta">:30001 · 78 MB · Qwen3-4B</span>
+          </div>
+          <div class="node">
+            <span class="id">embed</span>
+            <span class="role">Encoder de frase. Serve o mesmo Qwen3-Embedding
+              que o gateway usa para escolher trechos.</span>
+            <span class="meta">:30002 · llama-server · CPU 24 threads</span>
+          </div>
+          <div class="node">
+            <span class="id">asr · tts</span>
+            <span class="role">Voz. Transcrição e síntese, também em
+              llama-server.</span>
+            <span class="meta">:30003 · :30004</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="arrow">leitura de disco, sem modelo</div>
+
+      <div class="layer">
+        <div class="layer-tag">dados</div>
+        <div class="layer-body">
+          <div class="node">
+            <span class="id">memoria</span>
+            <span class="role">Índice permanente por grupo. Cada trecho carrega
+              a página de onde veio, e a busca prova o que excluiu.</span>
+            <span class="meta">372 KB · Store + Madhava</span>
+          </div>
+          <div class="node">
+            <span class="id">ocr</span>
+            <span class="role">DeepSeek-OCR in-process. Lê PDF sem camada de
+              texto; linkado no motor, resolvido por RUNPATH.</span>
+            <span class="meta">3,7 GB · llama.cpp</span>
+          </div>
+          <div class="node">
+            <span class="id">anexos · WORM</span>
+            <span class="role">O arquivo original do visitante, e a cadeia
+              append-only de tudo que o agente abriu e escreveu.</span>
+            <span class="meta">sha256 · encadeado</span>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="zero">
+      <span class="chip">orbeservador também migrado</span>
+      <span class="chip">winnex-code: torch 0</span>
+      <span class="chip">9 serviços: cuda_compute 0</span>
+    </div>
+  </section>
+
+  <!-- ─── peças ─── -->
+  <section>
+    <h2>As peças e o que cada uma responde</h2>
+    <p class="sub">Tamanho é o que está em disco. O que importa é a coluna do
+      meio: a pergunta que só aquela peça responde.</p>
+
+    <div class="scroll">
+      <table>
+        <thead>
+          <tr><th>peça</th><th>responsabilidade</th><th>o que ela é</th><th>tamanho</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td class="piece">core/</td>
+            <td>O agente. Decide o que fazer com a pergunta: lê, busca, executa,
+              escreve, e registra tudo na trilha.</td>
+            <td>C++20 · 46 fontes · 11 ferramentas</td>
+            <td class="num">1,3 GB</td>
+          </tr>
+          <tr>
+            <td class="piece">sg-core/</td>
+            <td>O modelo rodando. Forward próprio em C++ sobre OpenCL; é quem
+              transforma tokens em texto.</td>
+            <td>498 KB de binário próprio</td>
+            <td class="num">78 MB</td>
+          </tr>
+          <tr>
+            <td class="piece">gateway/</td>
+            <td>A porta. Autenticação, sessão, upload, SSE, painel do
+              administrador — e nada de inferência.</td>
+            <td>Python/FastAPI · 7 módulos · 16.144 linhas</td>
+            <td class="num">78 MB</td>
+          </tr>
+          <tr>
+            <td class="piece">memoria/</td>
+            <td>A memória permanente. Indexa o que o admin sobe, organiza por
+              grupo e prova a exclusão por consulta.</td>
+            <td>Store cifrado + Madhava</td>
+            <td class="num">372 KB</td>
+          </tr>
+          <tr>
+            <td class="piece">men-nano/</td>
+            <td>O RAG pequeno do site. Modelo local e índice; responde só do
+              contexto recuperado, nunca de memória própria.</td>
+            <td>13 casos de teste</td>
+            <td class="num">232 KB</td>
+          </tr>
+          <tr>
+            <td class="piece">ocr/</td>
+            <td>Enxergar documento sem camada de texto. DeepSeek-OCR em GGUF,
+              linkado no motor.</td>
+            <td>llama.cpp vendorizado</td>
+            <td class="num">3,7 GB</td>
+          </tr>
+          <tr>
+            <td class="piece">demo/</td>
+            <td>O site institucional. Troca pedidos e respostas por FTPS com a
+              hospedagem compartilhada.</td>
+            <td>daemon em Python</td>
+            <td class="num">8,3 MB</td>
+          </tr>
+          <tr>
+            <td class="piece">testes/</td>
+            <td>O crivo. 16 suítes, um comando, e cada ausência de teste
+              declarada em voz alta.</td>
+            <td>runner + suítes</td>
+            <td class="num">304 KB</td>
+          </tr>
+          <tr>
+            <td class="piece">config.json</td>
+            <td>O mapa. Todo caminho que sai da árvore, com a razão de cada um
+              escrita ao lado.</td>
+            <td>7 peças versionadas</td>
+            <td class="num">3 KB</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- ─── modelos ─── -->
+  <section>
+    <h2>Modelos, e quem os serve</h2>
+    <p class="sub">Ficam fora da árvore: são dados, não código. Nenhum deles é
+      carregado por um processo que fala CUDA.</p>
+
+    <div class="scroll">
+      <table>
+        <thead>
+          <tr><th>modelo</th><th>serve</th><th>onde roda</th><th>tamanho</th></tr>
+        </thead>
+        <tbody>
+          <tr><td class="piece">Qwen3-4B</td><td>o motor de conversa</td>
+            <td>sg-core · OpenCL</td><td class="num">7,6 GB</td></tr>
+          <tr><td class="piece">Qwen3-Embedding-0.6B</td><td>vetorizar consulta e documento</td>
+            <td>llama-server · CPU</td><td class="num">1,2 GB</td></tr>
+          <tr><td class="piece">DeepSeek-OCR</td><td>ler PDF escaneado</td>
+            <td>in-process no motor</td><td class="num">3,1 GB</td></tr>
+          <tr><td class="piece">Qwen3-TTS</td><td>voz sintetizada</td>
+            <td>llama-server</td><td class="num">2,2 GB</td></tr>
+          <tr><td class="piece">Qwen3-ASR</td><td>transcrever áudio</td>
+            <td>llama-server</td><td class="num">972 MB</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- ─── regras ─── -->
+  <section>
+    <h2>As regras que a árvore impõe</h2>
+    <p class="sub">Cada uma nasceu de um defeito concreto, e todas valem para
+      quem mexe no código — inclusive para mim.</p>
+
+    <div class="laws">
+      <div class="law"><span class="n">R1</span><div>
+        <div class="t">O que não é medido não vale</div>
+        <div class="d">Todo número tem um comando ao lado que o reproduz.
+          <em>Um número escrito à mão envelhece sem avisar</em> — e este
+          arquivo já errou duas vezes.</div>
+      </div></div>
+
+      <div class="law"><span class="n">R2</span><div>
+        <div class="t">Sem regex para estrutura, sem prompt engine</div>
+        <div class="d">Regex para protocolo de fio é legítimo; para inferir
+          significado não. E nenhuma frase no prompt pedindo ao modelo o
+          trabalho que o código devia fazer.</div>
+      </div></div>
+
+      <div class="law"><span class="n">R3</span><div>
+        <div class="t">O dono de um número é um só</div>
+        <div class="d">A segunda cópia é dívida. <em>Uma segunda cópia dentro
+          de um gate é um gate que mede a cópia.</em></div>
+      </div></div>
+
+      <div class="law"><span class="n">R4</span><div>
+        <div class="t">Um teste verde prova que o teste passa</div>
+        <div class="d">Não prova que a funcionalidade existe para quem deveria
+          usá-la. Todo teste novo é validado quebrando o código de
+          propósito.</div>
+      </div></div>
+
+      <div class="law"><span class="n">R5</span><div>
+        <div class="t">Sem fallback</div>
+        <div class="d">Um <code style="font-family:var(--mono);font-size:12px">except</code>
+          que devolve valor de emergência troca um erro exato por um resultado
+          pior que parece certo.</div>
+      </div></div>
+
+      <div class="law"><span class="n">R6</span><div>
+        <div class="t">Fonte dentro, dados fora</div>
+        <div class="d">Um fonte fora da árvore é uma bifurcação esperando para
+          acontecer. Modelos e credenciais ficam fora por serem dados.</div>
+      </div></div>
+
+      <div class="law"><span class="n">R7</span><div>
+        <div class="t">Não construir em cima de construção</div>
+        <div class="d">A camada nova resolve algo que a de baixo não resolve?
+          Se não, ela não entra.</div>
+      </div></div>
+
+      <div class="law"><span class="n">R8</span><div>
+        <div class="t">Nenhuma dependência de CUDA</div>
+        <div class="d">Aceleração é OpenCL, por <code style="font-family:var(--mono);font-size:12px">dlopen</code>.
+          O <code style="font-family:var(--mono);font-size:12px">libcuda.so</code>
+          que aparece no mapa do motor é o driver, carregado pelo ICD — não é
+          uso de CUDA pelo código.</div>
+      </div></div>
+
+      <div class="law"><span class="n">R9</span><div>
+        <div class="t">Medir a fonte, não o artefato</div>
+        <div class="d">Se o dado que eu meço é produzido por outra ferramenta,
+          estou medindo a ferramenta. A pergunta é o que o arquivo já sabe
+          sobre si.</div>
+      </div></div>
+    </div>
+  </section>
+
+  <!-- ─── gates ─── -->
+  <section>
+    <h2>O que responde “o sistema está bem?”</h2>
+    <p class="sub">Onze verificações, cada uma criada por um defeito que
+      aconteceu. Saída real, agora.</p>
+
+    <div class="verify">
+<pre><span class="k">ok</span>  services.active     5/5 do config.json · teto de 5 restarts
+<span class="k">ok</span>  services.ports      2 portas esperadas, sem duplicata
+<span class="k">ok</span>  engine.responsive   resposta real, <span class="f">stop_reason=end_turn</span>
+<span class="k">ok</span>  versions.manifest   8 peças, fingerprint por seção .text
+<span class="k">ok</span>  contract.fonte_compila   6 fontes compilam com as flags do build
+<span class="k">ok</span>  contract.script_valido   28 módulos Python · 3 blocos de JS
+<span class="k">ok</span>  contract.camadas    48 rotas; todas chamadas ou declaradas
+<span class="k">ok</span>  logs.trail          cadeia de auditoria verifica
+<span class="k">ok</span>  memoria.indice      2 grupos, 0 violações de bound
+<span class="k">ok</span>  stack.sem_cuda      guarda recusa torch · encoder nativo
+                          · <span class="f">motor efêmero medido em execução</span>
+<span class="k">ok</span>  docs.links          0 links quebrados · 0 caminho obsoleto
+<span class="c">
+tudo funcionando</span></pre>
+    </div>
+  </section>
+
+  <!-- ─── como verificar ─── -->
+  <section>
+    <h2>Como conferir sozinho</h2>
+    <p class="sub">Três comandos. Nenhum precisa de mim.</p>
+
+    <div class="verify">
+<pre><span class="c"># a árvore inteira: 16 suítes</span>
+./testes/run.py --slow
+
+<span class="c"># o sistema está bem?</span>
+core/tools/checklist.py
+
+<span class="c"># nenhum processo carrega CUDA ou torch</span>
+for p in $(pgrep -f 'sg-core|gateway|winnex_men|llama-server'); do
+  grep -c libtorch /proc/$p/maps
+done</pre>
+    </div>
+  </section>
+
+  <footer>
+    <span>winnex-ai-os · 9 serviços · 1 máquina</span>
+    <span>5,1 GB em disco · 7 peças versionadas</span>
+  </footer>
+
+</div>

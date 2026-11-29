@@ -1,0 +1,5 @@
+ANOTACAO DE RESPONSABILIDADE TECNICA
+Obra: Edificio Comercial Vila Nova
+Responsavel: Eng. Carlos Mendes, CREA 5061234567
+Atividades: projeto estrutural e fiscalizacao da execucao.
+Validade: 2026-01-15 a 2027-01-14.

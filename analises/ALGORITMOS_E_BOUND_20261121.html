@@ -1,0 +1,380 @@
+<title>Algoritmos e Bound</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;600&family=Inter:wght@400;500&family=JetBrains+Mono:wght@400;500&display=swap">
+<style>
+/* Layout: coluna de leitura unica, com blocos de medicao em largura total.
+   Paleta: papel frio (neutro levemente azulado) + tinta de aparato de medida. */
+:root {
+  --bg: #f4f5f3;
+  --surface: #ffffff;
+  --surface-2: #eceeeb;
+  --fg: #16181a;
+  --fg-dim: #5c6367;
+  --rule: #d6dad6;
+  --accent: #1f6f5c;
+  --accent-soft: #d9ebe5;
+  --warn: #a8541c;
+  --warn-soft: #f4e4d6;
+  --dead: #8a9095;
+  --mono: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, monospace;
+  --display: "Space Grotesk", "Helvetica Neue", Arial, sans-serif;
+  --body: "Inter", system-ui, -apple-system, sans-serif;
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #12151a;
+    --surface: #191d23;
+    --surface-2: #21262d;
+    --fg: #e6e9e7;
+    --fg-dim: #9aa3a8;
+    --rule: #2e353c;
+    --accent: #57c4a6;
+    --accent-soft: #17332c;
+    --warn: #e0a06a;
+    --warn-soft: #33241a;
+    --dead: #6b747a;
+    color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #12151a;
+  --surface: #191d23;
+  --surface-2: #21262d;
+  --fg: #e6e9e7;
+  --fg-dim: #9aa3a8;
+  --rule: #2e353c;
+  --accent: #57c4a6;
+  --accent-soft: #17332c;
+  --warn: #e0a06a;
+  --warn-soft: #33241a;
+  --dead: #6b747a;
+  color-scheme: dark;
+}
+body {
+  background: var(--bg);
+  color: var(--fg);
+  font-family: var(--body);
+  font-size: 16px;
+  line-height: 1.6;
+  padding-left: max(16px, env(safe-area-inset-left, 0px));
+  padding-right: max(16px, env(safe-area-inset-right, 0px));
+  padding-block: 0;
+  -webkit-font-smoothing: antialiased;
+}
+.wrap { max-width: 880px; margin: 0 auto; padding-block: 3.5rem 6rem; }
+header.top { display: flex; flex-direction: column; gap: 1rem; margin-bottom: 3rem; }
+.eyebrow {
+  font-family: var(--mono); font-size: 0.7rem; letter-spacing: 0.13em;
+  text-transform: uppercase; color: var(--fg-dim);
+}
+h1 {
+  font-family: var(--display); font-weight: 600; font-size: clamp(1.9rem, 6vw, 3.1rem);
+  line-height: 1.05; letter-spacing: -0.025em; text-wrap: balance; margin: 0;
+}
+.sub { font-size: 1.05rem; color: var(--fg-dim); max-width: 58ch; margin: 0; }
+.lede { font-size: 1.12rem; max-width: 64ch; margin: 0; }
+.lede strong { font-weight: 600; color: var(--fg); }
+h2 {
+  font-family: var(--display); font-weight: 600; font-size: 1.5rem;
+  letter-spacing: -0.015em; margin: 0 0 0.9rem; text-wrap: balance;
+}
+h3 {
+  font-family: var(--display); font-weight: 500; font-size: 1.05rem;
+  margin: 2rem 0 0.6rem; letter-spacing: -0.005em;
+}
+p { max-width: 66ch; margin: 0 0 1rem; }
+section { margin-bottom: 3.25rem; }
+.rule { height: 1px; background: var(--rule); border: 0; margin: 3rem 0; }
+code, .num { font-family: var(--mono); font-size: 0.9em; font-variant-numeric: tabular-nums; }
+code { background: var(--surface-2); padding: 0.1em 0.35em; border-radius: 3px; }
+
+/* tabela de auditoria */
+.tbl-wrap { overflow-x: auto; margin: 1.25rem 0 0.5rem; }
+table { width: 100%; border-collapse: collapse; font-size: 0.92rem; min-width: 480px; }
+th {
+  font-family: var(--mono); font-size: 0.68rem; letter-spacing: 0.1em; text-transform: uppercase;
+  color: var(--fg-dim); text-align: left; padding: 0.55rem 0.7rem;
+  border-bottom: 1px solid var(--rule); font-weight: 500; white-space: nowrap;
+}
+td { padding: 0.6rem 0.7rem; border-bottom: 1px solid var(--rule); vertical-align: top; }
+tbody tr:last-child td { border-bottom: 0; }
+td.name { font-family: var(--display); font-weight: 500; }
+.pill {
+  display: inline-block; font-family: var(--mono); font-size: 0.68rem;
+  letter-spacing: 0.06em; padding: 0.15em 0.5em; border-radius: 3px; white-space: nowrap;
+}
+.pill.yes { background: var(--accent-soft); color: var(--accent); }
+.pill.no { background: var(--surface-2); color: var(--dead); }
+.pill.eq { background: var(--warn-soft); color: var(--warn); }
+
+/* medicao em destaque */
+.measure {
+  background: var(--surface); border: 1px solid var(--rule); border-left: 3px solid var(--accent);
+  border-radius: 4px; padding: 1.1rem 1.25rem; margin: 1.5rem 0;
+}
+.measure .label {
+  font-family: var(--mono); font-size: 0.68rem; letter-spacing: 0.1em;
+  text-transform: uppercase; color: var(--fg-dim); margin-bottom: 0.5rem;
+}
+.measure p { margin: 0; font-size: 0.95rem; max-width: none; }
+.measure .big { font-family: var(--display); font-weight: 600; font-size: 1.35rem; }
+.result { font-family: var(--mono); font-size: 0.9rem; margin: 0.6rem 0 0; color: var(--fg); }
+
+/* barras de variancia */
+.bars { display: flex; flex-direction: column; gap: 0.55rem; margin: 1rem 0; }
+.bar-row { display: grid; grid-template-columns: 4.5rem 1fr 4rem; align-items: center; gap: 0.6rem; }
+.bar-row .k { font-family: var(--mono); font-size: 0.78rem; color: var(--fg-dim); }
+.bar-track { height: 10px; background: var(--surface-2); border-radius: 2px; overflow: hidden; display: flex; }
+.bar-fill { background: var(--accent); height: 100%; }
+.bar-fill.rand { background: var(--dead); opacity: 0.55; }
+.bar-row .v { font-family: var(--mono); font-size: 0.78rem; text-align: right; font-variant-numeric: tabular-nums; }
+
+pre {
+  background: var(--surface); border: 1px solid var(--rule); border-radius: 4px;
+  padding: 1rem 1.1rem; overflow-x: auto; font-family: var(--mono); font-size: 0.82rem;
+  line-height: 1.55; margin: 1rem 0;
+}
+pre code { background: none; padding: 0; font-size: inherit; }
+
+blockquote {
+  border-left: 2px solid var(--rule); margin: 1.5rem 0; padding: 0.2rem 0 0.2rem 1.1rem;
+  color: var(--fg-dim); font-size: 0.95rem;
+}
+blockquote p { margin: 0 0 0.6rem; }
+blockquote p:last-child { margin: 0; }
+
+.verdict {
+  display: grid; gap: 0; margin: 1.5rem 0; border: 1px solid var(--rule);
+  border-radius: 4px; overflow: hidden; background: var(--surface);
+}
+.verdict-row {
+  display: grid; grid-template-columns: 1fr auto; gap: 1rem; align-items: baseline;
+  padding: 0.75rem 1.1rem; border-bottom: 1px solid var(--rule);
+}
+.verdict-row:last-child { border-bottom: 0; }
+.verdict-row .claim { font-size: 0.93rem; }
+.verdict-row .tag { font-family: var(--mono); font-size: 0.7rem; letter-spacing: 0.05em; white-space: nowrap; }
+.tag.ok { color: var(--accent); }
+.tag.bad { color: var(--warn); }
+.tag.mid { color: var(--fg-dim); }
+
+footer {
+  margin-top: 4rem; padding-top: 1.5rem; border-top: 1px solid var(--rule);
+  font-size: 0.85rem; color: var(--fg-dim);
+}
+footer p { max-width: none; }
+
+@media (max-width: 520px) {
+  .wrap { padding-block: 2.5rem 4rem; }
+  .bar-row { grid-template-columns: 3.6rem 1fr 3.4rem; }
+  .verdict-row { grid-template-columns: 1fr; gap: 0.3rem; }
+}
+</style>
+
+<div class="wrap">
+
+<header class="top">
+  <div class="eyebrow">winnex-ai-os · auditoria de código</div>
+  <h1>Algoritmos e Bound</h1>
+  <p class="sub">Os nove algoritmos clássicos contra o que a árvore realmente executa — e a cadeia matemática que liga PCA ao poder de poda do Cauchy-Schwarz.</p>
+</header>
+
+<p class="lede">A lista de algoritmos de classificação, regressão e redução de dimensionalidade tem nove entradas. Uma está no código. As outras oito não estão — e a razão pela qual isso não é uma lacuna é que duas delas colapsam na métrica que o sistema já usa, e o que sobra de fato é o bound de <strong>Cauchy-Schwarz</strong>, que não estava na lista.</p>
+
+<section>
+<h2>1. Auditoria dos nove</h2>
+<p>Grep preciso em <code>core/src</code>, <code>core/include</code>, <code>sg-core/src</code>, <code>sg-core/include</code>, <code>gateway/*.py</code> e <code>men-nano/</code>, excluindo código vendorizado.</p>
+
+<div class="tbl-wrap">
+<table>
+<thead><tr><th>Algoritmo</th><th>No código</th><th>Evidência</th></tr></thead>
+<tbody>
+<tr><td class="name">PCA</td><td><span class="pill yes">presente</span></td><td><code>sg-core/src/x_factor.cpp</code> — <code>power_eigh_next</code> com deflação</td></tr>
+<tr><td class="name">Naïve Bayes</td><td><span class="pill no">ausente</span></td><td>0 correspondências</td></tr>
+<tr><td class="name">Perceptron</td><td><span class="pill no">ausente</span></td><td>0 correspondências</td></tr>
+<tr><td class="name">KNN</td><td><span class="pill no">ausente</span></td><td>0 como formulação; a busca é k-NN por cosseno</td></tr>
+<tr><td class="name">SVM</td><td><span class="pill no">ausente</span></td><td>0; kernel RBF é monótono do cosseno</td></tr>
+<tr><td class="name">Logistic Regression</td><td><span class="pill no">ausente</span></td><td>0</td></tr>
+<tr><td class="name">Linear Regression</td><td><span class="pill no">ausente</span></td><td>0</td></tr>
+<tr><td class="name">Gradient Descent</td><td><span class="pill no">ausente</span></td><td>0 chamadas a <code>backward()</code> ou <code>optimizer</code></td></tr>
+<tr><td class="name">Neural Networks</td><td><span class="pill no">ausente</span></td><td>0 definições; os pesos servidos são do Qwen3 pré-treinado</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>A única ocorrência de <code>sklearn</code> em toda a árvore está em <code>ocr/llama.cpp/examples/llama-eval/llama-eval.py:233</code> — código vendorizado do llama.cpp, não do sistema.</p>
+
+<p>A classificação que o produto faz de verdade é outra: <code>local_model.cpp:285</code> pede ao modelo que responda <code>MEASUREMENT</code>, <code>DECISION</code> ou <code>ACTION</code> e procura a palavra na saída. É classificação por LLM com parsing textual — sem margem, sem gradiente, sem matriz de confusão.</p>
+</section>
+
+<hr class="rule">
+
+<section>
+<h2>2. PCA: presente, mas não onde a descrição o coloca</h2>
+
+<p>A descrição associa PCA a um <em>gargalo O(d³)</em>. O código diz o contrário, e de propósito — <code>x_factor.cpp:20-31</code>:</p>
+
+<blockquote>
+<p>“Total O(D²·r·iters) vs O(D³) for Jacobi — ~2000× faster at D=2048. […] the O(D²·r) path (NOT the O(D³) full eigendecomposition).”</p>
+</blockquote>
+
+<p>Não há gargalo cúbico. A iteração de potência existe justamente para evitá-lo:</p>
+
+<div class="measure">
+  <div class="label">Custo da decomposição, D = 2560 (hidden do Qwen3-4B)</div>
+  <p><span class="big">16,8 G</span> operações no eigh completo contra <span class="big">1,68 G</span> na rota de posto 256 — dez vezes menos.</p>
+  <p class="result">eigh (Jacobi)  O(D³) = 16,8 G   ·   power + deflação r=256  O(D²r) = 1,68 G</p>
+</div>
+
+<p>A fórmula da descrição também é uma simplificação: <code>f(x) = v₁ᵀ(x − x̄)</code> usa um componente. O código constrói <em>r</em> autovetores, monta <code>P = X·Xᵀ</code> — matriz 2560×2560, 26,2 MB — e aplica <code>P</code>, devolvendo <strong>D dimensões</strong>, não <em>r</em>.</p>
+</section>
+
+<hr class="rule">
+
+<section>
+<h2>3. Cauchy-Schwarz não é a base do PCA</h2>
+
+<p>Os dois são bounds rigorosos, mas sobre objetos diferentes. <code>x_factor.cpp:23-24</code>:</p>
+
+<blockquote>
+<p>“The ‘bound’ is the Rayleigh quotient: λ(v) = vᵀCv / vᵀv is a rigorous bound on the eigenvalue (Rayleigh-Ritz), exactly analogous to the Cauchy-Schwarz bound the Madhava engine uses to prune.”</p>
+</blockquote>
+
+<p>Rayleigh-Ritz limita <strong>autovalores</strong>. Cauchy-Schwarz limita <strong>produtos internos</strong>. O PCA usa o primeiro; a busca usa o segundo. São análogos em espírito, não derivados um do outro.</p>
+
+<p>O Cauchy-Schwarz aparece de fato em três arquivos de busca (<code>speed_opencl.cpp:280</code>, <code>busca_madhava.cpp:14</code>, <code>winnex_madhava.cpp</code>, <code>:426</code>, <code>:1008</code>, <code>:1037</code>, <code>:1089</code>). Verificado numericamente: <strong>0 violações em 500 vetores</strong>, aperto médio 0,76.</p>
+</section>
+
+<hr class="rule">
+
+<section>
+<h2>4. A cadeia que faltava</h2>
+
+<p>Aqui está a conexão real entre PCA e Cauchy-Schwarz neste sistema, e ela não aparece na lista. O bound poda assim:</p>
+
+<pre><code>⟨x, q⟩  ≤  ⟨x_head, q_head⟩  +  ‖x_tail‖ · ‖q_tail‖</code></pre>
+
+<p>Ele só é apertado quando <code>‖q_tail‖</code> é pequeno — isto é, quando a energia está concentrada nas primeiras dimensões. E é o PCA que a concentra. Medido nos embeddings reais do sistema (<code>arxiv_100k.npy</code>, d=1536, n=8000):</p>
+
+<div class="measure">
+  <div class="label">Variância acumulada — base PCA vs base aleatória</div>
+  <div class="bars">
+    <div class="bar-row"><span class="k">64 dims</span><div class="bar-track"><div class="bar-fill" style="width:88.4%"></div></div><span class="v">88,4%</span></div>
+    <div class="bar-row"><span class="k"></span><div class="bar-track"><div class="bar-fill rand" style="width:4.2%"></div></div><span class="v">4,2%</span></div>
+    <div class="bar-row"><span class="k">128 dims</span><div class="bar-track"><div class="bar-fill" style="width:92.0%"></div></div><span class="v">92,0%</span></div>
+    <div class="bar-row"><span class="k"></span><div class="bar-track"><div class="bar-fill rand" style="width:8.3%"></div></div><span class="v">8,3%</span></div>
+    <div class="bar-row"><span class="k">256 dims</span><div class="bar-track"><div class="bar-fill" style="width:95.6%"></div></div><span class="v">95,6%</span></div>
+    <div class="bar-row"><span class="k"></span><div class="bar-track"><div class="bar-fill rand" style="width:16.7%"></div></div><span class="v">16,7%</span></div>
+  </div>
+  <p class="result">barra verde = base PCA &nbsp;·&nbsp; barra cinza = base aleatória</p>
+</div>
+
+<p>E o efeito no poder de poda do bound:</p>
+
+<div class="tbl-wrap">
+<table>
+<thead><tr><th>head</th><th>var. PCA</th><th>var. aleatória</th><th>podados com prova</th><th>custo</th></tr></thead>
+<tbody>
+<tr><td class="num">64</td><td class="num">88,4%</td><td class="num">4,2%</td><td class="num">17,4%</td><td class="num">4%</td></tr>
+<tr><td class="num">128</td><td class="num">92,0%</td><td class="num">8,3%</td><td class="num">75,9%</td><td class="num">8%</td></tr>
+<tr><td class="num">256</td><td class="num">95,6%</td><td class="num">16,7%</td><td class="num">98,4%</td><td class="num">17%</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Com base aleatória o bound poda <strong>0,0%</strong> em todos os casos. Com PCA, poda 75,9% do corpus a 8% do custo. É isso que o modo <code>basis="pca_corpus"</code> (UB Width) faz, e <code>winnex_madhava.hpp:230</code> confirma a condição: <em>“the Cauchy-Schwarz bound stays valid in the ORIGINAL space (0 violations)”</em> — exigindo que <code>P</code> tenha <strong>linhas ortonormais</strong> (<code>:426</code>), que é exatamente a garantia que o Gram-Schmidt do X-Factor restaura.</p>
+
+<div class="measure">
+  <div class="label">A relação, em uma frase</div>
+  <p>PCA não deriva de Cauchy-Schwarz. PCA fornece a <strong>base</strong> que faz o bound de Cauchy-Schwarz podar — sem ela, o bound é válido e inútil.</p>
+</div>
+</section>
+
+<hr class="rule">
+
+<section>
+<h2>5. As duas ausências que colapsam na métrica existente</h2>
+
+<p>KNN e SVM estão ausentes como código, mas ambos convergem no cosseno quando os vetores são normalizados — e o Madhava normaliza por padrão (<code>normalize_input = true</code>, <code>winnex_madhava.hpp:108</code>).</p>
+
+<h3>KNN ≡ cosseno</h3>
+<pre><code>‖x − q‖² = ‖x‖² + ‖q‖² − 2⟨x,q⟩ = 2 − 2·cos(x,q)</code></pre>
+<p>Identidade exata para vetores unitários. Desvio numérico medido: <span class="num">1,33e-15</span>. Ordem de ranking idêntica: <strong>True</strong>.</p>
+
+<h3>SVM com kernel RBF ≡ cosseno</h3>
+<pre><code>K(x,y) = exp(−γ‖x−y‖²) = exp(−2γ(1 − cos(x,y)))</code></pre>
+<p>Função estritamente monótona do cosseno. Desvio medido: <span class="num">4,44e-16</span>. Ordem de ranking idêntica: <strong>True</strong>.</p>
+
+<p class="lede" style="font-size:1rem">Os dois algoritmos “faltantes” que a lista associa ao projeto produzem a mesma ordenação que o sistema já calcula. Não falta implementação — falta notar que ela seria redundante neste regime. O que o sistema acrescenta, e nenhum dos dois oferece, é a <strong>prova de exclusão</strong>.</p>
+</section>
+
+<hr class="rule">
+
+<section>
+<h2>6. Onde a economia realmente acontece</h2>
+
+<p>O bound de Cauchy-Schwarz <strong>não reduz flops da varredura</strong>. Para um split head/tail:</p>
+
+<pre><code>KNN exato         20.000 × 1024 = 20,5 M ops
+bound (head=256)  20.000 × 1056 = 20,5 M ops   ← mesmo custo</code></pre>
+
+<p>Ele reduz o número de <strong>candidatos</strong> a avaliar por completo. A economia está no estágio 2. Com o cascade real do motor — <code>stage1_dim=64</code>, <code>stage2_dim=128</code>, <code>k1_fraction=0,05</code>, <code>k2_fraction=0,01</code>:</p>
+
+<div class="measure">
+  <div class="label">Cascade 64 → 128 → D, n = 20.000</div>
+  <p><span class="big">6,9%</span> do custo de uma varredura completa.</p>
+  <p class="result">estágio 1 (64d, todo N) 1,3 M   ·   estágio 2 (128d, 5%) 0,1 M   ·   estágio 3 (1024d, 1%) 0,0 M</p>
+</div>
+
+<p>E há um limite duro que vale registrar: <code>audit_exhaustive=true</code> é declarado no cabeçalho como <em>“the price of a GLOBAL guarantee: O(N·d) per query”</em>. A garantia por documento é barata; a garantia global não é.</p>
+
+<h3>O bound vale para qualquer norma — mas perde poder de poda</h3>
+<p>A restrição documentada em <code>relevance.py:13-16</code> merece precisão. O teorema vale para qualquer norma: testei vetores ponderados (normas de 0,5 a 2,0) e o resultado foi <strong>0 violações em 8000</strong>. O que se perde é a <em>poda</em>: com normas variadas, o bound cresce com <code>‖x‖</code> e deixa de ficar abaixo do threshold — 0,0% podados. É por isso que o sistema pondera <em>depois</em> da recuperação e recupera a garantia com um certificado explícito:</p>
+
+<pre><code>recuperar o top-N exato por cosseno      (garantia do motor)
+pontuar os N por peso × cosseno          (Python puro, aritmética exata)
+manter o top-k
+provar que nada fora pode entrar         (max_weight × c_N &lt; k_th)</code></pre>
+
+<p>Se um documento ranqueia abaixo do N-ésimo recuperado, seu score ponderado é no máximo <code>max_weight × c_N</code>. Se o k-ésimo mantido vence isso, nada fora da janela desloca — e isso é verificável, não esperado.</p>
+</section>
+
+<hr class="rule">
+
+<section>
+<h2>7. Veredito sobre as cinco afirmações da lista</h2>
+
+<div class="verdict">
+  <div class="verdict-row"><span class="claim">PCA → gargalo O(d³) no X-Factor</span><span class="tag bad">INVERTIDA</span></div>
+  <div class="verdict-row"><span class="claim">Cauchy-Schwarz → base do SVM e do PCA</span><span class="tag mid">IMPRECISA</span></div>
+  <div class="verdict-row"><span class="claim">Johnson-Lindenstrauss → núcleo do winnex-nano</span><span class="tag bad">FALSA</span></div>
+  <div class="verdict-row"><span class="claim">Gradient Descent → treina o Qwen3-4B</span><span class="tag bad">FORA DE ESCOPO</span></div>
+  <div class="verdict-row"><span class="claim">Regressões → baseline do sistema</span><span class="tag bad">SEM CAMPO</span></div>
+</div>
+
+<p><strong>Sobre JL:</strong> <code>johnson|lindenstrauss</code> em <code>sg-core/</code> e <code>core/</code> retorna <strong>0 arquivos</strong>. O que existe no <code>docker-winnex-stack</code> (<code>hmc_refinement_service.py:26</code>) é <code>np.random.randn(1024,128)/√128</code> — uma projeção gaussiana aleatória. JL é um teorema sobre a <em>existência</em> de tal mapa com <code>k = O(log n / ε²)</code>; a linha é uma instância, sem verificação de ε, e está em outro diretório.</p>
+
+<p><strong>Sobre Gradient Descent:</strong> o sistema só infere. Não há <code>backward()</code> nem <code>optimizer</code> em nenhum lugar. O Qwen3-4B foi treinado fora; o que o <code>sg-core</code> faz é o forward pass.</p>
+</section>
+
+<hr class="rule">
+
+<section>
+<h2>8. O que fica</h2>
+
+<p>A lista é uma boa introdução ao ML clássico e acerta ao apontar PCA e Cauchy-Schwarz como centrais. Erra o papel de cada um e atribui ao projeto quatro coisas que ele não tem.</p>
+
+<p>O item mais valioso que a lista toca sem saber é a <strong>concentração de energia</strong>: PCA alinha a variância nas primeiras dimensões, e isso é o que transforma um bound válido porém frouxo num mecanismo que poda 75,9% do corpus com prova a 8% do custo. É a única das nove relações que muda o comportamento do produto — e é a que estava faltando na descrição.</p>
+
+<div class="measure">
+  <div class="label">Resumo operacional</div>
+  <p>Um dos nove algoritmos está no código. Dois dos ausentes produzem a mesma ordenação que o cosseno já calcula. O que sustenta o produto não está na lista: é o bound de Cauchy-Schwarz, e ele depende do PCA para ter força.</p>
+</div>
+</section>
+
+<footer>
+<p>Medições feitas sobre <code>winnex-ai-os</code> em 21 de novembro de 2026. Embeddings de <code>arxiv_100k.npy</code> (d=1536). Todos os números reproduzíveis pelos comandos citados no corpo.</p>
+</footer>
+
+</div>

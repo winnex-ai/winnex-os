@@ -1,0 +1,60 @@
+# build output
+build/
+cmake-build-*/
+
+# editor and OS noise
+.vscode/
+.idea/
+*.swp
+.DS_Store
+
+# local artifacts the agent writes
+*.o
+*.a
+*.so
+/tmp/winnex-screenshot.png
+
+# what the agent stores about its own runs: checkpoints and the file copies
+# a rewind restores. These hold the previous contents of edited files, so
+# committing them would publish source the user never chose to publish.
+.winnex/
+
+__pycache__/
+out/
+
+# Build artifacts of the Python front end. They are produced by `pip wheel`, and
+# a wheel in the tree is a wheel nobody can tell from the released one.
+dist/
+build-wheel/
+*.egg-info/
+
+# Analysis documents stay local (workspace convention, commit 5c43be4). A page
+# written to explain a benchmark is not part of what the project builds.
+ANALISE_*.html
+
+# Working directories the attachment/PDF/OCR paths create while a document is
+# being read. They are not source and they are not rebuildable: `.pdfwork/`
+# held the extracted text of a PERSONAL document (92 KB, 432 lines) and
+# `.anexo-tmp/` its page crops — all of it a `git add -A` away from a public
+# history, where it cannot be taken back. Measured 2026-11-16.
+#
+# Leading dot, so the bare names stay available if a real directory ever wants
+# them.
+.anexo-tmp/
+.pdfanalysis/
+.pdfwork/
+.tmp-tests/
+.winnex-tmp/
+
+# ── RASCUNHOS DE DEPURACAO ──────────────────────────────────────────────────
+#
+# MEDIDO 2026-11-25: nove destes diretorios mapeados na arvore, 12 MB, nenhum
+# versionado — e cinco deles nao estavam ignorados. Sao pastas de sonda:
+# existem para uma medicao, respondem uma pergunta e ficam.
+#
+# O padrao e' o NOME, nao o caminho: qualquer `.*-tmp` ou `.*tmp` em qualquer
+# nivel e' rascunho por definicao. Se a medicao vale, ela vira teste em
+# `testes/` com o numero no nome; se nao vale, nao fica na arvore.
+.*-tmp/
+.*tmp/
+.scratch/

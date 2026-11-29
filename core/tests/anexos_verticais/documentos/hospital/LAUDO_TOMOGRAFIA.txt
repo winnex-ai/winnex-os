@@ -1,0 +1,17 @@
+LAUDO DE TOMOGRAFIA COMPUTADORIZADA - TÓRAX
+Paciente: J.C.S.  Sexo: M  Idade: 62 anos
+Data do exame: 2026-11-10
+
+TÉCNICA: Cortes axiais de 1mm, sem contraste endovenoso.
+
+ACHADOS:
+Pulmões com padrão de enfisema centrolobular difuso, predominante em lobos superiores.
+Nódulo pulmonar sólido de 9mm no lobo superior direito, lobo superior, segmento apical.
+Derrame pleural laminar bilateral, maior à direita.
+Aorta torácica com placas ateromatosas calcificadas.
+
+CONCLUSÃO:
+1. Enfisema centrolobular difuso.
+2. Nódulo pulmonar sólido de 9mm no lobo superior direito - recomenda-se acompanhamento
+   com tomografia de controle em 3 meses, conforme diretrizes Fleischner.
+3. Derrame pleural bilateral de pequeno volume.

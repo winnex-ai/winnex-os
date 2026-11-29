@@ -1,0 +1,63 @@
+{
+ "total": 120,
+ "acerto_1": 0.06666666666666667,
+ "formato": 0.16666666666666666,
+ "por_ferramenta": {
+  "Read": {
+   "acertos": 2,
+   "total": 79
+  },
+  "Bash": {
+   "acertos": 4,
+   "total": 39
+  },
+  "Write": {
+   "acertos": 2,
+   "total": 2
+  }
+ },
+ "erros": [
+  {
+   "pergunta": "liste os arquivos .cpp de src/ com contagem de linhas",
+   "esperado": "Bash",
+   "obtido": "Glob"
+  },
+  {
+   "pergunta": "analise esses arquivos",
+   "esperado": "Read",
+   "obtido": "(sem <tool_call>)"
+  },
+  {
+   "pergunta": "Resuma em 2 frases o que diz o anexo 0.",
+   "esperado": "Read",
+   "obtido": "(sem <tool_call>)"
+  },
+  {
+   "pergunta": "Resuma em 2 frases o que diz o anexo 7.",
+   "esperado": "Read",
+   "obtido": "(sem <tool_call>)"
+  },
+  {
+   "pergunta": "analise o diretorio que voce trabalha",
+   "esperado": "Bash",
+   "obtido": "(sem <tool_call>)"
+  },
+  {
+   "pergunta": "o que voce pode fazer",
+   "esperado": "Bash",
+   "obtido": "(sem <tool_call>)"
+  },
+  {
+   "pergunta": "voce pode alterar o que esta no diretorio zenodo",
+   "esperado": "Bash",
+   "obtido": "(sem <tool_call>)"
+  },
+  {
+   "pergunta": "em zenodo tem o diretorio gateway winnex explique o seu funcionamento",
+   "esperado": "Bash",
+   "obtido": "WebSearch"
+  }
+ ],
+ "modelo": "base (zero-shot)",
+ "schema_completo": false
+}

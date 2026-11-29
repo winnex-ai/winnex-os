@@ -1,0 +1,49 @@
+# Credenciais — NUNCA versionar.
+#
+# A senha do SMTP e as contas de FTP vivem em ~/.config/winnex-demo/env e
+# ~/.config/winnex-demo/mail.config.php, modo 0600, fora deste diretório. Este
+# repositório não tem, e não deve ter, nenhuma delas.
+mail.config.php
+env
+*.env
+*.token
+*.secret
+gateway-secret.conf
+
+# O token do gateway mora num .php, então nenhum padrão acima o pega: `*.token`
+# não casa com `_gateway-token.php`. Medido em 2026-11-16 — o arquivo estava em
+# `deploy/`, diretório não rastreado, com 0600, e um `git add -A` o levaria
+# junto com o diretório inteiro.
+*_gateway-token.php
+_gateway-token.php
+ask-gateway-token.php
+
+# Estado em execução — não é código e cresce sem limite.
+site/state/
+site/data/
+*.pyc
+__pycache__/
+
+# Probes de diagnóstico: existiram para descobrir a rede da hospedagem e o
+# comportamento de TLS do PHP. Já cumpriram o papel; o resultado está no README.
+site/probe/
+
+# Workspace de execução do motor (o corpus é versionado; o que o agente
+# escreve nele, não).
+workspace/.winnex/
+.venv/
+venv/
+legacy/
+
+# ── RASCUNHOS DE DEPURACAO ──────────────────────────────────────────────────
+#
+# MEDIDO 2026-11-25: nove destes diretorios mapeados na arvore, 12 MB, nenhum
+# versionado — e cinco deles nao estavam ignorados. Sao pastas de sonda:
+# existem para uma medicao, respondem uma pergunta e ficam.
+#
+# O padrao e' o NOME, nao o caminho: qualquer `.*-tmp` ou `.*tmp` em qualquer
+# nivel e' rascunho por definicao. Se a medicao vale, ela vira teste em
+# `testes/` com o numero no nome; se nao vale, nao fica na arvore.
+.*-tmp/
+.*tmp/
+.scratch/

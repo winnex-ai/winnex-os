@@ -1,0 +1,472 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Winnex Code</title>
+<style>
+  :root {
+    --bg: #0f1115;
+    --bg-elev: #171a21;
+    --bg-sunk: #0b0d11;
+    --line: #262a33;
+    --line-soft: #1e2229;
+    --text: #e6e9ef;
+    --text-dim: #a8b0bd;
+    --text-mute: #6e7683;
+    --accent: #6ea8fe;
+    --accent-dim: #2b5a9e;
+    --good: #57d9a3;
+    --warn: #e8c468;
+    --bad: #f07070;
+    --mono: ui-monospace, "SF Mono", "Cascadia Mono", Menlo, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    --measure: 74ch;
+  }
+  @media (prefers-color-scheme: light) {
+    :root:not([data-theme="dark"]) {
+      --bg: #fcfcfd;
+      --bg-elev: #ffffff;
+      --bg-sunk: #f4f5f8;
+      --line: #dfe2e8;
+      --line-soft: #eaecf1;
+      --text: #14171c;
+      --text-dim: #4a5160;
+      --text-mute: #7b8393;
+      --accent: #1a5fd0;
+      --accent-dim: #b9cdf0;
+      --good: #0f7a4f;
+      --warn: #8a6100;
+      --bad: #b32020;
+    }
+  }
+  :root[data-theme="light"] {
+    --bg: #fcfcfd; --bg-elev: #fff; --bg-sunk: #f4f5f8;
+    --line: #dfe2e8; --line-soft: #eaecf1;
+    --text: #14171c; --text-dim: #4a5160; --text-mute: #7b8393;
+    --accent: #1a5fd0; --accent-dim: #b9cdf0;
+    --good: #0f7a4f; --warn: #8a6100; --bad: #b32020;
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; scroll-padding-top: 70px; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font-family: var(--sans); font-size: 15.5px; line-height: 1.66;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  /* O SUMÁRIO É FIXO, e a página inteira rola ao lado dele: num documento
+     deste tamanho, voltar ao topo para navegar é o que faz o leitor parar. */
+  nav {
+    position: fixed; top: 0; left: 0; bottom: 0; width: 250px;
+    background: var(--bg-elev); border-right: 1px solid var(--line);
+    overflow-y: auto; padding: 18px 0 40px; z-index: 10;
+  }
+  nav .marca {
+    padding: 0 18px 14px; border-bottom: 1px solid var(--line-soft);
+    margin-bottom: 10px;
+  }
+  nav .marca strong { display: block; font-size: 15px; letter-spacing: -.01em; }
+  nav .marca span { font-family: var(--mono); font-size: 10.5px; color: var(--text-mute); }
+  nav a {
+    display: block; padding: 4px 18px; color: var(--text-dim);
+    text-decoration: none; font-size: 12.5px; border-left: 2px solid transparent;
+  }
+  nav a:hover { color: var(--accent); background: var(--bg-sunk); }
+  nav a.topo { font-weight: 600; color: var(--text); margin-top: 10px; font-size: 13px; }
+  nav a.fundo { padding-left: 30px; font-size: 12px; }
+
+  main { margin-left: 250px; padding: 42px 44px 120px; max-width: calc(var(--measure) + 150px); }
+  @media (max-width: 860px) {
+    nav { position: static; width: auto; border-right: 0;
+          border-bottom: 1px solid var(--line); max-height: 42vh; }
+    main { margin-left: 0; padding: 24px 18px 80px; }
+  }
+
+  h1 { font-size: 30px; letter-spacing: -.022em; margin: 0 0 6px; }
+  h2 {
+    font-size: 20px; letter-spacing: -.012em; margin: 52px 0 12px;
+    padding-top: 14px; border-top: 1px solid var(--line);
+  }
+  h2:first-of-type { border-top: 0; padding-top: 0; }
+  h3 { font-size: 15.5px; margin: 30px 0 8px; color: var(--text); }
+  h4 { font-size: 13.5px; margin: 20px 0 6px; color: var(--text-dim);
+       text-transform: uppercase; letter-spacing: .05em; }
+  p, ul, ol { max-width: var(--measure); }
+  ul, ol { padding-left: 22px; }
+  li { margin: 5px 0; }
+  a { color: var(--accent); }
+
+  .sub { color: var(--text-dim); font-size: 15px; margin: 0 0 26px;
+         max-width: var(--measure); }
+  .meta { font-family: var(--mono); font-size: 11px; color: var(--text-mute);
+          margin-bottom: 26px; }
+
+  code {
+    font-family: var(--mono); font-size: .88em; background: var(--bg-sunk);
+    padding: 1.5px 5px; border-radius: 4px; color: var(--text);
+    border: 1px solid var(--line-soft);
+  }
+  pre {
+    background: var(--bg-sunk); border: 1px solid var(--line);
+    border-radius: 8px; padding: 14px 16px; overflow-x: auto;
+    font-family: var(--mono); font-size: 12.5px; line-height: 1.55;
+    max-width: 100%; margin: 14px 0;
+  }
+  pre code { background: none; border: 0; padding: 0; font-size: inherit; }
+
+  table { border-collapse: collapse; margin: 14px 0; font-size: 13.5px;
+          max-width: 100%; display: block; overflow-x: auto; }
+  th, td { text-align: left; padding: 7px 14px 7px 0;
+           border-bottom: 1px solid var(--line-soft); vertical-align: top; }
+  th { color: var(--text-dim); font-weight: 600; font-size: 12px;
+       text-transform: uppercase; letter-spacing: .04em; }
+
+  .nota {
+    border-left: 3px solid var(--accent-dim); background: var(--bg-elev);
+    padding: 12px 16px; border-radius: 0 8px 8px 0; margin: 18px 0;
+    max-width: var(--measure);
+  }
+  .nota.forte { border-left-color: var(--warn); }
+  .nota.grave { border-left-color: var(--bad); }
+  .nota p:first-child { margin-top: 0; }
+  .nota p:last-child { margin-bottom: 0; }
+  .rotulo {
+    display: inline-block; font-family: var(--mono); font-size: 10px;
+    text-transform: uppercase; letter-spacing: .08em;
+    color: var(--text-mute); margin-bottom: 5px;
+  }
+
+  .cartoes { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); margin: 18px 0; }
+  .cartao {
+    background: var(--bg-elev); border: 1px solid var(--line);
+    border-radius: 9px; padding: 13px 15px;
+  }
+  .cartao strong { display: block; font-size: 13.5px; margin-bottom: 3px; }
+  .cartao span { font-size: 12.5px; color: var(--text-dim); }
+
+  .ok { color: var(--good); }
+  .aviso { color: var(--warn); }
+  .erro { color: var(--bad); }
+  .mono { font-family: var(--mono); font-size: .9em; }
+
+  footer {
+    margin-left: 250px; padding: 20px 44px 40px;
+    border-top: 1px solid var(--line); color: var(--text-mute);
+    font-size: 12px; font-family: var(--mono);
+  }
+  @media (max-width: 860px) { footer { margin-left: 0; padding: 20px 18px 40px; } }
+</style>
+</head>
+<body>
+
+<nav>
+  <div class="marca">
+    <strong>Winnex Code</strong>
+    <span>c++20 · 2.7 MB · one dependency</span>
+  </div>
+  <a class="topo" href="#inicio">Início</a>
+  <a class="fundo" href="#oque-e">O que é</a>
+  <a class="fundo" href="#loop">O loop</a>
+  <a class="fundo" href="#camadas">Camadas</a>
+  <a class="topo" href="#modos">Onde o trabalho acontece</a>
+  <a class="fundo" href="#modo-container">container</a>
+  <a class="fundo" href="#modo-device">device</a>
+  <a class="fundo" href="#modo-remote">remote</a>
+  <a class="fundo" href="#modo-plan">plan</a>
+  <a class="topo" href="#comandos">Comandos</a>
+  <a class="topo" href="#credenciais">Credenciais</a>
+  <a class="topo" href="#evidencia">Evidência</a>
+  <a class="fundo" href="#worm">Trilha WORM</a>
+  <a class="fundo" href="#memoria">Memória</a>
+  <a class="topo" href="#atribuicao">Atribuição de anexos</a>
+  <a class="topo" href="#testes">Testes</a>
+  <a class="topo" href="#numeros">Números medidos</a>
+  <a class="topo" href="#limites">Limites conhecidos</a>
+</nav>
+
+<main>
+
+<h1 id="inicio">Winnex Code</h1>
+<p class="sub">Um agente de código escrito em C++20, que fala o protocolo Anthropic
+Messages, executa ferramentas na máquina e mantém o contexto dentro de um
+orçamento — com cada chamada registrada numa cadeia de hash.</p>
+<p class="meta">documentação gerada em 2026-11-17 · fonte: docs/mds/*.md</p>
+
+<h2 id="oque-e">O que é</h2>
+
+<p>O produto tem duas partes e uma consequência:</p>
+
+<div class="cartoes">
+  <div class="cartao">
+    <strong>O motor (C++)</strong>
+    <span>Um binário de 2,7 MB. Fala <code>/v1/messages</code>, roda as
+    ferramentas, mantém o contexto. As únicas dependências são OpenSSL e um
+    <code>nlohmann/json</code> embutido.</span>
+  </div>
+  <div class="cartao">
+    <strong>O front end (Python)</strong>
+    <span>Em <code>python/</code>. Só consome e desenha os eventos JSON do
+    motor — não decide nada.</span>
+  </div>
+  <div class="cartao">
+    <strong>A consequência</strong>
+    <span>Todo passo que o agente dá deixa um registro com hash SHA3-256, encadeado.
+    Alterar um registro quebra a verificação.</span>
+  </div>
+</div>
+
+<div class="nota">
+  <span class="rotulo">Por que isso importa</span>
+  <p>Um agente que roda na sua máquina e mexe nos seus arquivos responde a uma
+  pergunta depois do fato: <strong>o que ele fez?</strong> Todo o resto deste
+  projeto existe para que essa pergunta tenha resposta verificável.</p>
+</div>
+
+<h2 id="loop">O loop</h2>
+
+<p><code>client.cpp</code> é o laço. Três propriedades são deliberadas, e cada
+uma é um defeito que foi evitado:</p>
+
+<pre><code>messages ──▶ POST /v1/messages ──▶ completion
+                                      │
+                    ┌─────────────────┴─────────────────┐
+              wants tools?                        no tools
+                    │                                   │
+        run each, append tool_result              answer, done
+                    │
+                    └──────────────▶ messages</code></pre>
+
+<ul>
+  <li><strong>Um resultado de ferramenta é sempre anexado</strong>, mesmo quando
+  a ferramenta falhou. Pular deixa um bloco <code>tool_use</code> sem resposta,
+  e o provedor recusa a requisição seguinte com um 400 que não diz por quê.</li>
+  <li><strong>Todo bloco <code>tool_use</code> recebe um resultado.</strong> Um
+  modelo pode pedir vários de uma vez; responder só o primeiro deixa o resto
+  pendurado.</li>
+  <li><strong>O laço é limitado.</strong> <code>max_turns</code> para um modelo
+  que não para.</li>
+</ul>
+
+<h2 id="camadas">Camadas</h2>
+
+<pre><code>winnex-code  (o binário, 2.7 MB)
+├── interface      tui · stream · session · main
+├── policy         permission · hooks · foundation
+├── capability     tools · media · search · web · mcp
+├── transport      http · message · retry · client
+├── isolation      container · environment · stack · fleet
+├── evidence       worm · checkpoint · memory
+└── boot           init · stick · fat32</code></pre>
+
+<h2 id="modos">Onde o trabalho acontece</h2>
+
+<p>O <code>winnex_foundation.json</code> de um diretório decide. Ele é criado no
+primeiro uso, e é o arquivo de instrução do projeto.</p>
+
+<div class="nota forte">
+  <span class="rotulo">A inversão</span>
+  <p>Uma instalação é uma ferramenta local. <strong>Um projeto começa em
+  <code>container</code>.</strong></p>
+  <p>O padrão que protege a máquina não deve ser o que você precisa saber pedir.
+  O diretório que não disse nada recebe o modo que não toca em nada, e o usuário
+  sai dele por opção.</p>
+</div>
+
+<h3 id="modo-container"><code>container</code> — o padrão</h3>
+<pre><code>{ "mode": "container", "container_image": "winnex-code-cpp:xy" }</code></pre>
+<p>O agente trabalha dentro de um contêiner descartável, como root, com o
+projeto montado em <code>/work</code>. O contêiner é a fronteira — restrições
+dentro dele não protegem nada e não são aplicadas, porque
+<code>deny_commands</code> existe para proteger <em>esta</em> máquina.</p>
+<p><strong>Medido:</strong> os arquivos escritos chegam ao host pela montagem;
+o <code>~/.ssh</code> do host não é alcançável de dentro; o contêiner é removido
+no fim da sessão.</p>
+
+<h3 id="modo-device"><code>device</code> — esta máquina</h3>
+<pre><code>{ "mode": "device" }</code></pre>
+<p>O agente trabalha na máquina, sob <code>bubblewrap</code> e a raiz permitida.
+Para trabalho que precisa do hardware de verdade: GPU, porta serial, serviço já
+instalado.</p>
+<p><strong>Um defeito corrigido em 2026-11-17:</strong> o <code>--chdir</code>
+recebia <code>"."</code>, e dentro do <code>bwrap</code> o <code>.</code> resolve
+contra a raiz do sandbox. O agente rodava <code>pwd</code> e recebia
+<code>/</code>, não o projeto. Agora recebe o caminho absoluto.</p>
+
+<h3 id="modo-remote"><code>remote</code> — outra máquina</h3>
+<p>Por SSH. Defina <code>remote_host</code>, <code>remote_dir</code> e
+<code>remote_ssh_args</code> no foundation.</p>
+
+<h3 id="modo-plan"><code>plan</code> — leitura apenas</h3>
+<p>Investigação que termina num plano; nada roda. Não é read-only no sentido de
+negar ferramentas: é o modo em que o agente diz o que <em>faria</em>.</p>
+
+<h2 id="comandos">Comandos</h2>
+
+<h3>Rodar o agente</h3>
+<pre><code>winnex-code "&lt;tarefa&gt;"     # uma tarefa, no modo que o foundation declara
+winnex-code              # interativo, quando os dois lados são um terminal
+winnex-code commands     # a lista de comandos
+winnex-code version</code></pre>
+
+<h3>Credenciais</h3>
+<p>Uma chave, qualquer provedor. O programa fala um protocolo
+(<code>/v1/messages</code>), e qualquer endpoint que o fale serve.</p>
+<pre><code>winnex-code key &lt;api-key&gt;          # guarda, modo 0600
+winnex-code key                    # mostra o que está posto, chave mascarada
+winnex-code key --endpoint &lt;url&gt;   # onde o protocolo vive
+winnex-code key --model &lt;nome&gt;     # o que aquele endpoint oferece
+winnex-code key --clear            # remove</code></pre>
+
+<h2 id="credenciais">Credenciais</h2>
+
+<p>O arquivo é <code>~/.config/winnex-code/credentials</code> (ou
+<code>$WNNEX_CONFIG</code>). As variáveis de ambiente
+<code>WNNEX_API_KEY</code> / <code>WNNEX_BASE_URL</code> / <code>WNNEX_MODEL</code>
+sobrepõem o arquivo para um shell.</p>
+
+<h4>Ordem de resolução</h4>
+<ol>
+  <li><code>WNNEX_API_KEY</code></li>
+  <li><code>DEEPSEEK_API_KEY</code></li>
+  <li>o arquivo de credenciais</li>
+</ol>
+
+<div class="nota grave">
+  <span class="rotulo">Removido em 2026-11-17</span>
+  <p>Havia uma terceira fonte que lia o config de um router de terceiro. Foi
+  removida: este é um programa em C++ com o seu próprio config, e depender do
+  arquivo de outro produto significa que a credencial do usuário só funciona
+  enquanto ele mantiver aquele outro produto instalado.</p>
+</div>
+
+<h4>O que NÃO é garantido</h4>
+<ul>
+  <li><strong>Existe uma janela em que a chave em disco não é 0600.</strong> O
+  arquivo temporário nasce com o umask e só depois recebe o <code>chmod</code>.
+  Numa máquina compartilhada, outro usuário lê o temporário durante a escrita.</li>
+  <li><strong>O <code>chmod</code> tem retorno ignorado.</strong> Em FAT a
+  gravação volta sucesso com o arquivo legível por todos.</li>
+  <li><strong>O nome do temporário é fixo.</strong> Duas execuções concorrentes
+  colidem.</li>
+  <li><strong>Atômico, não durável:</strong> sem <code>fsync</code>.</li>
+</ul>
+
+<h2 id="evidencia">Evidência</h2>
+
+<h3 id="worm">Trilha WORM</h3>
+<p>Cada chamada de ferramenta deixa um registro num log append-only com cadeia
+de hash SHA3-256, em <code>&lt;base&gt;/AAAA/MM/DD/records.jsonl</code>. Replay
+da cadeia confere cada <code>prev_hash</code> e cada <code>block_hash</code>
+recalculado.</p>
+
+<div class="nota">
+  <span class="rotulo">O que prova, e o que não prova</span>
+  <p><strong>Prova</strong> que o registro não foi alterado depois do fato, desde
+  que o atacante não reescreveu a cadeia inteira.</p>
+  <p><strong>Não prova</strong> que o registro está completo: uma cauda apagada
+  deixa uma cadeia válida. A completude vem do campo <code>seq</code> conferido
+  contra o último bloco, e isso pega um buraco no meio, não um truncamento.</p>
+</div>
+
+<h3 id="memoria">Memória</h3>
+<p>Três degraus, com escopos diferentes: <code>source</code> (as regras do
+usuário), <code>project</code> (o repositório), <code>session</code> (esta
+conversa). A composição é medida e reportada — quanto do que o agente sabe veio
+de cada degrau.</p>
+
+<h2 id="atribuicao">Atribuição de anexos</h2>
+
+<p>Um documento anexado tem dois trabalhos numa conversa, e o motor mede os
+dois:</p>
+
+<table>
+  <tr><th>medida</th><th>o que responde</th></tr>
+  <tr>
+    <td><code>contribuicao_analise</code></td>
+    <td>Qual dos documentos pesou mais nesta pergunta. É uma fração do total
+    entre os anexos.</td>
+  </tr>
+  <tr>
+    <td><code>contribuicao_resposta</code></td>
+    <td>Quanto o documento aparece no que foi escrito.</td>
+  </tr>
+  <tr>
+    <td><code>forca_analise</code></td>
+    <td>O cosseno cru, sem dividir por ninguém. <strong>É este que cai</strong>
+    quando a conversa se afasta do documento.</td>
+  </tr>
+</table>
+
+<div class="nota forte">
+  <span class="rotulo">Medido 2026-11-17</span>
+  <p>Numa conversa que começa no contrato e se afasta, o cosseno do contrato cai
+  de <strong>0,62 para 0,09</strong> — mas a fração quase não se move
+  (51% → 40%). A razão é aritmética: quando todos os cossenos caem juntos,
+  dividir pelo total preserva a proporção.</p>
+  <p>Uma fração não pode expressar as duas coisas. Por isso as duas existem —
+  e uma sem a outra engana.</p>
+</div>
+
+<h4>O piso de assunto</h4>
+<p>Quando nenhum documento passa de <code>0,399</code>, o sistema responde
+<strong>"nenhum no assunto"</strong> em vez de apontar o menos irrelevante. É a
+diferença entre uma ferramenta de evidência e um resumo plausível.</p>
+
+<h4>Um documento só não tem fração</h4>
+<p>A fração é <code>cosseno / soma</code>. Com um documento,
+<code>soma = cosseno</code>, e a divisão dá 100% sempre — o mesmo número para um
+documento perfeitamente no assunto e um completamente fora dele. O painel esconde
+a fração nesse caso e mostra só a força.</p>
+
+<h2 id="testes">Testes</h2>
+
+<p>O projeto roda a suíte inteira antes de qualquer commit. O gate
+(<code>tools/pre-commit-audit.sh</code>) responde quatro perguntas:</p>
+
+<ol>
+  <li>Compila?</li>
+  <li>Todas as suítes passam — não só as novas?</li>
+  <li>Ficou código órfão?</li>
+  <li>A documentação casa com o binário?</li>
+</ol>
+
+<h2 id="numeros">Números medidos</h2>
+
+<table>
+  <tr><th>medida</th><th>valor</th><th>onde</th></tr>
+  <tr><td>binário</td><td>2,7 MB</td><td><code>build/winnex-code</code></td></tr>
+  <tr><td>linhas de C++</td><td>23.204</td><td><code>src/</code> + <code>include/</code></td></tr>
+  <tr><td>suítes de teste</td><td>36</td><td><code>ctest</code></td></tr>
+  <tr><td>build limpo</td><td>31 s</td><td><code>cmake --build -j4</code></td></tr>
+  <tr><td>suíte inteira</td><td>3,3 s</td><td><code>ctest</code></td></tr>
+  <tr><td>primeiro turno (com carga)</td><td>10,7 s</td><td>turno com 3 anexos</td></tr>
+  <tr><td>turno com encoder vivo</td><td>5,9 s</td><td>-68% sobre o anterior</td></tr>
+</table>
+
+<h2 id="limites">Limites conhecidos</h2>
+
+<div class="nota grave">
+  <span class="rotulo">Dito, não escondido</span>
+  <ul>
+    <li><strong>A cadeia WORM não prova completude.</strong> Uma cauda apagada
+    deixa a cadeia válida.</li>
+    <li><strong>A janela de 0600 nas credenciais.</strong> O temporário nasce
+    com o umask.</li>
+    <li><strong>O encoder ocupa 2,2 GB de RAM</strong> enquanto vivo. É a troca
+    explícita de memória por latência.</li>
+    <li><strong>Concorrência:</strong> o servidor de encoder é único. Duas
+    conversas analisando documentos grandes ao mesmo tempo disputam o mesmo
+    processo.</li>
+  </ul>
+</div>
+
+</main>
+
+<footer>
+  winnex-code · C++20 · OpenSSL + nlohmann/json · BSL 1.1 | pay@winnex.ai<br>
+  Documentação completa em <code>docs/mds/</code>
+</footer>
+
+</body>
+</html>

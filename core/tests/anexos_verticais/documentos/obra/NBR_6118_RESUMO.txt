@@ -1,0 +1,4 @@
+NBR 6118 - PROJETO DE ESTRUTURAS DE CONCRETO
+Cobrimento nominal para laje em ambiente CAA II: 25mm.
+Para viga e pilar em CAA II: 30mm.
+Classe de agressividade ambiental II: risco moderado, urbano.

@@ -1,0 +1,12 @@
+{
+  "container_image": "winnex-code-cpp:xy",
+  "deny_commands": [],
+  "deny_tools": [],
+  "instructions": "This file tells winnex-code how to work in this directory. It was created on first use and you are meant to edit it.\n\nmode decides where the agent works:\n  container  a disposable container, mounted only at this project. Nothing lands on the machine: no packages, no ~/.cache, no /usr/local/bin entries. This is the default and the reason it exists.\n  device     this machine, under bubblewrap and the allowed root. For work that needs the real hardware: a GPU, a serial port, a service already installed.\n  remote     another machine over SSH. Set remote_host below.\n  plan       read-only investigation that ends in a plan; nothing runs.",
+  "mode": "container",
+  "remote_dir": "",
+  "remote_host": "",
+  "remote_ssh_args": "",
+  "verify_commands": [],
+  "writable_paths": []
+}

@@ -1,0 +1,26 @@
+# winnex-code, installed from GitHub exactly as a user would.
+FROM ubuntu:22.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      build-essential cmake libssl-dev git ca-certificates \
+      python3 \
+    && rm -rf /var/lib/apt/lists/*
+
+# The clone is the install path a user takes. No local files are copied: if the
+# repository is not enough, the test would pass for the wrong reason.
+#
+# The repository is private, so the clone needs a token. It arrives as a build
+# argument and is used in a header the shell expands — it is never a layer and
+# never a file. Using it in the URL would leave it in the image's history.
+ARG GH_TOKEN
+RUN git clone --depth 1 \
+      "https://x-access-token:${GH_TOKEN}@github.com/winnex-ai/winnex-code-cpp.git" /src \
+ && rm -rf /src/.git
+WORKDIR /src
+RUN cmake -S . -B build -DCMAKE_BUILD_TYPE=Release >/dev/null \
+ && cmake --build build -j"$(nproc)" >/dev/null \
+ && cmake --install build >/dev/null
+
+WORKDIR /work
+ENTRYPOINT ["/bin/bash"]

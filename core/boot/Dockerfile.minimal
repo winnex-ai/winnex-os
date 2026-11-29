@@ -1,0 +1,208 @@
+# winnex-code-cpp — the minimal bootable system.
+#
+# WHY ALPINE AND NOT UBUNTU
+# -------------------------
+# The earlier image was an exported Ubuntu: 368 MB before compression. The job
+# of this system is to mount filesystems, configure one interface, start one
+# daemon and run one binary. Alpine does that in a tenth of the space, and space
+# on a stick is the difference between booting in 25 seconds and in two minutes.
+#
+# WHAT IS DELIBERATELY ABSENT
+# ---------------------------
+# No systemd, no Python, no package manager at runtime, no compiler. The image
+# carries exactly the boot, the network and the agent. Anything the agent needs
+# to BUILD is built inside its container, which is disposable — that is what the
+# container is for.
+#
+# BSL 1.1 | pay@winnex.ai
+#
+# Build:
+#   docker build -f boot/Dockerfile.minimal -t winnex-min .
+
+# ---- stage 1: build the agent against musl --------------------------------
+#
+# Alpine is musl, this project's host build is glibc. A binary built on glibc
+# does not run here, so it is built here — same source, different libc, and the
+# only difference that shows is the size.
+FROM alpine:3.20 AS agent-build
+
+# zlib-dev: o `core/CMakeLists.txt:36` faz `find_package(ZLIB REQUIRED)`.
+# MEDIDO 2026-11-30, no primeiro build: "Could NOT find ZLIB (missing:
+# ZLIB_LIBRARY ZLIB_INCLUDE_DIR)" — a dependência estava no CMakeLists e não
+# no Dockerfile, e o build parou no configure.
+RUN apk add --no-cache build-base cmake ninja samurai openssl-dev linux-headers zlib-dev
+
+WORKDIR /src
+# ── PREFIXO `core/`: O CONTEXTO DO BUILD É A RAIZ DA ÁRVORE (§146.46) ──
+#
+# MEDIDO 2026-11-30, no `docker build`: `"/sg-core": not found`. O estágio 1b
+# precisa de `sg-core/`, que está ao lado de `core/` e não dentro dele — logo
+# não há contexto único que sirva aos dois com caminhos sem prefixo.
+#
+# A raiz serve aos dois; o custo é este prefixo em cada COPY de `core/`.
+# Build:  docker build -f core/boot/Dockerfile.minimal -t winnex-boot .
+COPY core/CMakeLists.txt ./
+COPY core/include ./include
+COPY core/src ./src
+COPY core/tests ./tests
+COPY core/third_party ./third_party
+COPY core/plugins ./plugins
+COPY core/tools ./tools
+
+# The CMakeLists locates libssl.so.3 by name because the Ubuntu host ships it
+# without the unversioned symlink. On Alpine the unversioned name exists, so the
+# same find_library succeeds; no conditional is needed.
+# The target is still `winnex`; the OUTPUT_NAME is winnex-code, which is the
+# single command the installed system has. Building by the old file name fails
+# with "undefined reference" because nothing produces it any more.
+RUN cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=MinSizeRel \
+ && cmake --build build --target winnex winnex_container_plugin \
+ && strip build/winnex-code
+
+# ---- stage 1b: build the ENGINE against musl too (§146.27) ---------------
+#
+# MEDIDO 2026-11-30: o `mkstick.sh` copiava `sg-core/build/sg-core` para o
+# rootfs — um binário **glibc** (`libc.so.6`) num rootfs **Alpine musl**
+# (`ld-musl-x86_64.so.1`). O pendrive bootaria e o motor não executaria, com
+# o erro mais confuso que um loader dá: "No such file or directory" num
+# arquivo que está ali.
+#
+# A frase desta mesma seção, vinte linhas acima, já valia para o agente e não
+# valia para o motor: *"A binary built on glibc does not run here, so it is
+# built here — same source, different libc"*. Agora vale para os dois.
+#
+# O que o cmake do sg-core precisa além do build-base:
+#   libgomp   OpenMP (o engine usa `-fopenmp`; musl não traz libgomp)
+#   cmake     o projeto exige 3.20+
+# OpenCL NÃO entra: o `forward_gpu.cpp` resolve `libOpenCL.so.1` por `dlopen`
+# em tempo de execução (§136.4), então não há link — o motor sobe em CPU e
+# não quebra sem a placa.
+FROM alpine:3.20 AS engine-build
+
+RUN apk add --no-cache build-base cmake linux-headers libgomp libstdc++
+
+WORKDIR /sg
+# A árvore inteira não entra: o sg-core compila `../core/src/hrr.cpp` (a
+# matemática da memória vem DO motor, não de uma cópia — ver o CMakeLists dele)
+# e aceita `-DWNNEX_CORE_DIR` apontando para onde ele estiver.
+#
+# ── OS CAMINHOS SÃO RELATIVOS AO CONTEXTO DO BUILD, E ELE É `core/` ────
+#
+# MEDIDO 2026-11-30, no primeiro `docker build`: `"/sg-core": not found`.
+# O contexto deste Dockerfile é `core/` — os COPY do agente (`COPY src`,
+# `COPY include`) já o exigem — e eu tinha escrito `COPY sg-core ./sg-core`,
+# que procuraria `core/sg-core`. O sg-core está AO LADO de `core/`, não
+# dentro. Para alcançá-lo o build tem de rodar com contexto na raiz da árvore:
+#
+#     docker build -f core/boot/Dockerfile.minimal -t winnex-boot .
+#
+# e então os caminhos de `core/` ganham o prefixo. Os dez COPY do estágio 1
+# estão com esse prefixo pelo mesmo motivo; sem ele, o estágio 1b não acha
+# NENHUM dos dois lados.
+COPY core/src/hrr.cpp /core/src/hrr.cpp
+COPY core/include /core/include
+COPY sg-core ./sg-core
+
+RUN cmake -S sg-core -B sg-build -DCMAKE_BUILD_TYPE=MinSizeRel \
+      -DWNNEX_CORE_DIR=/core \
+ && cmake --build sg-build --target sg-core sg_converter -j"$(nproc)" \
+ && strip sg-build/sg-core sg-build/sg_converter
+
+# ---- stage 2: the bootable system -----------------------------------------
+FROM alpine:3.20
+
+# The boot, the network, the container runtime and the terminal.
+#
+#   busybox-static  PID 1 and every basic tool, one binary
+#   docker          the environment the agent works in
+#   wpa_supplicant  wireless, for a laptop with no cable
+#   e2fsprogs       mounting the DATA partition
+#   ncurses         a usable shell prompt
+#
+# docker-cli is not enough: this is the daemon too, because the live system has
+# no other.
+RUN apk add --no-cache \
+      busybox-static \
+      libstdc++ \
+      libgcc \
+      docker \
+      docker-cli \
+      wpa_supplicant \
+      dhcpcd \
+      e2fsprogs \
+      e2fsprogs-extra \
+      ncurses \
+      ncurses-terminfo \
+      ca-certificates \
+      openssl \
+      bind-tools \
+      xorg-server \
+      xf86-video-fbdev \
+      xf86-video-vesa \
+      xf86-input-libinput \
+      openbox \
+      networkmanager \
+      networkmanager-cli \
+      yad \
+      ttf-dejavu \
+    && rm -rf /var/cache/apk/*
+
+# The agent and its plugins, built here against musl.
+COPY --from=agent-build /src/build/winnex-code /opt/winnex/winnex-code
+COPY --from=agent-build /src/build/plugins/ /opt/winnex/plugins/
+
+# O MOTOR, construído contra musl no estágio 1b (§146.27).
+#
+# Ele ficou de fora deste Dockerfile até 2026-11-30, e o efeito era um
+# pendrive que boota e não infere: o `mkstick.sh` copiava o binário do HOST
+# (glibc) para um rootfs Alpine (musl), e o motor não executava.
+#
+# O caminho é o que o `winnex-code --init` procura, e o nome é o que o
+# `sg-core` usa como argumento: `<dir do modelo>` é o primeiro argv, e o
+# `model.wnxf` ao lado é escolhido pelo `serve.cpp` antes do safetensors.
+COPY --from=engine-build /sg/sg-build/sg-core /opt/winnex/bin/sg-core
+COPY --from=engine-build /sg/sg-build/sg_converter /opt/winnex/bin/sg_converter
+RUN chmod +x /opt/winnex/bin/sg-core /opt/winnex/bin/sg_converter
+
+# ── O ARRANQUE ENTRA NA IMAGEM (§146.48) ──────────────────────────────
+#
+# MEDIDO 2026-11-30: o `core/boot/launch.sh` existe desde 14/nov, sobe o
+# `sg-core`, espera o `/health` e só então abre o ambiente — e NÃO era copiado
+# para a imagem por nenhum Dockerfile, nem chamado pelo initramfs. O motor
+# ficava no squashfs e ninguém o iniciava.
+#
+# Agora o initramfs executa `/opt/winnex/launch.sh` (ver initramfs-root/init),
+# e ele precisa estar aqui dentro para isso.
+COPY core/boot/launch.sh /opt/winnex/launch.sh
+RUN chmod +x /opt/winnex/launch.sh
+
+# The graphical configurator: network and model, before the agent.
+COPY core/boot/gui/configurador.sh /opt/winnex/configurador.sh
+RUN chmod +x /opt/winnex/configurador.sh
+
+# The config, copied to the CONFIG partition by mkstick.
+COPY core/boot/config/winnex.conf /opt/winnex/winnex.conf.default
+COPY core/winnex_foundation.json /opt/winnex/winnex_foundation.json
+RUN chmod +x /opt/winnex/winnex-code
+
+# The mount points init expects.
+RUN mkdir -p /proc /sys /dev /run /tmp /boot /work /var/lib/docker
+
+# A minimal fstab so a human reading the system can see what is mounted where.
+RUN cat > /etc/fstab <<'FSTAB'
+proc     /proc  proc     defaults           0 0
+sysfs    /sys   sysfs    defaults           0 0
+devtmpfs /dev   devtmpfs mode=0755,nosuid  0 0
+tmpfs    /run   tmpfs    mode=0755,nosuid,nodev 0 0
+tmpfs    /tmp   tmpfs    mode=1777,nosuid,nodev 0 0
+FSTAB
+
+# Boot straight into the agent. This is the shape of a minimal Linux: the kernel
+# starts one process, and that process IS the system. No systemd, no getty, no
+# shell in between that would then start the agent — the agent does the three
+# things PID 1 must do (mount, reap, handle signals) and then opens the prompt.
+ENTRYPOINT ["/opt/winnex/winnex-code", "--init"]
+
+# The image is exported and packed into a squashfs by boot/mkstick.sh, which is
+# the step that needs root (loop devices) and therefore runs on the host.
+CMD []

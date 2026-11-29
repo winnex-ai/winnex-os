@@ -1,0 +1,16 @@
+{
+  "instructions": "winnex-code-cpp is a coding agent written in C++20 with no dependency beyond OpenSSL and nlohmann/json.\n\nLayout: src/ has the implementation, include/winnex/ the headers, tests/ one file per module, plugins/ C-ABI plugins.\n\nConventions:\n- Every non-obvious decision carries a comment saying WHY, and a measured mistake is recorded as such rather than quietly fixed.\n- A test that checks behaviour must exercise the real code path, not a reimplementation of it.\n- No new dependency without a measured reason; the build is small on purpose.\n- Comments and identifiers in English. Commit messages in Portuguese.",
+  "deny_commands": [
+    "rm -rf",
+    "git push",
+    "git reset --hard"
+  ],
+  "deny_tools": [],
+  "verify_commands": [
+    "cmake --build build -j4",
+    "for t in build/test_*; do $t || exit 1; done"
+  ],
+  "plugin_dirs": [
+    "plugins"
+  ]
+}

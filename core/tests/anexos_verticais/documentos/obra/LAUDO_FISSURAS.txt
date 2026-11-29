@@ -1,0 +1,13 @@
+LAUDO DE VISTORIA CAUTELAR - FISSURAS
+Endereço vistoriado: Rua Projetada, 89 - galpão industrial
+Data: 2026-10-22
+
+FISSURAS IDENTIFICADAS:
+1. Fissura vertical de 3mm de abertura no pilar P12, face leste,
+   com comprimento de 1,20m. Classificação: ativa (abertura variável).
+2. Trinca horizontal na viga V8, entre eixos 3 e 4, abertura 1,5mm.
+3. Manchas de umidade na laje de cobertura sobre o eixo 5.
+
+CAUSA PROVÁVEL: recalque diferencial da fundação no eixo 3.
+RECOMENDAÇÃO: monitoramento com fissurômetros por 90 dias antes de
+  qualquer intervenção de reforço estrutural.

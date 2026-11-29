@@ -1,0 +1,18 @@
+{
+  "mcpServers": {
+    "winnex-men": {
+      "type": "stdio",
+      "command": "/men/venv/bin/python",
+      "args": [
+        "-m",
+        "winnex_claude_men.server"
+      ],
+      "env": {
+        "WNNX_MEN_HOME": "/men/home",
+        "WNNX_MEN_DEVICE": "cpu",
+        "HF_HOME": "/men/hf",
+        "PYTHONPATH": "/men/src"
+      }
+    }
+  }
+}

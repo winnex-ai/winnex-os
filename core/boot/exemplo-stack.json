@@ -1,0 +1,10 @@
+{
+  "environment": "meu-projeto",
+  "services": [
+    {"name": "db",      "image": "postgres:16-alpine", "memory": "512m", "ports": [5432],
+     "volumes": ["pgdata:/var/lib/postgresql/data"]},
+    {"name": "api",     "image": "python:3.12-alpine", "memory": "256m", "ports": [8000],
+     "command": "python -m http.server 8000"},
+    {"name": "gateway", "image": "nginx:alpine", "memory": "128m", "ports": [80], "replicas": 2}
+  ]
+}

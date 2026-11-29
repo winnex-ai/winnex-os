@@ -1,0 +1,86 @@
+# What a build context is, decided in one place.
+#
+# MEASURED 2026-11-19: the tree is 5.0 GB and the code in it is 1.9 MB. What
+# makes the difference is artefacts -- build directories, git history, and the
+# models of a component that is not even built here. Copying 5 GB to build 2 MB
+# is the kind of thing that works and costs ten minutes every time.
+#
+# NOT ignored, deliberately:
+#   ocr/llama.cpp     -- the Dockerfile builds it in stage 1
+#   gateway/static    -- the demo page, which used to live outside the tree
+#   config.json       -- the only list of paths the image has
+
+# Build artefacts of every shape. `build/` is a dependency of its own: a copy of
+# it inside the image would make the binary's RUNPATH point at a directory from
+# the machine that built the image.
+# Um diretorio chamado `build` em qualquer profundidade.
+# A forma sem barra final casa com QUALQUER caminho que contenha "build",
+# inclusive `common/build-info.cpp.in` -- foi o que sumiu do contexto em tres
+# builds seguidos, com o erro aparecendo como "File does not exist" longe da
+# causa. A barra final restringe o casamento a DIRETORIOS.
+**/build/
+# `**/build-*/` FOI REMOVIDA, e a razao vale registrar.
+#
+# A regra pretendia excluir diretorios como `build-clean/`. O Docker a le como
+# "qualquer caminho que contenha build-", e `common/build-info.cpp.in` casa --
+# o arquivo que o CMake do llama.cpp precisa para configurar. Ele sumia do
+# contexto, e o erro aparecia como "File does not exist" no meio de um build
+# de 20 minutos, tres vezes seguidas.
+#
+# Nao ha o que excluir: a arvore nao tem mais `build-*`. Uma regra que nao
+# protege nada e que ja custou tres builds nao deve ficar.
+# para o Docker ele e: qualquer caminho que contenha "build-" seguido de
+# qualquer coisa. `common/build-info.cpp.in` casa. O arquivo que o CMake do
+# llama.cpp precisa para configurar sumia do contexto, e o erro que aparecia
+# era "File does not exist" -- longe da causa.
+#
+# A regra agora exige a barra final: so um DIRETORIO chamado build-<algo>.
+# Idem para `build-<algo>`: `**/build-*/` casa `build-info.cpp.in` porque o
+# Docker trata o padrao como texto a partir da raiz, nao como componente de
+# caminho. Escrever a barra no meio restringe ao diretorio.
+**/CMakeFiles/
+**/*.o
+**/*.a
+**/*.so
+
+# The OCR models: 3.4 GB of data, mounted at run time (see Dockerfile).
+ocr/modelos/
+
+# The engine's own artefact directories.
+core/out/
+core/dist/
+
+# Version control: never part of the final image.
+#
+# EXCEPT `ocr/llama.cpp/.git`, and this cost a build: llama.cpp's CMake calls
+# `get_git_info()` to generate `cmake/build-info.cmake` and
+# `common/build-info.cpp.in`, and without the repository it fails with
+# "include could not find requested file". It reads git to decide what version
+# it thinks it is.
+#
+# The exception is narrow on purpose: everything else under `.git` stays out,
+# and stage 1 deletes this one before anything is copied to the runtime image.
+**/.git/
+!ocr/llama.cpp/.git
+**/.gitignore
+
+# Python bytecode and caches.
+**/__pycache__/
+**/*.pyc
+**/.pytest_cache/
+
+# Everything the runtime writes: state, logs, sessions. An image that carried
+# them would ship one machine's history to the next.
+**/.winnex-agent/
+**/.local/state/
+**/logs/
+
+# Secrets must never enter a build context. These are mounted at run time.
+**/gateway-secret.conf
+**/alias-secret.secret
+**/*.token
+**/.env
+
+# Notes and scratch files that live beside the code.
+**/*.md~
+**/analises/

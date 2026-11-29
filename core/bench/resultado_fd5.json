@@ -1,0 +1,15 @@
+[
+  {
+    "id": "D3b",
+    "nivel": "dificil",
+    "passou": true,
+    "detalhe": "faltou na resposta: []",
+    "custo": 0.0067,
+    "turnos": 8,
+    "tokens_novos": 18480,
+    "tokens_cache": 35584,
+    "duracao_s": 12.6,
+    "codigo": 0,
+    "prefixo": "fd5"
+  }
+]

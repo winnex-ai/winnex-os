@@ -1,0 +1,38 @@
+# Regras da raiz de api.winnex.ai
+#
+# POR QUE ESTE ARQUIVO EXISTE
+# ---------------------------
+# Medido em 2026-11-15: `https://api.winnex.ai/data/pedidos.jsonl` respondia
+# 200 com o JSONL inteiro — as perguntas dos visitantes, os hashes de IP e o
+# histórico de cada conversa. Era o webroot servindo o diretório de trabalho
+# da ponte por arquivo, sem regra nenhuma.
+#
+# A ponte só precisa que o PHP escreva e leia esses arquivos pelo sistema de
+# arquivos. Nada em /data/ deve ser baixado pelo navegador.
+#
+# ESTRATÉGIA: negar por padrão, liberar uma lista curta.
+# Negar só /data/ seria mais frágil — o próximo arquivo que o daemon criar
+# (um estado, um lock, um log) nasceria público por esquecimento. Aqui o
+# esquecimento protege.
+
+# Apache 2.4 — negar tudo...
+<IfModule mod_authz_core.c>
+    Require all denied
+
+    # ...e liberar apenas os endpoints públicos e a página, caso exista aqui.
+    # A lista é curta de propósito: cada nome novo aqui é uma decisão.
+    <FilesMatch "^(ask\.php|auth\.php|tlsprobe\.php|index\.html|favicon\.ico)$">
+        Require all granted
+    </FilesMatch>
+</IfModule>
+
+# Apache 2.2 / LiteSpeed
+<IfModule !mod_authz_core.c>
+    Order deny,allow
+    Deny from all
+    <FilesMatch "^(ask\.php|auth\.php|tlsprobe\.php|index\.html|favicon\.ico)$">
+        Allow from all
+    </FilesMatch>
+</IfModule>
+
+Options -Indexes -ExecCGI

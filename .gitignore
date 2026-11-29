@@ -1,0 +1,46 @@
+# Modelos e dados (não são código; ficam fora por tamanho)
+ocr/modelos/
+winnex-models/
+*.gguf
+*.safetensors
+
+# Builds
+core/build/
+core/build-*/
+sg-core/build/
+sg-core/build-*/
+**/CMakeFiles/
+**/CMakeCache.txt
+**/*.o
+**/*.a
+**/*.so
+
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+venv/
+.venv/
+
+# Estado local e segredos
+gateway/gateway-secret.conf
+gateway/data/
+demo/site/state/
+*.log
+error_log
+
+# Reprodutibilidade: guardar só o ESSENCIAL (ver PATENTE/)
+.env
+*.env
+
+# Dossiê de patente: NÃO versionar aqui (confidencial)
+PATENTE/
+
+# llama.cpp é upstream vendorizado (353 MB) — referenciar, não copiar
+ocr/llama.cpp/
+
+# Artefatos de build e saída (1,1 GB em core/out)
+core/out/
+core/build-*/
+sg-core/build-*/
+demo/site/state/

@@ -1,0 +1,38 @@
+# Byte-compiled / build
+__pycache__/
+*.py[cod]
+*.so
+build/
+dist/
+*.egg-info/
+.eggs/
+
+# Test / tooling caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Ambientes virtuais
+.venv/
+venv/
+
+# --- Dados locais: NUNCA versionar -----------------------------------------
+# O índice de memória é cifrado e contém prompts, credenciais antigas
+# (mascaradas no texto, mas ainda presentes em claro nos documentos de
+# origem), chaves e o histórico da máquina. Fica só em ~/.winnex-men.
+index/
+*.key
+secret.key
+*.dec
+men.log
+receipts.jsonl
+observer-state.json
+
+# Chaves e tokens
+.env
+.env.*
+*.token
+*.pem
+*_rsa
+*.p12
+kaggle.json

@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "winnex-claude-men"
+version = "0.1.0"
+description = "Local, proven persistent memory for Claude Code, built on the Madhava vector engine"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "BSL-1.1" }
+authors = [{ name = "Klenio Araujo Padilha" }]
+dependencies = [
+    "winnex-madhava>=1.9.0",
+    "numpy>=1.24",
+    "sentence-transformers>=2.2",
+    "mcp>=2.0",
+]
+
+[project.scripts]
+men = "winnex_claude_men.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["winnex_claude_men*"]

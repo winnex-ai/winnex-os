@@ -1,0 +1,53 @@
+# Segredos e estado — NUNCA versionar.
+#
+# Este diretório guarda mais coisa sensível que o normal:
+#   wg/*.key            chaves privadas WireGuard (o túnel inteiro depende delas)
+#   ts-state.json       estado do Tailscale, com a identidade do nó
+#   gateway-secret.conf token que o site apresenta ao gateway
+#   mail.config.php     credenciais de SMTP
+#   .env / *.env        qualquer credencial por ambiente
+wg/*.key
+wg/wg0.conf
+ts-state.json
+ts.sock
+*.sock
+gateway-secret.conf
+alias-secret.secret
+mail.config.php
+.env
+*.env
+*.token
+*.secret
+
+# Binários e pesos — não são código.
+#
+# bin/ tem o tailscale/tailscaled (75 MB) e models/ tem 7,6 GB de pesos do
+# Qwen. Publicar isso no git seria um repositório que ninguém consegue clonar.
+# Ambos são baixados por script, e o README diz como.
+bin/
+models/
+
+# Estado de execução e resultados de modelo
+*.log
+__pycache__/
+*.pyc
+.venv/
+venv/
+docker-compose.sglang.local.yml
+
+# Backup do Tailscale removido em 2026-11-15 (75 MB de binário + identidade
+# de nó). Fica no disco para reversão; não é código e não vai para o repo.
+.removido-tailscale-*/
+
+# ── RASCUNHOS DE DEPURACAO ──────────────────────────────────────────────────
+#
+# MEDIDO 2026-11-25: nove destes diretorios mapeados na arvore, 12 MB, nenhum
+# versionado — e cinco deles nao estavam ignorados. Sao pastas de sonda:
+# existem para uma medicao, respondem uma pergunta e ficam.
+#
+# O padrao e' o NOME, nao o caminho: qualquer `.*-tmp` ou `.*tmp` em qualquer
+# nivel e' rascunho por definicao. Se a medicao vale, ela vira teste em
+# `testes/` com o numero no nome; se nao vale, nao fica na arvore.
+.*-tmp/
+.*tmp/
+.scratch/

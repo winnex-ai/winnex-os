@@ -1,0 +1,10 @@
+
+  winnex-code-cpp — isolated autonomous environment
+
+  The agent runs INSIDE a container, as root, with the project at /work.
+  This machine is not reachable from inside it: there is no route to the
+  host, and none to the network except the model endpoint.
+
+  everything the agent does dies when you leave.
+  the record of what it did (WORM) stays in /work/.winnex
+

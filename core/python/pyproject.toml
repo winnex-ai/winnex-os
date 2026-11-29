@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "winnex-code"
+
+# NOT "any". The wheel carries a compiled engine, so it is bound to a platform.
+# A wheel tagged none-any with an ELF inside installs on a Mac and fails at the
+# first task — the tag is a promise about the contents.
+#
+# manylinux_2_28_x86_64: glibc 2.28, which every distribution released since
+# 2019 has. The engine is built inside that container for the reason written in
+# build_wheel.sh.
+version = "0.1.0"
+description = "Python front end for the winnex-code C++ agent: the engine reports events, this draws them"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "BSL 1.1" }
+authors = [{ name = "Winnex Brasil Solucoes Empresariais LTDA - ME" }]
+
+# Rich is optional: the terminal interface uses it when installed and falls back
+# to plain lines when not. A package that only works with an optional dependency
+# is a package that fails on the first machine without it.
+dependencies = []
+
+[project.optional-dependencies]
+tui = ["rich>=13"]
+
+[project.scripts]
+winnex-code-interactive = "winnex_code.tui:main"
+
+[tool.setuptools]
+packages = ["winnex_code"]
+
+[tool.setuptools.package-data]
+winnex_code = ["bin/*"]

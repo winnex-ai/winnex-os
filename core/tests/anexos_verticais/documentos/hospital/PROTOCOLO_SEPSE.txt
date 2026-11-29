@@ -1,0 +1,13 @@
+PROTOCOLO DE SEPSE - HOSPITAL SANTA CLARA
+Versão 4.2 - vigência a partir de 2026-08-01
+
+CRITÉRIOS DE SRIS (2 ou mais):
+- Temperatura > 38 graus C ou < 36 graus C
+- Frequência cardíaca > 90 bpm
+- Frequência respiratória > 20 irpm ou PaCO2 < 32 mmHg
+- Leucócitos > 12.000/mm3 ou < 4.000/mm3
+
+ANTIBIÓTICO EMPÍRICO: iniciar em até 1 hora do diagnóstico.
+Alvo de lactato: queda de 10% a cada 2 horas de ressuscitação.
+
+CRITÉRIOS DE UTI: SOFA >= 2 pontos.

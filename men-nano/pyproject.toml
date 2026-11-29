@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "winnex-men-nano"
+version = "0.1.0"
+description = "Memória isolada (docs.winnex.ai + conhecimento geral) para a inferência nativa Winnex"
+requires-python = ">=3.10"
+dependencies = ["numpy", "winnex-madhava>=1.9"]
+
+[project.optional-dependencies]
+datasets = ["pandas", "pyarrow"]
+
+[tool.setuptools]
+packages = ["winnex_men_nano"]
