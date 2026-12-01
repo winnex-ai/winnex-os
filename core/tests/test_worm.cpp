@@ -5,6 +5,7 @@
 // nothing, so the tests alter records and require detection.
 
 #include "winnex/worm.hpp"
+#include "winnex/anexos.hpp"
 
 #include <thread>
 
@@ -185,6 +186,75 @@ void test_two_writers_do_not_fork_the_chain() {
           texto_n.c_str());
 }
 
+// ── O QUE O AGENTE REALMENTE ABRIU (2026-12-01) ─────────────────────────────
+//
+// `RegistroAnexos::marcar_lidos` existia, documentada — "reads the WORM records
+// and marks `lido` on every attachment whose absolute path appears in a `Read`
+// tool call" — e NUNCA ERA CHAMADA. Medido antes da correção:
+//
+//     grep -rn marcar_lidos core/  ->  a declaração e a definição, mais nada
+//
+// O `lido` ficava preso em `false`, e o painel dizia "citado 0x · lido=nao"
+// para um turno em que o agente tinha lido o documento. O número que separa
+// "o documento foi ENTREGUE" de "o documento foi USADO" era sempre zero por
+// construção.
+//
+// Este teste falha se a marcação voltar a não acontecer — e falha também se ela
+// passar a marcar o que não foi lido, que seria o defeito oposto.
+void test_marcar_lidos_le_a_trilha_e_marca_so_o_que_foi_aberto() {
+    const fs::path dir = sandbox / "marcar";
+    fs::create_directories(dir);
+
+    // Dois anexos; só um é lido.
+    const fs::path aberto = dir / "aberto.pdf";
+    const fs::path nao_aberto = dir / "nao_aberto.pdf";
+    { std::ofstream a(aberto); a << "conteudo lido"; }
+    { std::ofstream b(nao_aberto); b << "conteudo ignorado"; }
+
+    const fs::path registro_json = dir / "anexos.jsonl";
+    {
+        std::ofstream r(registro_json);
+        const std::string cam = aberto.string();
+        // o formato que `RegistroAnexos` grava: um objeto por linha
+        r << nlohmann::json({{"caminho", aberto.string()}, {"nome", "aberto.pdf"},
+                             {"media_type", "application/pdf"},
+                             {"bytes", 13}, {"extracao", "texto"},
+                             {"lido", false}, {"turno_lido", 0}}).dump() << "\n";
+        r << nlohmann::json({{"caminho", nao_aberto.string()}, {"nome", "nao_aberto.pdf"},
+                             {"media_type", "application/pdf"},
+                             {"bytes", 17}, {"extracao", "texto"},
+                             {"lido", false}, {"turno_lido", 0}}).dump() << "\n";
+        (void)cam;
+    }
+
+    // A trilha, como o `dispatch_safe` a escreve: a forma do registro real.
+    winnex::Worm trilha((dir / "worm").string());
+    nlohmann::json chamada = {
+        {"tool", "Read"},
+        {"input", {{"file_path", aberto.string()}, {"page", 3}}},
+        {"failed", false}, {"output_bytes", 120}, {"actor", ""}};
+    trilha.append("tool_call", chamada.dump());
+
+    winnex::RegistroAnexos registro(registro_json.string());
+    const std::size_t marcados = registro.marcar_lidos(trilha.caminho_de_hoje(), 1);
+
+    check(marcados == 1, "marcar_lidos marca exatamente o anexo que a trilha cita");
+    const auto anexos = registro.todos();
+    bool o_aberto = false, o_outro = false;
+    for (const auto& a : anexos) {
+        if (a.nome == "aberto.pdf") o_aberto = a.lido;
+        if (a.nome == "nao_aberto.pdf") o_outro = a.lido;
+    }
+    check(o_aberto, "o anexo que a trilha cita fica lido=true");
+    check(!o_outro, "o anexo que a trilha NAO cita fica lido=false");
+
+    // SEM TRILHA, NADA É MARCADO — ausência de prova não vira prova.
+    winnex::RegistroAnexos vazio(registro_json.string());
+    const std::size_t sem_trilha =
+        vazio.marcar_lidos((dir / "nao_existe.jsonl").string(), 2);
+    check(sem_trilha == 0, "sem trilha, nenhum anexo e' marcado como lido");
+}
+
 int main() {
     sandbox = fs::temp_directory_path() / ("winnex_worm_" + std::to_string(::getpid()));
     fs::remove_all(sandbox);
@@ -195,6 +265,7 @@ int main() {
     test_chain_grows_and_verifies();
     test_an_altered_record_is_detected();
     test_a_removed_middle_record_is_detected();
+    test_marcar_lidos_le_a_trilha_e_marca_so_o_que_foi_aberto();
 
     fs::remove_all(sandbox);
     std::printf("\n%s\n", failures ? "FAILURES" : "ALL TESTS PASSED");

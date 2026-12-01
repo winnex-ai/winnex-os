@@ -704,15 +704,23 @@ int main(int argc, char** argv) {
     // disposable environment. The base lives next to the session state, not
     // inside the working directory: an audit the agent can delete is not one.
     //
-    // The base is derived from the session directory, which is where the user
-    // already points $WNNEX_SESSION_DIR. `default_session_dir()` returns
-    // <root>/sessions, so its parent is the root — the same directory the
-    // sessions live in, and NOT the working directory. Measured: taking "../worm"
-    // from the full session path put the log in the project being edited, which
-    // is the one place an audit must not be, because the agent can delete it.
-    std::filesystem::path audit_root = winnex::default_session_dir();
-    if (audit_root.filename() == "sessions") audit_root = audit_root.parent_path();
-    const std::string audit_base = (audit_root / "worm").string();
+    // ── A BASE VEM DA MESMA FUNÇÃO QUE O GATEWAY USA (2026-12-01) ───────
+    //
+    // Esta linha derivava o diretório de `default_session_dir()`, que devolve
+    // `~/.winnex-agent/sessions` SEM olhar `$WNNEX_SESSION_DIR`. O gateway
+    // manda `WNNEX_SESSION_DIR=<sessao da conversa>` e depois procura a trilha
+    // em `<sessao>/worm/AAAA/MM/DD/records.jsonl` (`gateway.py:_trilha_do_dia`).
+    //
+    // Resultado medido: o motor gravava em `~/.winnex-agent/worm/`, o gateway
+    // procurava em `<sessao>/worm/`, e os dois nunca se encontravam —
+    // `trilha_legivel: False` em 100% dos turnos de 01/12, com a trilha
+    // existindo no disco, em outro lugar.
+    //
+    // É a mesma classe do §34: duas implementações de "onde fica a sessão"
+    // divergem no primeiro caso em que a variável importa. Aqui passa a haver
+    // uma: `diretorio_da_sessao()`, a função que o gateway e a CLI já usam.
+    const std::filesystem::path sessao_dir = winnex::diretorio_da_sessao();
+    const std::string audit_base = (sessao_dir / "worm").string();
     static winnex::Worm audit(audit_base);
     context.audit = &audit;
 
@@ -1865,9 +1873,46 @@ int main(int argc, char** argv) {
     client.anexos_do_turno.clear();
     for (const auto& caminho : pdf_paths) client.anexos_do_turno.push_back(caminho);
     for (const auto& caminho : image_paths) client.anexos_do_turno.push_back(caminho);
+
+    // ── O TURNO TAMBÉM É UM ATO, E ELE NÃO DEIXAVA RASTRO (2026-12-01) ──
+    //
+    // MEDIDO: `audit->append` existia em UM lugar (`tools.cpp:2191`, kind
+    // `tool_call`). Um turno que não chamou ferramenta nenhuma não gravava
+    // nada — e são 96,8% dos turnos com anexo (301 de 311).
+    //
+    // A consequência não era cosmética. `_trilha_do_dia` no gateway procura o
+    // arquivo do dia para decidir `trilha_legivel`; sem o registro, o painel
+    // escrevia "não se sabe o que o agente abriu" para um turno que tinha
+    // aberto o documento. E `marcar_lidos` — a função que marca no registro
+    // de anexos o que o agente REALMENTE leu — nunca rodava, porque não havia
+    // trilha para ela ler.
     const auto result = first_content.empty()
                             ? client.run(state.messages, prompt, observer)
                             : client.run_with_content(state.messages, first_content, observer);
+
+    // O REGISTRO DO TURNO, DEPOIS DA CHAMADA E ANTES DE QUALQUER SAÍDA.
+    //
+    // Depois porque `result` é o que se quer registrar; antes de qualquer
+    // `return` porque um turno que termina por erro também é um ato, e é
+    // justamente o que se quer poder auditar depois.
+    //
+    // É deliberadamente magro: o CONTEÚDO da resposta não entra (é saída, e a
+    // saída é onde um segredo apareceria); entra o tamanho, que é o número que
+    // o painel usa. A sessão vai junto porque o arquivo do dia guarda vinte
+    // conversas, e sem ela o bloco não se liga a nenhuma.
+    if (context.audit != nullptr) {
+        winnex::json registro_turno = {
+            {"anexos", static_cast<int>(client.anexos_do_turno.size())},
+            {"pergunta_chars", prompt.size()},
+            {"turnos_do_agente", result.turns},
+            {"tool_calls", result.tool_calls},
+            {"stop_reason", result.stop_reason},
+            {"input_tokens", result.usage.input_tokens},
+            {"output_tokens", result.usage.output_tokens},
+            {"sessao", session_id},
+        };
+        context.audit->append("turno", registro_turno.dump());
+    }
     const double elapsed_seconds =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - started_at).count();
 
@@ -1883,6 +1928,39 @@ int main(int argc, char** argv) {
             winnex::save_session(session_id, updated);
         } catch (const std::exception& exception) {
             std::fprintf(stderr, "warning: could not save session: %s\n", exception.what());
+        }
+    }
+
+    // ── O QUE O AGENTE REALMENTE ABRIU (2026-12-01) ─────────────────────
+    //
+    // `RegistroAnexos::marcar_lidos` existia, estava documentada — "reads the
+    // WORM records and marks `lido` on every attachment whose absolute path
+    // appears in a `Read` tool call" — e NUNCA ERA CHAMADA. Medido:
+    //
+    //     grep -rn marcar_lidos core/  ->  a declaração e a definição, mais nada
+    //
+    // O efeito: `lido` ficava preso em `false` para todo anexo, e o painel
+    // dizia "citado 0x · lido=nao" para um turno em que o agente tinha lido o
+    // documento. O número que separa "o documento foi ENTREGUE" de "o
+    // documento foi USADO" — que é a pergunta que o painel faz — era sempre
+    // zero por construção.
+    //
+    // Roda depois do turno porque a trilha só existe então: é o mesmo motivo
+    // que o comentário do header dá, e a razão de a função receber o arquivo
+    // em vez de achá-lo sozinha.
+    //
+    // A TRILHA É A MESMA QUE O TURNO ACABOU DE ESCREVER: `audit_base` mais o
+    // caminho do dia, calculado pela própria classe para que o formato não
+    // seja reimplementado aqui — foi a reimplementação de "onde fica o
+    // registro" que produziu o defeito de caminho corrigido acima.
+    if (!client.anexos_do_turno.empty() && !registro.vazio()) {
+        const std::string trilha_de_hoje = audit.caminho_de_hoje();
+        if (std::filesystem::exists(trilha_de_hoje)) {
+            const std::size_t lidos = registro.marcar_lidos(trilha_de_hoje, 1);
+            if (lidos > 0) {
+                std::fprintf(stderr, "  [anexos] o agente abriu %zu de %zu\n",
+                             lidos, client.anexos_do_turno.size());
+            }
         }
     }
 

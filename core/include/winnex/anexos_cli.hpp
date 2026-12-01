@@ -39,6 +39,21 @@
 
 namespace winnex {
 
+// O diretório da sessão em vigor: `$WNNEX_SESSION_DIR` quando há uma, o padrão
+// do usuário quando não há.
+//
+// ── POR QUE ISTO É PÚBLICO, E NÃO UM DETALHE DESTE ARQUIVO ────────────────
+// MEDIDO 2026-12-01: o `main.cpp` derivava o diretório da trilha WORM por conta
+// própria (`default_session_dir()`), SEM olhar `$WNNEX_SESSION_DIR`. O gateway
+// manda a variável e procura a trilha em `<sessão>/worm/`; o motor gravava em
+// `~/.winnex-agent/worm/`. As duas pontas nunca se encontravam, e o painel
+// reportava `trilha_legivel: False` em 100% dos turnos — com a trilha existindo
+// no disco, em outro lugar.
+//
+// Uma função e não duas: "onde fica a sessão" é um fato só, e a segunda
+// implementação dele diverge no primeiro caso em que a variável importa.
+std::string diretorio_da_sessao();
+
 // O caminho do registro de uma sessão.
 //
 // A sessão é `$WNNEX_SESSION_DIR` quando há uma; sem ela, o diretório padrão do

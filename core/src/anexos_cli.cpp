@@ -46,18 +46,33 @@ namespace {
 
 namespace fs = std::filesystem;
 
+}  // namespace
+
 //: O diretório da sessão, resolvido UMA vez.
 //:
 //: `$WNNEX_SESSION_DIR` é o que o gateway passa e o que o daemon usa para o
 //: isolamento por conta. Sem ela, cai no padrão do usuário — o mesmo
 //: `default_session_dir()` que o laço usa, para que a rota e o trabalho não
 //: resolvam "sessão" para diretórios diferentes.
+//:
+//: ── ERA `static` DENTRO DO ANÔNIMO, E POR ISSO O `main.cpp` NÃO A ALCANÇAVA ──
+//:
+//: MEDIDO 2026-12-01: a função existia aqui desde sempre, correta, e o
+//: `main.cpp` derivava o diretório da trilha WORM por conta própria — com
+//: `default_session_dir()`, que NÃO olha `$WNNEX_SESSION_DIR`. O motor gravava
+//: em `~/.winnex-agent/worm/` e o gateway procurava em `<sessão>/worm/`.
+//:
+//: A correção não é escrever a mesma lógica no `main`: é esta função deixar de
+//: ser privada. "Onde fica a sessão" é um fato só, e a segunda implementação
+//: dele diverge no primeiro caso em que a variável importa — que foi este.
 std::string diretorio_da_sessao() {
     if (const char* s = std::getenv("WNNEX_SESSION_DIR"); s != nullptr && *s != '\0') {
         return s;
     }
     return default_session_dir();
 }
+
+namespace {
 
 //: Grava uma linha JSON em stdout. É todo o protocolo destas rotas.
 void emitir(const json& valor) {
