@@ -1526,16 +1526,41 @@ int main(int argc, char** argv) {
     if (!options.vetores.empty())
         std::fprintf(stderr, "  [diag] --vetores=%s dim=%d anexos=%zu\n",
                      options.vetores.c_str(), options.dim_vetor, total_anexos);
-    if (!options.vetores.empty() && options.dim_vetor > 0 && total_anexos > 0) {
+    // ── O CORPUS TAMBÉM TEM TRECHOS (§174.37) ───────────────────────────
+    //
+    // MEDIDO 2026-12-01: esta guarda exigia `total_anexos > 0`, e um corpus
+    // não tem anexo. O `--vetores` do corpus era lido e descartado, o bloco
+    // de trechos nunca era montado, e o agente respondia vendo só os NOMES
+    // dos arquivos (`main.cpp:992`) — que é a causa medida da alucinação dos
+    // rios (§172, §174.5).
+    //
+    // A condição que distingue corpus de anexo é a LISTA DE SHAs, e ela não é
+    // um palpite: o `_combinar_wnxc` do gateway grava o formato de anexo SEM
+    // a lista, e o produtor do corpus a grava com os nomes dos artigos. É a
+    // mesma distinção que o `ler_vetores_com_textos` já faz.
+    bool vetores_de_corpus = false;
+    if (!options.vetores.empty() && options.dim_vetor > 0) {
         std::vector<std::vector<float>> vs;
         std::vector<std::uint32_t> dn;
         std::vector<std::string> tx;
+        std::vector<std::string> sh;
         std::string erro_v;
+        // A PRIMEIRA LEITURA TAMBÉM RECEBE AS PÁGINAS (§177: G1).
+        //
+        // Ela só decide `tem_trechos` e `vetores_de_corpus`, e não usa os
+        // textos. Mas o leitor precisa do vetor de páginas para acertar o
+        // deslocamento até os textos — sem ele, lê N elementos errados e
+        // `tem_trechos` sai falso com o arquivo intacto. Foi medido: 7 em vez
+        // de 95.
+        std::vector<std::uint32_t> pg;
         tem_trechos = winnex::ler_vetores_com_textos(
-                          options.vetores, options.dim_vetor, &vs, &erro_v, &dn, &tx) &&
+                          options.vetores, options.dim_vetor, &vs, &erro_v, &dn, &tx,
+                          &sh, &pg) &&
                       !tx.empty();
-        std::fprintf(stderr, "  [diag] tem_trechos=%d textos=%zu\n",
-                     (int)tem_trechos, tx.size());
+        vetores_de_corpus = !sh.empty();
+        std::fprintf(stderr, "  [diag] tem_trechos=%d textos=%zu corpus=%d\n",
+                     (int)tem_trechos, tx.size(), (int)vetores_de_corpus);
+        if (total_anexos == 0 && !vetores_de_corpus) tem_trechos = false;
     }
 
     for (const auto& path : image_paths) {
@@ -1744,7 +1769,13 @@ int main(int argc, char** argv) {
     // documentos pelo orçamento de contexto, e os escolhidos são os mais
     // relevantes para a pergunta — o que os outros são, o `# Text of the
     // attached` abaixo já diz.
-    if (total_anexos > 0) {
+    // ── A SEGUNDA GUARDA, E A MESMA RAZÃO DA PRIMEIRA (§174.37) ─────────
+    //
+    // Era `if (total_anexos > 0)`. O bloco de trechos — leitor, Madhava,
+    // orçamento, commitment — ficava inteiro atrás dela, e um corpus não tem
+    // anexo. Agora ele monta quando há VETORES (de corpus ou de anexo); o
+    // inventário de anexos continua exigindo anexo.
+    if (total_anexos > 0 || tem_trechos) {
         // ── O BLOCO VEM DOS TRECHOS QUANDO HÁ VETORES ───────────────────
         //
         // MEDIDO 2026-11-25: o `bloco_para_prompt` chamava `relevantes()` sem
@@ -1760,23 +1791,29 @@ int main(int argc, char** argv) {
         std::vector<std::uint32_t> dono_do_chunk;
         std::vector<std::string> textos_dos_chunks;
         std::vector<std::string> shas_dos_anexos;
+        //: A página de cada trecho. Vem do `.wnxc` no formato WNXD (§177).
+        //: Vazia nos formatos anteriores — e aí o bloco cita só o nome.
+        std::vector<std::uint32_t> paginas_dos_chunks;
         bool usou_trechos = false;
         if (!options.vetores.empty() && options.dim_vetor > 0) {
             std::string erro_vet;
             if (winnex::ler_vetores_com_textos(options.vetores, options.dim_vetor,
                                                &vetores_do_arquivo, &erro_vet,
                                                &dono_do_chunk, &textos_dos_chunks,
-                                               &shas_dos_anexos) &&
+                                               &shas_dos_anexos, &paginas_dos_chunks) &&
                 !textos_dos_chunks.empty()) {
                 bloco_anexos = registro.bloco_para_prompt_dos_trechos(
                     prompt, turno_da_invocacao, vetores_do_arquivo,
                     dono_do_chunk, textos_dos_chunks,
                     winnex::orcamento_texto_anexo(64u << 10),
-                    nullptr, shas_dos_anexos);
+                    nullptr, shas_dos_anexos, paginas_dos_chunks);
                 usou_trechos = !bloco_anexos.empty();
             }
         }
-        if (!usou_trechos) {
+        // O PADRÃO É DE ANEXO: sem trechos, ele lista o que foi anexado.
+        // Num corpus não há o que listar — e chamá-lo aqui devolveria "" ou,
+        // pior, o inventário de uma sessão que não tem anexo nenhum.
+        if (!usou_trechos && total_anexos > 0) {
             bloco_anexos = registro.bloco_para_prompt(prompt, turno_da_invocacao, 8);
         }
         if (!bloco_anexos.empty()) {

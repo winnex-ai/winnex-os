@@ -71,7 +71,11 @@ bool ler_vetores_com_textos(const std::string& caminho, int dim,
                            std::string* erro,
                            std::vector<std::uint32_t>* dono,
                            std::vector<std::string>* textos,
-                           std::vector<std::string>* shas = nullptr);
+                           std::vector<std::string>* shas = nullptr,
+                           //: A página de cada chunk (formato WNXD).
+                           //: Vazio nos formatos anteriores, e aí o bloco
+                           //: cita o nome do arquivo sem endereço (§177).
+                           std::vector<std::uint32_t>* paginas = nullptr);
 
 }  // namespace winnex
 

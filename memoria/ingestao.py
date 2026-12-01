@@ -74,6 +74,87 @@ class Texto:
     codigo: int = 0
 
 
+#: Onde o OCR nativo do motor responde (§177.52). Mesmo host do encoder: o
+#: `sg-core` é o processo que tem os `.onnx` carregados.
+URL_OCR = os.getenv("WINNEX_OCR_URL", "http://10.100.0.1:30001").strip()
+
+
+def _ocr_do_pdf(caminho: Path) -> tuple[str, str]:
+    """O texto de um PDF SEM camada de texto, pelo OCR nativo do motor.
+
+    Devolve `(texto, origem)`. Vazio quando não há como reconhecer — e vazio
+    NÃO é erro: o chamador continua com o código 3.
+
+    ── O QUE ELE SUBSTITUI (§177.54) ──────────────────────────────────────
+    A mensagem de `extrair` dizia "sem OCR instalado", e o OCR responde em
+    `:30001/v1/ocr` a 0,10 s desde o §177.52. Um PDF escaneado era marcado
+    "sem texto", a página não existia para vetorizar, e a pergunta "o que tem
+    na página 87" era impossível num livro sem camada de texto.
+
+    ── POR QUE RASTERIZAR AQUI ────────────────────────────────────────────
+    A rota recebe RGB CRU, 3 bytes por pixel. PNG/JPEG exigiriam um
+    decodificador no motor; o `pdftoppm` está na mesma família do
+    `pdftotext` que a árvore já usa e escreve PPM — que é RGB cru com um
+    cabeçalho de texto de três linhas.
+
+    ── O TETO É DE PÁGINAS, NÃO DE BYTES ──────────────────────────────────
+    OCR custa ~0,1 s por página, e um livro de 300 páginas levaria 30 s por
+    artigo. `WINNEX_OCR_MAX_PAGINAS` (padrão 20) é o que mantém a ingestão
+    previsível — e as primeiras 20 páginas são onde o assunto de um livro
+    costuma estar declarado.
+    """
+    if caminho.suffix.lower() != ".pdf":
+        return "", ""
+    import re                                            # noqa: PLC0415
+    import tempfile                                      # noqa: PLC0415
+    import urllib.error                                  # noqa: PLC0415
+    import urllib.request                                # noqa: PLC0415
+
+    max_paginas = int(os.getenv("WINNEX_OCR_MAX_PAGINAS", "20") or "20")
+    try:
+        with tempfile.TemporaryDirectory(prefix="wnnx-ocr-") as tmp:
+            # 200 dpi é o que o OCRia espera; `-png` não, `-r` sim: PPM é o
+            # formato sem decodificador do outro lado.
+            subprocess.run(
+                # SEM `-ppm`: esta versão do poppler (22.02) não aceita a
+                # flag, e P6 JÁ É o padrão da saída de cor. MEDIDO
+                # 2026-12-01: `pdftoppm: rc=99` e zero arquivos — o OCR
+                # recebia nada e o código 3 saía como "sem texto".
+                ["pdftoppm", "-r", "200", "-f", "1", "-l", str(max_paginas),
+                 str(caminho), f"{tmp}/p"],
+                capture_output=True, timeout=300, check=False)
+            partes = sorted(Path(tmp).glob("p*.ppm"))
+            if not partes:
+                return "", ""
+            textos = []
+            for parte in partes:
+                dados = parte.read_bytes()
+                # CABEÇALHO PPM (P6): "P6\n<largura> <altura>\n<255>\n".
+                m = re.match(rb"P6\s+(\d+)\s+(\d+)\s+255\s", dados)
+                if not m:
+                    continue
+                largura, altura = int(m.group(1)), int(m.group(2))
+                rgb = dados[m.end():]
+                if len(rgb) < largura * altura * 3:
+                    continue
+                req = urllib.request.Request(
+                    URL_OCR.rstrip("/") + "/v1/ocr", data=rgb,
+                    headers={"content-type": "application/octet-stream",
+                             "x-winnex-largura": str(largura),
+                             "x-winnex-altura": str(altura)})
+                with urllib.request.urlopen(req, timeout=120) as r:
+                    resp = json.loads(r.read())
+                if resp.get("ok") and resp.get("texto", "").strip():
+                    textos.append(resp["texto"].strip())
+            if not textos:
+                return "", ""
+            return "\n\n".join(textos), "ocr"
+    except (OSError, ValueError, subprocess.SubprocessError,
+            urllib.error.URLError, json.JSONDecodeError):
+        # O OCR não respondeu: o código 3 continua sendo a resposta certa.
+        return "", ""
+
+
 def extrair(caminho: Path) -> Texto:
     """O texto de um documento, pelo motor. Sem modelo, sem container.
 
@@ -91,10 +172,46 @@ def extrair(caminho: Path) -> Texto:
 
     origem = (saida.stderr or "").strip().splitlines()
     origem = origem[-1] if origem else ""
-    if saida.returncode == 0 and saida.stdout.strip():
+    # ── "TEM TEXTO" NÃO É "TEM BYTES" (§177.57) ─────────────────────────
+    #
+    # MEDIDO 2026-12-01, com um PDF de imagem gerado para exercitar o OCR:
+    #
+    #   motor --extrair-texto  ->  rc=0 · stdout='\x0c\n' · stderr='texto'
+    #
+    # O `\x0c` é o SEPARADOR DE PÁGINA do `pdftotext`. Um PDF sem camada de
+    # texto produz uma página vazia, e o texto inteiro é esse caractere. O
+    # `stdout.strip()` do Python NÃO remove `\x0c`, então o teste antigo dava
+    # "tem texto": o código 3 nunca chegava, o OCR nunca era chamado, e a
+    # página vazia ia para o índice como se fosse conteúdo.
+    #
+    # A regra: o texto TEM de ter algo além de espaço, quebra de linha e
+    # separador de página. É o que a extração da árvore chama de "sem texto".
+    def _tem_conteudo(t: str) -> bool:
+        return any(not c.isspace() and c != "\x0c" for c in t)
+
+    if saida.returncode == 0 and _tem_conteudo(saida.stdout):
         return Texto(True, texto=saida.stdout, origem=origem, codigo=0)
-    if saida.returncode == 3:
-        return Texto(False, erro="o arquivo foi lido e não tem texto (sem OCR instalado)",
+    if saida.returncode == 0 or saida.returncode == 3:
+        # ── O OCR, QUE EXISTE E NÃO ERA CHAMADO (§177.54) ────────────────
+        #
+        # MEDIDO 2026-12-01: a mensagem dizia "sem OCR instalado" — e o OCR
+        # responde em `:30001/v1/ocr`, 200 em 0,10 s, desde o §177.52. Um PDF
+        # escaneado era marcado "sem texto" e a página não existia para
+        # vetorizar; a pergunta "o que tem na página 87" era impossível num
+        # livro sem camada de texto.
+        #
+        # O OCR do motor recebe RGB CRU (3 bytes por pixel) e as dimensões em
+        # cabeçalho, então quem rasteriza é esta função. `pdftoppm` está na
+        # mesma família do `pdftotext` que a árvore já usa, e rasteriza UMA
+        # página por vez, em PPM — que é RGB cru com um cabeçalho de 3 linhas.
+        #
+        # Falha do OCR não muda o resultado: o código 3 continua sendo a
+        # resposta certa quando não há como extrair texto.
+        texto_ocr, como = _ocr_do_pdf(caminho)
+        if texto_ocr.strip():
+            return Texto(True, texto=texto_ocr, origem=como, codigo=0)
+        return Texto(False, erro="o arquivo foi lido e não tem texto (o OCR não "
+                                 "devolveu texto para as páginas)",
                      origem=origem, codigo=3)
     return Texto(False, erro=(saida.stderr or "").strip()[:300] or "extração falhou",
                  origem=origem, codigo=saida.returncode)
@@ -436,36 +553,61 @@ class _EncoderNativo:
 
 
 def _encoder_nativo():
-    """O encoder do `llama-server`, quando ele responde. None caso contrário."""
+    """O encoder servido pelo `sg-core`, quando ele responde.
+
+    UM ENCODER QUE CAI PARA OUTRO É UMA MEDIÇÃO FALSA (2026-11-30)
+
+    Esta função devolvia `None` em QUALQUER exceção, e o chamador então caía no
+    `Store.load()`, que constrói o `SentenceTransformer` do torch. O comentário
+    anterior chamava isso de "funciona e é caro".
+
+    Não é caro: é OUTRO ENCODER. Um índice gravado por ele tem vetores de outra
+    conta, e a consulta passa a comparar coisas diferentes — com o
+    `manifest["model"]` dizendo `Qwen/Qwen3-Embedding-0.6B` de qualquer forma.
+    O resultado é uma busca que responde, com números, e está errada.
+
+    Um dataset medido em cima disso não mede o produto: mede qual encoder o
+    ambiente escolheu. Por isso a falha agora LEVANTA, com o endereço no texto.
+    Quem quiser o outro encoder pede `WNNEX_MEMORIA_ENCODER=hrr`, que é
+    declarado e fica no manifest.
+
+    É a mesma regra do `embedder_nativo.py` (TREE §55.5): "se o servidor não
+    responde, isto levanta. Não há caminho alternativo".
+    """
     if ENCODER != "nativo":
         return None
     try:
         return _EncoderNativo(URL_EMBED)
-    except Exception:                                     # noqa: BLE001
-        # Endpoint fora do ar ou resposta estranha: a ingestão cai no
-        # `SentenceTransformer`, que funciona e é caro — um admin sobe o
-        # documento de qualquer jeito, só mais devagar.
-        return None
+    except Exception as exc:                              # noqa: BLE001
+        raise RuntimeError(
+            "o encoder '" + _EncoderNativo.IDENTIDADE + "' nao respondeu em "
+            + URL_EMBED + ": " + str(exc)[:200] +
+            ". Nao ha fallback: um indice gravado por outro encoder teria "
+            "vetores de outra conta. Suba o servico "
+            "(systemctl --user start winnex-sg-core) ou peca o encoder da "
+            "stack com WNNEX_MEMORIA_ENCODER=hrr.") from exc
 
 
 def _encoder_da_stack():
     """O encoder da stack, só quando o operador o pediu E o binding existe.
 
-    `WNNEX_MEMORIA_ENCODER=hrr` liga. Ausente, desligado, ou binding
-    indisponível: None — e a ingestão usa o encoder do `Store`, que é o padrão
-    medido como melhor (ver `ENCODER`).
+    `WNNEX_MEMORIA_ENCODER=hrr` liga. Pedido explícito e não atendido LEVANTA:
+    cair no encoder do Store gravaria um índice de 1024 dims num grupo que o
+    operador pediu de 256, com o manifest dizendo 256.
     """
     if ENCODER != "hrr":
         return None
     sg_bpe = _importar_hrr()
     if sg_bpe is None:
-        return None
+        raise RuntimeError(
+            "WNNEX_MEMORIA_ENCODER=hrr foi pedido e o binding `sg_bpe` nao "
+            "esta disponivel; sem fallback para outro encoder")
     try:
         return _EncoderDaStack(sg_bpe)
-    except Exception:                                     # noqa: BLE001
-        # Um binding compilado contra outra versão do numpy falha aqui, e a
-        # ingestão tem de continuar: o encoder do Store é o plano B declarado.
-        return None
+    except Exception as exc:                              # noqa: BLE001
+        raise RuntimeError(
+            "o encoder da stack (hrr) foi pedido e falhou: "
+            + str(exc)[:200] + ". Sem fallback para outro encoder.") from exc
 
 
 def abrir_grupo(grupo: str):

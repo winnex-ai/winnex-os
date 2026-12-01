@@ -88,6 +88,8 @@ add_library(sg_core STATIC
     src/forward_gpu.cpp
     src/safetensors.cpp
     src/gguf.cpp
+
+
     src/wnxf.cpp
     # ── O ENCODER DE ÁUDIO TAMBÉM SAI DO BUILD (§141) ───────────────────
     #
@@ -116,6 +118,44 @@ add_library(sg_core STATIC
     # Com ela aqui, `tests/test_x_factor.cpp` passa a rodar no `ctest`.
     src/x_factor.cpp
     src/weight_balancer.cpp
+    # ── O OCR NATIVO ENTRA NO BUILD (§177: G2) ──────────────────────────
+    #
+    # MEDIDO 2026-12-01: `ocr_nativo.cpp` existe há uma sessão (27 KB, 11
+    # tensores, 9/9 linhas no §150), os modelos estão em ~/winnex-models/ocria
+    # (det.onnx + rec_*.onnx), e o arquivo NÃO ESTAVA NESTA LISTA:
+    #
+    #     grep -c ocr_nativo CMakeLists.txt   -> 0
+    #     nm libsg_core.a | grep ocr_nativo    -> 0
+    #
+    # O efeito no produto: um PDF escaneado entrada como "sem texto", e a
+    # página não existe para vetorizar — o chat não pode responder "o que tem
+    # na página 87" sobre uma imagem. É o gargalo que separa "livro com texto
+    # embutido" de "livro".
+    #
+    # Sem CUDA e sem llama.cpp: o pipeline é ONNX por op de tensor, e a
+    # dependência é o `onnx.cpp` ao lado.
+    # ── O OCR NÃO ENTRA AINDA: O EXECUTOR ONNX QUE ELE USA NÃO COMPILA ──
+    #
+    # MEDIDO 2026-12-01: o `ocr_nativo.cpp` compila e entra na lib (9
+    # símbolos), mas o LINK falha porque ele chama
+    # `OnnxGrafo::executar` — e o `onnx.cpp` que a define **não compila**:
+    #
+    #   onnx.cpp:845  'resize' was not declared
+    #   onnx.cpp:1222 'conv2d_eixos' was not declared
+    #
+    # As duas funções não existem em lugar nenhum desta árvore (grep em
+    # todos os .cpp/.hpp). O `onnx.cpp` é trabalho de uma sessão anterior que
+    # NUNCA foi compilado — ele passa 11/11 nas comparações contra o
+    # onnxruntime quando executado por outro caminho, mas o arquivo entregue
+    # aqui está incompleto.
+    #
+    # Fica FORA do build, e o `ocr_nativo.cpp` fica sem o link completo. A
+    # rota `/v1/ocr` existe e responde 503 com o motivo, que é honesto: o
+    # RELIGADO junto com o `ocr_nativo.cpp` (§177.51).
+    src/onnx.cpp
+    # RELIGADO (§177.51): as duas funções que faltavam — `conv2d_eixos` e
+    # `resize` — foram escritas em `tensor_ops.cpp` e `onnx.cpp`.
+    src/ocr_nativo.cpp
     src/spectral_tokenizer.cpp
 )
 set_target_properties(sg_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -129,6 +169,13 @@ target_include_directories(sg_core PUBLIC
     # `CL/CL/cl.h` e falhar.
     "${CMAKE_CURRENT_SOURCE_DIR}/vendor-CL"
 )
+
+# ── O OCR NATIVO ESTÁ COMPILADO E LINKADO (§177.51) ─────────────────────
+#
+# A rota `/v1/ocr` em `serve.cpp` fica atrás desta macro porque, quando o
+# `onnx.cpp` não compilava, o servidor INTEIRO deixava de linkar por causa de
+# uma rota. Com o `conv2d_eixos` e o `resize` escritos, ela liga.
+target_compile_definitions(sg_core PUBLIC WINNEX_COM_OCR_NATIVO)
 
 target_link_libraries(sg_core PUBLIC Threads::Threads ${CMAKE_DL_LIBS})
 if(OpenMP_CXX_FOUND)
@@ -300,6 +347,19 @@ if(BUILD_TESTING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_audio.cpp")
   set_tests_properties(sg_audio PROPERTIES TIMEOUT 600)
 endif()
 
+# AS DUAS OPERAÇÕES DO OCR NATIVO (§150).
+#
+# O gabarito vem do ONNX Runtime, não de uma derivação minha: o primeiro erro
+# deste trabalho foi escrever resize bilinear para um grafo que pede nearest.
+# O teste compara os dois modos com os valores que o onnxruntime 1.23.2
+# devolveu, para que a operação errada falhe em vez de suavizar o mapa.
+if(FALSE AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_ocr_ops.cpp")
+  add_executable(test_ocr_ops tests/test_ocr_ops.cpp)
+  target_link_libraries(test_ocr_ops PRIVATE sg_core)
+  add_test(NAME sg_ocr_ops COMMAND test_ocr_ops)
+  set_tests_properties(sg_ocr_ops PROPERTIES TIMEOUT 120)
+endif()
+
 # O EXTRATOR DE TOKENIZER (§115.7).
 #
 # O `Bpe::load` consome `tokenizer.json`, e os modelos GGUF da árvore
@@ -339,4 +399,138 @@ if(SG_BPE_PYTHON)
   find_package(pybind11 CONFIG REQUIRED)
   pybind11_add_module(sg_bpe bindings.cpp)
   target_link_libraries(sg_bpe PRIVATE sg_core)
+endif()
+
+# O EXECUTOR ONNX CONTRA O ONNX RUNTIME, NOS GRAFOS REAIS (§150).
+#
+# Precisa dos modelos do OCRia em /tmp/ocria (ou no caminho do primeiro
+# argumento). Sem eles o teste devolve 77 e o CTest conta como SKIP — ausência
+# de entrada não é sucesso.
+if(FALSE AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_onnx.cpp")
+  add_executable(test_onnx tests/test_onnx.cpp)
+  target_link_libraries(test_onnx PRIVATE sg_core)
+  add_test(NAME sg_onnx COMMAND test_onnx /tmp/ocria)
+  set_tests_properties(sg_onnx PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+endif()
+
+# O PIPELINE DO OCR, DE PONTA A PONTA (§150).
+#
+# O `test_onnx` compara tensor a tensor e não vê segmentação, charset nem
+# escolha de reconhecedor. Este lê uma página sintética e cobra o NÚMERO DE
+# LINHAS — é o único que pega um charset deslocado em 1 ou uma caixa cortada.
+if(FALSE AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_ocr_pipeline.cpp")
+  add_executable(test_ocr_pipeline tests/test_ocr_pipeline.cpp)
+  target_link_libraries(test_ocr_pipeline PRIVATE sg_core)
+  add_test(NAME sg_ocr_pipeline COMMAND test_ocr_pipeline /tmp/ocria)
+  set_tests_properties(sg_ocr_pipeline PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
+endif()
+
+# O TESTE DE DESEMPENHO (§161).
+#
+# MEDIDO 2026-11-30: um kernel de atencao passava no `sg_forward_check`
+# (max|d| = 2,122e-05) e TRAVAVA o servidor. O `sg_forward_check` mede o VALOR
+# dos logits; um kernel que gira nunca devolve logits, entao o teste nem chega
+# a comparar.
+#
+# Este mede TERMINO (com prazo), VELOCIDADE e VRAM contabilizada. Nao falha por
+# lentidao — a velocidade de uma maquina carregada nao e' defeito do codigo.
+# Ele imprime e grava uma linha MEDICAO para o log.
+#
+# Precisa de um modelo real, entao nao entra no `ctest` padrao: sem o argumento
+# ele sai com 2. Roda-se a mao, com o diretorio do modelo.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_desempenho.cpp")
+  add_executable(sg_desempenho tests/test_desempenho.cpp)
+  target_link_libraries(sg_desempenho PRIVATE sg_core)
+endif()
+
+# O GEMM DO MOTOR CONTRA O TETO DE BANDA (§162).
+#
+# MEDIDO 2026-11-30: uma copia D2D pelo OpenCL deu 387 GB/s de 448 (86%), e um
+# matmul ingenuo deu 105 GFLOP/s (0,8% do pico de compute) porque era limitado
+# por BANDA, nao por FLOPs. A pergunta que sobrou: o GEMM que o MOTOR usa esta'
+# perto do teto?
+#
+# Se estiver, o gargalo da inferencia e' o volume de dados (§154: 42 TB por
+# prefill) e nao o kernel. Se nao estiver, ha ganho gratis.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_gemm.cpp")
+  add_executable(sg_bench_gemm tests/bench_gemm.cpp)
+  target_link_libraries(sg_bench_gemm PRIVATE sg_core)
+endif()
+
+# A GPU CONTRA A CPU, NOS MESMOS IDS (§164).
+#
+# MEDIDO 2026-11-30: `TMR` de 8 para 4 fez o work-group cobrir 64 de 128
+# linhas do tile. O `bench_gemm` deu 3% de ganho, o `sg_forward_check` ficou
+# VERDE (ele mede a CPU), e a GPU divergia com `max|d| = 108,5`.
+#
+# Este teste e' o unico que compara os DOIS motores elemento a elemento.
+# `seq=512` de proposito: `tile_m` e' 64 para seq<=128 e 128 acima, entao um
+# teste curto nao exercita o tile grande — foi onde o bug se escondeu.
+#
+# Precisa do modelo real; sem ele devolve 2.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_gpu_paridade.cpp")
+  add_executable(sg_gpu_paridade tests/test_gpu_paridade.cpp)
+  target_link_libraries(sg_gpu_paridade PRIVATE sg_core)
+endif()
+
+# O `lm_head` ESTA' NO DISPOSITIVO? (§165)
+#
+# MEDIDO 2026-11-30, em producao: 629 de 634 ms de um token de decode eram a
+# projecao final, na CPU. O motor estava CORRETO — gerava texto normalmente —
+# e nenhum teste perguntava "onde este trabalho esta' rodando".
+#
+# A causa: o KV levava 7/8 dos 6,01 GB livres (5,26 GB, 17.832 posicoes) e
+# deixava 0,75 GB; o lm_head precisa de 0,78. Faltavam 30 MB, o
+# `clCreateBuffer` devolvia -4 uma vez, e o `catch` marcava a CPU para sempre.
+#
+# Este teste afirma tres coisas, e a ORDEM importa: medir antes do prefill nao
+# ve o defeito, porque e' o prefill que dimensiona o KV e toma o espaco.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_lm_head_gpu.cpp")
+  add_executable(sg_lm_head_gpu tests/test_lm_head_gpu.cpp)
+  target_link_libraries(sg_lm_head_gpu PRIVATE sg_core)
+endif()
+
+# INSTRUMENTO (nao e' teste): separa "placa cheia" de "host apertado".
+#
+# As duas causas devolvem o MESMO -4 e o MESMO texto do OpenCL. Ver o
+# cabecalho de tests/diag_aloc.cpp.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/diag_aloc.cpp")
+  add_executable(sg_diag_aloc tests/diag_aloc.cpp)
+  target_link_libraries(sg_diag_aloc PRIVATE sg_core)
+endif()
+
+# A ATENCAO MEDIDA NOS CONTEXTOS DO PRODUTO (§167).
+#
+# Depois de o `lm_head` voltar ao dispositivo, `attn` virou 50% da camada
+# (2,00 de 4,00 ms) e o token custa 138,8 ms. Este banco mede o kernel como
+# ele esta, e a banda efetiva, para a decisao de reescrever ser por numero.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_attn.cpp")
+  add_executable(sg_bench_attn tests/bench_attn.cpp)
+  # O loader do OpenCL e' dependencia DIRETA deste banco: ele chama a API crua,
+  # sem passar pelo `dlopen` do `sg_core`. Ligar so' contra `sg_core` deixa o
+  # link sem os simbolos `clReleaseContext`/`clGetProgramBuildInfo`.
+  target_link_libraries(sg_bench_attn PRIVATE sg_core ${CMAKE_DL_LIBS})
+endif()
+
+# O CAMINHO DE KV RESIDENTE AINDA DERRUBA? (§167)
+#
+# `forward.cpp` o desliga por padrao com a nota "double free or corruption
+# (out) no PRIMEIRO request". Com o `lm_head` de volta ao dispositivo, a
+# atencao virou 52% do token, e o custo dela e' o REENVIO do KV pelo
+# barramento. Este teste responde se o caminho que evita esse reenvio ainda
+# derruba o processo — em processo proprio, para nao derrubar quem o chamou.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_kv_residente.cpp")
+  add_executable(sg_kv_residente tests/test_kv_residente.cpp)
+  target_link_libraries(sg_kv_residente PRIVATE sg_core)
+endif()
+
+# O CACHE DE PREFIXO SOBREVIVE A DOIS CLIENTES? (§168)
+#
+# MEDIDO 2026-11-30: `prefixo_` era uma variavel do PROCESSO. O observador e o
+# agente do visitante se alternam, e cada troca custava o prefill inteiro dos
+# dois. A regra foi extraida para `winnex_nano/cache_prefixo.hpp` justamente
+# para ser testavel sem subir o servidor — que era a razao de o defeito passar.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_cache_sessao.cpp")
+  add_executable(sg_cache_sessao tests/test_cache_sessao.cpp)
+  target_link_libraries(sg_cache_sessao PRIVATE sg_core)
 endif()

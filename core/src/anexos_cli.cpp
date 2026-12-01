@@ -84,7 +84,8 @@ int falhar(const std::string& motivo) {
 //: sairia de números inventados, que é pior que uma recusa.
 bool ler_vetores(const std::string& caminho, int dim, std::vector<std::vector<float>>* out,
                  std::string* erro, std::vector<std::uint32_t>* dono = nullptr,
-                 std::vector<std::string>* shas = nullptr) {
+                 std::vector<std::string>* shas = nullptr,
+                 std::vector<std::uint32_t>* paginas = nullptr) {
     if (dim <= 0) {
         *erro = "--dim-vetor precisa ser positivo";
         return false;
@@ -120,8 +121,10 @@ bool ler_vetores(const std::string& caminho, int dim, std::vector<std::vector<fl
         // Dois magics, e o leitor decide por eles:
         //   0x574E5842 "WNXB"  v1 — 5 campos, sem shas
         //   0x574E5843 "WNXC"  v2 — 6 campos, com shas
-        (magic == 0x574E5843u || magic == 0x574E5842u)) {
-        const bool tem_shas = (magic == 0x574E5843u);
+        //   0x574E5844 "WNXD"  v3 — 7 campos, com shas E n_paginas (§177)
+        (magic == 0x574E5844u || magic == 0x574E5843u || magic == 0x574E5842u)) {
+        const bool tem_shas = (magic == 0x574E5844u || magic == 0x574E5843u);
+        const bool tem_paginas = (magic == 0x574E5844u);
         std::uint32_t dim_arq = 0, n_consulta = 0, n_chunks = 0, n_anexos = 0;
         if (!entrada.read(reinterpret_cast<char*>(&dim_arq), sizeof(dim_arq)) ||
             !entrada.read(reinterpret_cast<char*>(&n_consulta), sizeof(n_consulta)) ||
@@ -139,6 +142,21 @@ bool ler_vetores(const std::string& caminho, int dim, std::vector<std::vector<fl
         // Campo novo, e a ausência dele é LIDA: arquivo da versão 1 não tem a
         // lista, e o `dono` continua sendo posição — o chamador sabe qual dos
         // dois está lendo pelo `shas` vazio.
+        // ── O `n_paginas` VEM ANTES DOS SHAS (§177: G1) ────────────────
+        //
+        // A ORDEM É A DO ESCRITOR, e ela é o que já errou duas vezes nesta
+        // árvore. O `embed_vetores.py` grava, depois dos quatro contadores:
+        //   n_shas + a lista, DEPOIS consulta, matriz, dono, PAGINAS, textos.
+        //
+        // O `n_paginas` fica no CABEÇALHO (junto de `n_shas`), e o VETOR fica
+        // depois de `dono` — a página anda junto com o chunk, e é ali que o
+        // leitor de textos começa a contar.
+        std::uint32_t n_paginas = 0;
+        if (tem_paginas &&
+            !entrada.read(reinterpret_cast<char*>(&n_paginas), sizeof(n_paginas))) {
+            *erro = "cabecalho WNXD sem n_paginas";
+            return false;
+        }
         std::uint32_t n_shas = 0;
         if (tem_shas &&
             entrada.read(reinterpret_cast<char*>(&n_shas), sizeof(n_shas)) &&
@@ -187,6 +205,28 @@ bool ler_vetores(const std::string& caminho, int dim, std::vector<std::vector<fl
             entrada.read(reinterpret_cast<char*>(dono->data()),
                          static_cast<std::streamsize>(n_chunks * sizeof(std::uint32_t)));
         }
+        // ── O VETOR DE PÁGINAS, DEPOIS DO `dono` E ANTES DOS TEXTOS ──────
+        //
+        // A ORDEM É A DO ESCRITOR (§177: G1). Ele grava, nesta sequência:
+        //   ... consulta, matriz, dono, PAGINAS, textos ...
+        //
+        // O `n_paginas` do cabeçalho diz quantas. Um arquivo WNXC (v2) não
+        // tem o campo nem o vetor: `paginas` fica vazia, e o chamador cita o
+        // nome do arquivo como antes — a compatibilidade é declarada.
+        if (paginas != nullptr) {
+            paginas->clear();
+            if (tem_paginas && n_paginas > 0 && n_paginas < 1000000u) {
+                paginas->resize(n_paginas);
+                entrada.read(reinterpret_cast<char*>(paginas->data()),
+                             static_cast<std::streamsize>(n_paginas * sizeof(std::uint32_t)));
+            }
+        } else if (tem_paginas && n_paginas > 0 && n_paginas < 1000000u) {
+            // O chamador não pediu as páginas, mas o arquivo as tem: pular o
+            // vetor é obrigatório, senão o leitor de textos começa no lugar
+            // errado — o desalinhamento que "não estoura, produz texto torto".
+            entrada.seekg(static_cast<std::streamoff>(n_paginas * sizeof(std::uint32_t)),
+                          std::ios::cur);
+        }
         return true;
     }
     // Formato antigo: rebobina e lê tudo como floats.
@@ -230,8 +270,9 @@ bool ler_vetores_com_textos(const std::string& caminho, int dim,
                            std::string* erro,
                            std::vector<std::uint32_t>* dono,
                            std::vector<std::string>* textos,
-                           std::vector<std::string>* shas) {
-    if (!ler_vetores(caminho, dim, vetores, erro, dono, shas)) return false;
+                           std::vector<std::string>* shas,
+                           std::vector<std::uint32_t>* paginas) {
+    if (!ler_vetores(caminho, dim, vetores, erro, dono, shas, paginas)) return false;
     if (dono == nullptr || dono->empty()) {
         // Formato antigo: não há trechos. O chamador cai no ranking padrão.
         if (textos != nullptr) textos->clear();
@@ -256,11 +297,68 @@ bool ler_vetores_com_textos(const std::string& caminho, int dim,
     // faria o leitor de textos começar 4 bytes + a lista ANTES do primeiro
     // `tam` — e o primeiro trecho sairia com lixo no começo. O erro não
     // estoura: produz texto errado, que é o pior tipo.
-    std::size_t extra_shas = 0;
+    // ── O `n_paginas` DO WNXD ENTRA NO DESLOCAMENTO (§177: G1) ───────────
+    //
+    // MEDIDO 2026-12-01, e é o mesmo defeito do comentário abaixo por outro
+    // campo: eu acrescentei `n_paginas` ao cabeçalho no escritor e NÃO o
+    // descontei aqui. O leitor leu os 4 bytes de `n_paginas` como `n_shas`,
+    // a lista de shas saiu deslocada, e `textos` veio com UM elemento em vez
+    // de 95 — `tem_trechos=0`, e o turno caiu na listagem de nomes.
+    //
+    // O erro não estoura: ele devolve menos texto. É a terceira vez na sessão
+    // que este deslocamento morde, e as três custaram uma medição.
+    const bool tem_paginas_aqui = (magic == 0x574E5844u);
+    // ── O `n_paginas` É LIDO DIRETO DO CABEÇALHO, ANTES DE QUALQUER SEEK ──
+    //
+    // MEDIDO 2026-12-01, quinta mordida do mesmo deslocamento e a causa mais
+    // boba das cinco: eu li o campo do stream e DEPOIS o `seekg(pos_shas)`
+    // voltou para antes dele. O valor chegava zerado, o vetor de páginas não
+    // entrava no `pular`, e o leitor começava os textos 380 bytes antes —
+    // `textos=7` com 95 no arquivo.
+    //
+    // O valor está nos 4 bytes seguintes aos cinco contadores. Lê-lo por
+    // `pread`-de-ifstream (um stream próprio) tira a dependência da posição
+    // do stream que o resto da função manipula.
+    std::uint32_t n_paginas_vetor = 0;
+    if (tem_paginas_aqui) {
+        std::ifstream cab(caminho, std::ios::binary);
+        if (cab) {
+            cab.seekg(20, std::ios::beg);
+            if (!cab.read(reinterpret_cast<char*>(&n_paginas_vetor), 4))
+                n_paginas_vetor = 0;
+        }
+    }
+    std::size_t extra_shas = tem_paginas_aqui ? 4 : 0;
+    // ── A LEITURA DO `n_shas` PARTE DE `pos_shas`, NÃO DE ONDE O STREAM ESTÁ
+    //
+    // `tellg()` sobre um stream que já leu até o fim devolve -1, e `-1 + 8`
+    // num `streamoff` é 7 — o `seekg` foi para o byte 7 e tudo depois saiu
+    // deslocado. É a QUARTA vez que este arquivo erra por deslocamento, e a
+    // causa raiz é sempre a mesma: a posição vem de um `tellg()`, não de uma
+    // conta.
+    //
+    // A ORDEM DO CABEÇALHO, DO ESCRITOR E NÃO DA MINHA CABEÇA — outra vez.
+    //
+    // `embed_vetores.py:1406` grava `<7I`:
+    //   magic, DIM, n_consulta, n_chunks, n_arquivos, n_paginas, n_shas
+    // ou seja, `n_shas` está em 24..28, e a lista começa em 28.
+    //
+    // MEDIDO 2026-12-01, contra o arquivo REAL que o escritor produziu:
+    //   byte 20 = 95  (n_paginas)
+    //   byte 24 = 1   (n_shas)
+    //   byte 28 = 64  (o TAM do primeiro sha, que eu lia como n_shas)
+    //
+    // Eu tinha escrito `24 + 4 = 28` supondo `n_paginas` depois de `n_shas`.
+    // Lido em 28, o `n_shas` virava 64, o laço consumia o arquivo e o
+    // `textos` saía com 1 ou 8 elementos.
+    //
+    // No WNXC (v2) o `n_shas` está em 20..24 e a lista começa em 24.
+    const std::streamoff pos_shas =
+        static_cast<std::streamoff>(tem_paginas_aqui ? 24 : 20);
+    entrada.seekg(pos_shas, std::ios::beg);
     std::uint32_t n_shas = 0;
-    const auto pos_shas = entrada.tellg();
     if (entrada.read(reinterpret_cast<char*>(&n_shas), 4) && n_shas > 0 && n_shas < 100000) {
-        extra_shas = 4;
+        extra_shas += 4;
         for (std::uint32_t i = 0; i < n_shas; i++) {
             std::uint32_t tam = 0;
             if (!entrada.read(reinterpret_cast<char*>(&tam), 4)) break;
@@ -269,13 +367,64 @@ bool ler_vetores_com_textos(const std::string& caminho, int dim,
             extra_shas += 4 + tam;
         }
     } else {
-        entrada.seekg(pos_shas);
+        // Sem lista válida: rebobina para depois do campo `n_shas`, que é onde
+        // a consulta começa — a v2 sem lista é tratada assim desde sempre.
+        entrada.seekg(pos_shas + 4, std::ios::beg);
     }
+    // ── DAQUI EM DIANTE A POSIÇÃO VEM DO STREAM, NÃO DE UMA CONTA (§177.24)
+    //
+    // MEDIDO 2026-12-01, e é a diferença de 7 bytes que fazia o leitor achar
+    // 7 textos em 95: o `pular` é relativo ao FIM DOS SHAS (posição 35 neste
+    // arquivo), e não ao fim do cabeçalho (28). Somar a 28 começava 7 bytes
+    // antes e lia lixo como tamanho de trecho.
+    //
+    // A correção não é ajustar a constante: é parar de refazer a conta. O
+    // stream já está no lugar certo — depois dos shas —, e `seekg(cur)` a
+    // partir dele é a única posição que não pode divergir do `ler_vetores`,
+    // que caminhou pelo arquivo com as mesmas leituras.
+    const auto pos_textos_antes = entrada.tellg();
+    if (pos_textos_antes < 0) {
+        *erro = "posicao dos textos ilegivel";
+        return false;
+    }
+    // ── O DESLOCAMENTO ATÉ OS TEXTOS (§177: G1) ──────────────────────────
+    //
+    // `extra_shas` já carrega o `n_paginas` do WNXD (acima). O que falta é o
+    // VETOR de páginas, que o escritor põe DEPOIS do `dono` e ANTES dos
+    // textos — um segundo deslocamento, do mesmo tipo e no mesmo lugar onde
+    // este arquivo já errou duas vezes.
+    // O VETOR DE PÁGINAS ENTRA NO `pular`. Ele NÃO estava: eu o acrescentei
+    // ao escritor e ao cabeçalho, e esqueci a conta — o leitor começou os
+    // textos 95*4 = 380 bytes antes, e leu 7 elementos em vez de 95.
+    //
+    // É a quarta vez na sessão que este deslocamento morde. A regra que fica:
+    // todo campo novo no escritor tem de aparecer AQUI, e o teste é um
+    // round-trip com contagem — não a leitura de um trecho, que pode parecer
+    // certa com o offset errado.
     const std::size_t pular =
         static_cast<std::size_t>(n_consulta) * sizeof(float) +
         static_cast<std::size_t>(n_chunks) * static_cast<std::size_t>(dim_arq) * sizeof(float) +
-        static_cast<std::size_t>(n_chunks) * sizeof(std::uint32_t);
+        static_cast<std::size_t>(n_chunks) * sizeof(std::uint32_t) +
+        static_cast<std::size_t>(n_paginas_vetor) * sizeof(std::uint32_t);
+    // ── A POSIÇÃO DOS TEXTOS VEM DO STREAM, NÃO DE UMA CONTA (§177.24) ───
+    //
+    // MEDIDO 2026-12-01: eram `seekg(28)` + `pular` — e a posição real depois
+    // dos shas é 35, não 28. A diferença de 7 bytes fazia o leitor ler o
+    // tamanho do primeiro trecho no meio de outro inteiro (167772160) e
+    // devolver 7 textos em 95, sem estourar.
+    //
+    // O stream JÁ ESTÁ no fim dos shas: `ler_vetores` o levou até o fim do
+    // vetor de páginas, e é exatamente ali que os textos começam. Somar
+    // `pular` a esta posição é a única conta que não pode divergir do que o
+    // `ler_vetores` caminhou.
+    //
+    // A segunda conta do mesmo layout já divergiu cinco vezes nesta sessão;
+    // esta linha é a que deixa de existir.
     entrada.seekg(static_cast<std::streamoff>(pular), std::ios::cur);
+    if (entrada.tellg() < 0 || entrada.tellg() > std::streamoff(1) << 31) {
+        *erro = "deslocamento dos textos fora do arquivo";
+        return false;
+    }
     if (textos != nullptr) {
         textos->clear();
         textos->reserve(n_chunks);
@@ -327,6 +476,24 @@ json anexo_para_json(const AnexoRegistro& a) {
         {"lido", a.lido},
         {"turno_lido", a.turno_lido},
         {"extracao", a.extracao},
+        // ── O TEXTO, QUE O RESUMO NÃO DEVOLVIA ───────────────────────────
+        //
+        // MEDIDO 2026-12-01: `--resumo-anexos` devolvia tudo MENOS o texto —
+        // `extracao` dizia "ocr-nativo" e o campo ao lado vinha vazio. O
+        // painel não precisava dele, então ninguém notou; mas o turno
+        // SEGUINTE reconstrói o bloco do prompt a partir do que o motor tem
+        // em memória, e quem repovoa essa memória é este JSON.
+        //
+        // O efeito medido: `--resumo-anexos` de uma sessão com o mapa lido
+        // devolvia `texto_extraido: 0 chars` e o turno seguinte não alcançava
+        // o que o anterior tinha lido. O anexo existia, tinha sido lido, e
+        // deixava de existir na pergunta seguinte — a queixa exata do
+        // visitante ("esse anexo deve fazer parte da memória da seção").
+        //
+        // O teto é o MESMO da extração (32 KiB, `adicionar`): o texto já foi
+        // truncado lá, e um segundo teto aqui seria uma segunda verdade sobre
+        // quanto do documento o motor conhece.
+        {"texto_extraido", a.texto_extraido},
         // `null`, e não `0.0`, quando não houve medição: a página mostra "—"
         // para `null` e "0%" para zero, e as duas coisas são diferentes.
         {"contribuicao_analise", a.medidas_analise ? json(a.contribuicao_analise) : json(nullptr)},

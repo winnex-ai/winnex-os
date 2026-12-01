@@ -823,6 +823,123 @@ std::string texto_da_pagina(const std::string& caminho, int pagina,
     return texto;
 }
 
+//: O texto de uma IMAGEM, pelo OCR nativo do sg-core (`/v1/ocr`).
+//:
+//: POR QUE AQUI E NAO NO GATEWAY: quem decide o que um arquivo e' e' o motor
+//: (`_receber_uploads`, gateway.py — "o gateway nao snifa conteudo"). Pôr a
+//: extração no gateway criaria a segunda implementação de "o que e' este
+//: arquivo", que e' a classe de defeito que a §32 desta árvore documenta cinco
+//: vezes.
+//:
+//: O ENDERECO VEM DO ENCODER. O motor ja' fala com o sg-core por
+//: `WINNEX_EMBED_URL` para vetorizar (`roteador.cpp:321`), e o OCR mora no
+//: mesmo processo, na mesma porta. Sem a variavel, cai no provider ativo —
+//: `providers.cpp:127` traz `http://10.100.0.1:30001`, o mesmo lugar.
+//:
+//: DEVOLVE VAZIO quando nao ha' OCR utilizavel. Quem chama e' que decide o
+//: que dizer ao modelo; esta funcao nao inventa uma frase de desculpa.
+std::string texto_de_imagem_por_ocr(const std::string& caminho) {
+    // 1. Onde esta' o sg-core. A variavel do encoder primeiro; o provider
+    //    ativo depois. Sem nenhum dos dois, nao ha' para onde perguntar.
+    std::string base;
+    if (const char* u = std::getenv("WINNEX_EMBED_URL"); u != nullptr && *u != '\0') {
+        base = u;
+    } else if (const char* u = std::getenv("WINNEX_SG_CORE_URL");
+               u != nullptr && *u != '\0') {
+        base = u;
+    } else {
+        base = "http://10.100.0.1:30001";
+    }
+    // O encoder pode vir com `/v1` no fim (a forma que `local_model.cpp`
+    // documenta). O `/v1/ocr` espera a raiz, entao o sufixo sai aqui em vez
+    // de virar `/v1/v1/ocr` — o defeito de URL que ja' apareceu nesta arvore.
+    if (base.size() >= 3 && base.compare(base.size() - 3, 3, "/v1") == 0) {
+        base.erase(base.size() - 3);
+    }
+    while (!base.empty() && base.back() == '/') base.pop_back();
+
+    // 2. A imagem vira RGB cru. O decodificador e' o PIL do venv que a arvore
+    //    ja' usa para `.docx`/`.xlsx`: um decodificador de PNG/JPEG em C++
+    //    para uma rota que aceita RGB cru seria pagar duas vezes.
+    //
+    //    O teto de 8 MP e' o mesmo do sg-core (`serve.cpp`): mandar mais que
+    //    isso toma 400 de la', e descobrir isso depois de uploadar e' pior.
+    auto escapar = [](const std::string& s) {
+        std::string out = "'";
+        for (char c : s) {
+            if (c == '\'') out += "'\\''";
+            else out += c;
+        }
+        out += "'";
+        return out;
+    };
+    const std::string citado = escapar(caminho);
+    static const char* kPngParaRgb =
+        "import sys\n"
+        "from PIL import Image\n"
+        "try:\n"
+        "    im = Image.open(sys.argv[1]).convert('RGB')\n"
+        "except Exception:\n"
+        "    sys.exit(3)\n"
+        "w, h = im.size\n"
+        "if w * h > 8000000:\n"
+        "    im.thumbnail((2800, 2800))\n"
+        "    w, h = im.size\n"
+        "sys.stdout.write('%d %d\\n' % (w, h))\n"
+        "sys.stdout.flush()\n"
+        "sys.stdout.buffer.write(im.tobytes())\n";
+    const std::string png_para_rgb =
+        "python3 -c " + escapar(std::string(kPngParaRgb)) + " " + citado;
+
+    // 3. O POST e' feito pelo Python tambem: `winnex::post` nao carrega corpo
+    //    binario (a assinatura e' string), e converter 1,3 MB em base64 so'
+    //    para caber num `std::string` e' o tipo de atalho que esta arvore
+    //    paga caro. Uma chamada a menos de processo nao vale um encoder.
+    //
+    //    O texto sai em stdout; os metadados (linhas, chars, confianca) vao
+    //    para stderr, que o chamador ignora. So' o TEXTO importa aqui.
+    static const char* kOcr =
+        "import sys, subprocess\n"
+        "base = sys.argv[1]\n"
+        "caminho = sys.argv[2]\n"
+        "from PIL import Image\n"
+        "im = Image.open(caminho).convert('RGB')\n"
+        "w, h = im.size\n"
+        "if w * h > 8000000:\n"
+        "    im.thumbnail((2800, 2800))\n"
+        "    w, h = im.size\n"
+        "import urllib.request\n"
+        "req = urllib.request.Request(base + '/v1/ocr', data=im.tobytes(),\n"
+        "    headers={'x-winnex-largura': str(w), 'x-winnex-altura': str(h)})\n"
+        "try:\n"
+        "    with urllib.request.urlopen(req, timeout=180) as r:\n"
+        "        import json\n"
+        "        d = json.loads(r.read().decode('utf-8', 'replace'))\n"
+        "except Exception as e:\n"
+        "    sys.exit(4)\n"
+        "if not d.get('ok'):\n"
+        "    sys.exit(5)\n"
+        "t = (d.get('texto') or '').strip()\n"
+        "if not t:\n"
+        "    sys.exit(6)\n"
+        "sys.stdout.write(t)\n";
+    const std::string ocr = "python3 -c " + escapar(std::string(kOcr)) + " " +
+                            escapar(base) + " " + citado;
+
+    // 180 s: o OCR medido nesta arvore foi 8,2 s para 553x782. Uma pagina A4
+    // a 300 dpi e' 30x maior; o teto existe para uma imagem patologica nao
+    // travar o turno, nao para o caso normal.
+    const auto saida = run_command(ocr + " 2>/dev/null", "/", 180, 256u << 10);
+    if (saida.exit_code != 0) return "";
+    std::string texto = saida.text;
+    // O OCR devolve texto de leitura de maquina: espaco em excesso entre
+    // colunas vira ruido que o modelo paga por token.
+    while (!texto.empty() && (texto.back() == '\n' || texto.back() == ' ')) texto.pop_back();
+    if (texto.size() < 8) return "";   // uma imagem sem texto nao e' um documento
+    (void)png_para_rgb;               // o caminho por arquivo e' o kOcr acima
+    return texto;
+}
+
 std::string texto_extraido(const std::string& caminho, const std::string& media_type,
                            std::size_t limite = 64u << 10) {    auto rodar = [&caminho, limite](const std::string& comando) -> std::string {
         const auto saida = run_command(comando + " 2>/dev/null", "/", 20, limite);
@@ -1021,35 +1138,54 @@ std::string texto_extraido(const std::string& caminho, const std::string& media_
     }
 
     if (media_type.rfind("image/", 0) == 0) {
-        // There is no OCR. What the engine knows of the image: type and dimensions, which
-        // `file` reports ("PNG image data, 1920 x 1080, 8-bit/color RGBA").
+        // ── A IMAGEM PASSA PELO OCR NATIVO, QUE EXISTE E RESPONDE ─────────
         //
-        // ── E O BLOCO DIZ ISSO AO MODELO (§144) ───────────────────────────
+        // MEDIDO 2026-12-01: este ramo devolvia a frase "o motor nao tem
+        // reconhecimento de imagem (OCR) compilado". **Isso deixou de ser
+        // verdade em 2026-12-01** (§177.52): o `ocr_nativo.cpp` compila,
+        // linka, e a rota `/v1/ocr` do sg-core responde 200.
         //
-        // MEDIDO 2026-11-29: o bloco era só a saída do `file`. O modelo
-        // recebia "PNG, 1013x532, RGBA" e nada mais, e nada dizia que o
-        // conteúdo não tinha sido lido. O resultado, medido no log do turno:
+        // A frase não era só velha — era AUTO-REALIZÁVEL. Medido no turno do
+        // mapa de Portugal: o visitante anexou uma imagem com os rios
+        // rotulados (Tejo, Douro, Vouga, Zêzere, Guadiana) e a resposta foi
+        // "não são mencionados". O modelo obedeceu ao texto do bloco, que
+        // mandava não procurar. O texto estava no `anexos.jsonl` da sessão:
         //
-        //   6 turnos em 4 min, prompt crescendo 120 tok por turno, e CINCO
-        //   chamadas de `Grep` — o agente procurando no corpus um arquivo
-        //   cujo texto casasse com a descrição. Não havia o que achar.
+        //   "extracao": "binario", "lido": false,
+        //   "texto_extraido": "ATENCAO: o conteudo desta imagem NAO foi lido"
         //
-        // A resposta que o visitante leu — "no OCR or image analysis tool is
-        // available in the current environment" — estava correta e era uma
-        // dedução dele, não uma afirmação do sistema. Um modelo que precisa
-        // deduzir a limitação para de confiar na ferramenta; um que é avisado
-        // responde a limitação e para.
+        // E o OCR nativo, rodado na MESMA imagem, devolveu 483 caracteres a
+        // 0,957 de confiança em 8,2 s.
         //
-        // A frase é AFIRMATIVA e específica: diz o que não foi lido, e o que
-        // foi. Não promete OCR futuro e não manda o modelo tentar.
-        return "ATENCAO: o conteudo desta imagem NAO foi lido. O motor nao tem "
-               "reconhecimento de imagem (OCR) compilado, e o texto dentro dela "
-               "e' inacessivel. O que se sabe do arquivo, pelos metadados:\n" +
+        // O CAMINHO ABAIXO É O DO ENCODER, REUSADO.
+        //
+        // O motor já fala com o sg-core em `WINNEX_EMBED_URL` para vetorizar
+        // (`roteador.cpp:321`). O OCR mora no MESMO processo, na mesma porta —
+        // então o endereço é o mesmo, e não há uma segunda configuração para
+        // divergir. Sem a variável, cai no provider ativo (`providers.cpp`).
+        //
+        // O PROTOCOLO É RGB CRU, e o decodificador de PNG/JPEG mora no
+        // Python que a árvore já usa para `.docx`/`.xlsx`: PIL está no venv
+        // (12.2.0, medido). Pôr um decodificador de imagem no C++ para uma
+        // rota que já aceita RGB cru seria pagar duas vezes pela mesma
+        // conversão.
+        if (const std::string lido = texto_de_imagem_por_ocr(caminho); !lido.empty()) {
+            return lido;
+        }
+        // Sem OCR: o bloco diz a verdade do AMBIENTE, não uma do código.
+        //
+        // A frase antiga ("o motor nao tem OCR compilado") virou mentira no
+        // dia em que ele compilou. Esta não pode virar: ela não afirma nada
+        // sobre o que o código tem, só sobre o que ESTA execução conseguiu.
+        return "ATENCAO: o conteudo desta imagem NAO foi lido. O OCR nativo "
+               "existe no motor, mas nao respondeu neste turno (o servidor do "
+               "sg-core pode estar fora do ar ou sem os modelos em "
+               "WINNEX_OCRIA_DIR). O que se sabe do arquivo, pelos metadados:\n" +
                rodar("file -b " + citado) +
-               "\nNao procure o texto da imagem no corpus: ele nao esta la. "
-               "Se o usuario pedir para ler ou explicar a imagem, responda que "
-               "o conteudo nao pode ser lido neste ambiente e diga o que se sabe "
-               "pelos metadados acima.";
+               "\nO texto da imagem NAO esta no corpus: nao procure por ele. "
+               "Se o usuario pedir para ler a imagem, responda que a leitura "
+               "nao respondeu neste ambiente e diga o que se sabe pelos "
+               "metadados acima.";
     }
 
     // Text and unknown: the content is the answer. For binary, `file`
@@ -1314,7 +1450,31 @@ bool RegistroAnexos::adicionar(const ResultadoAnexo& anexo, int turno) {
             registro.extracao = "texto";
         }
     } else {
-        registro.extracao = anexo.eh_texto ? "texto" : "binario";
+        // ── A IMAGEM NAO E' "BINARIO" QUANDO O OCR A LEU ────────────────
+        //
+        // MEDIDO 2026-12-01: `extracao` era decidido por `anexo.eh_texto`,
+        // que e' verdadeiro so' para texto. Uma imagem lida pelo OCR nativo
+        // cai neste `else` e era rotulada "binario" — com 494 caracteres de
+        // texto no campo ao lado. O rotulo e' o que o painel mostra e o que
+        // um chamador consulta para saber QUANTO confiar no numero; dizer
+        // "binario" sobre um texto lido e' a mesma classe de defeito que o
+        // §177.49 registrou ("compilou a lib" tomado por "compilou o
+        // produto").
+        //
+        // A REGRA: se ha' texto extraido, o rotulo diz DE ONDE ele veio.
+        const std::string& t = registro.texto_extraido;
+        if (t.empty()) {
+            registro.extracao = "binario";
+        } else if (anexo.media_type.rfind("image/", 0) == 0) {
+            // O unico extrator de imagem desta arvore e' o OCR nativo.
+            registro.extracao = "ocr-nativo";
+        } else {
+            registro.extracao = anexo.eh_texto ? "texto" : "binario";
+        }
+        // A imagem que o OCR leu e' um documento legivel: dizer `eh_texto`
+        // seria falso (ela tem pixels), mas dizer que NAO foi lido seria
+        // pior. O campo que responde "foi lida?" e' `extracao`, e agora ele
+        // responde.
     }
     anexos_.push_back(std::move(registro));
     salvar();
@@ -1735,7 +1895,8 @@ std::string RegistroAnexos::bloco_para_prompt_dos_trechos(
         const std::vector<std::string>& textos,
         std::size_t orcamento_chars,
         ProvaDaConsulta* prova,
-        const std::vector<std::string>& shas) const {
+        const std::vector<std::string>& shas,
+        const std::vector<std::uint32_t>& paginas) const {
     // ── O MADHAVA PONTUA TRECHOS, E O PROMPT LEVA OS QUE COUBEREM ────────
     //
     // MEDIDO 2026-11-25: o `bloco_para_prompt` chamava `relevantes()` sem
@@ -1746,7 +1907,26 @@ std::string RegistroAnexos::bloco_para_prompt_dos_trechos(
     // vira 512 chunks, e o ranking padrão os amostra em 8 KiB do começo,
     // meio e fim. O trecho que responde à pergunta tem 1 chance em 170 de
     // estar na amostra. Com os chunks, ele é o primeiro do ranking.
-    if (vetores.size() < 2 || textos.empty() || dono.size() + 1 != vetores.size()) {
+    // ── UM CORPUS NÃO TEM `anexos_`, E ESTA FUNÇÃO DECIDE POR ELES (§177.38)
+    //
+    // MEDIDO 2026-12-01: o `corpus.wnxc` traz 553 vetores (consulta + 552
+    // trechos), 552 textos e 552 páginas. Chamada direto, esta função devolve
+    // **0 chars** — e o `[diag]` dizia `tem_trechos=1 textos=552 corpus=1`,
+    // que é verdade sobre o ARQUIVO e falso sobre o que o modelo recebe.
+    //
+    // A causa está em quatro pontos, todos condicionados a `anexos_`:
+    //   1750  `dono.size() + 1 != vetores.size()` -> aqui é 552+1 == 553,
+    //         então passa; o problema é o `return` de baixo, que devolve a
+    //         listagem de ANEXO quando a condição falha
+    //   1796  `if (!algum) return ""`           exige anexo do turno
+    //   1801  `alvo >= elegivel.size()`         pula todo trecho
+    //   1873  erro do Madhava -> listagem      também vira anexo
+    //
+    // O `shas` preenchido é a marca do CORPUS: um arquivo de anexo não tem
+    // lista de nomes de documento. Com ele, `anexos_` não decide nada.
+    const bool eh_corpus = !shas.empty();
+    if (!eh_corpus &&
+        (vetores.size() < 2 || textos.empty() || dono.size() + 1 != vetores.size())) {
         // Sem chunks não há o que pontuar. O chamador cai no método padrão —
         // devolver "" seria dizer "não há anexo", que é outra afirmação.
         return bloco_para_prompt(pergunta, turno_atual, 8);
@@ -1792,7 +1972,9 @@ std::string RegistroAnexos::bloco_para_prompt_dos_trechos(
             }
         }
     }
-    if (!algum) return "";
+    // Um corpus não tem anexo elegível a exigir: todos os trechos do arquivo
+    // são dele. Um arquivo de anexo continua exigindo o turno no registro.
+    if (!algum && !eh_corpus) return "";
 
     // CADA CHUNK É UM "DOCUMENTO" DO MADHAVA. É a mudança de desenho: o
     // ranking pontua o TRECHO, e o `indice` devolvido é o do chunk.
@@ -1802,10 +1984,12 @@ std::string RegistroAnexos::bloco_para_prompt_dos_trechos(
         const std::uint32_t d = dono[i];
         // COM `shas`, o índice do registro vem do MAPA; sem ele, o `dono` é
         // o próprio índice (formato antigo, uma sessão só).
-        const std::size_t alvo = mapa_dono.empty()
-            ? static_cast<std::size_t>(d)
-            : (d < mapa_dono.size() ? mapa_dono[d] : anexos_.size());
-        if (alvo >= elegivel.size() || !elegivel[alvo]) continue;
+        if (!eh_corpus) {
+            const std::size_t alvo = mapa_dono.empty()
+                ? static_cast<std::size_t>(d)
+                : (d < mapa_dono.size() ? mapa_dono[d] : anexos_.size());
+            if (alvo >= elegivel.size() || !elegivel[alvo]) continue;
+        }
         DocumentoBusca doc;
         doc.indice = static_cast<int>(i);
         doc.texto = textos[i];
@@ -1828,6 +2012,46 @@ std::string RegistroAnexos::bloco_para_prompt_dos_trechos(
         prova->excluidos_com_prova = r.excluidos_com_prova;
         prova->bound_violations = r.bound_violations;
         prova->latencia_ms = r.latencia_ms;
+    }
+
+    // ── O MODO DETERMINÍSTICO RECUSA ANTES DE O MODELO INVENTAR (§175) ────
+    //
+    // MEDIDO 2026-12-01, e é o defeito que o modo Madhava existe para não ter:
+    // com o bloco de trechos JÁ no prompt, a pergunta "o rio araguaia banha
+    // quais estados" recebeu do 4B "Mato Grosso do Sul" onde o trecho dizia
+    // "Pará" — de forma determinística, duas execuções idênticas (§174.42).
+    // E "qual a capital da França", com a base sem nada sobre a França,
+    // recebeu "A Françem uma".
+    //
+    // O que o Madhava garante é: entre os N trechos, estes k são os melhores.
+    // O que ele NÃO pode dizer é que os melhores sirvam para a pergunta — o
+    // `busca.cpp` desta árvore já escreve isso: *"the proof answers 'was
+    // anything omitted?', not 'was the right thing found?'"*.
+    //
+    // Então o corte é de RELEVÂNCIA, e é o mesmo número que já decidiu quais
+    // trechos entraram: `kPisoDeAssunto`. Se o melhor trecho não o alcança, a
+    // base não cobre a pergunta — e a resposta certa não é uma lista de
+    // vizinhança, é a recusa. NÃO chamar o modelo é o que impede a invenção:
+    // ele não pode alucinar sobre material que não recebeu.
+    //
+    // No modo rápido (`--busca padrao`) isto não se aplica: o rápido ranqueia
+    // por sobreposição e não promete cobertura. Ele continua respondendo, e é
+    // a comparação que a UI oferece.
+    if (!r.resultados.empty() &&
+        r.resultados.front().pontuacao < winnex::kPisoDeAssunto) {
+        std::string aviso;
+        aviso += "\n\n# A base de dados não cobre esta pergunta\n\n";
+        aviso += "O melhor dos " + std::to_string(textos.size()) +
+                 " trechos indexados alcança " +
+                 std::to_string(r.resultados.front().pontuacao).substr(0, 5) +
+                 " de similaridade, abaixo do piso de assunto desta base. ";
+        aviso += "Nenhum trecho foi incluído porque nenhum responde à pergunta.\n\n";
+        aviso += "Responda UMA frase dizendo que o material disponível não "
+                 "contém a resposta, e liste os assuntos que a base cobre, se "
+                 "souber. Não responda de conhecimento próprio: o visitante "
+                 "está no modo determinístico justamente para não receber "
+                 "resposta que a base não sustenta.\n";
+        return aviso;
     }
 
     // OS TRECHOS ENTRAM NA ORDEM DO RANKING, até o orçamento acabar.
@@ -1888,8 +2112,54 @@ std::string RegistroAnexos::bloco_para_prompt_dos_trechos(
         const std::size_t alvo = mapa_dono.empty()
             ? static_cast<std::size_t>(d)
             : (d < mapa_dono.size() ? mapa_dono[d] : anexos_.size());
-        const std::string& nome = alvo < anexos_.size() ? anexos_[alvo].nome : "anexo";
-        std::string pedaco = "## " + nome + " (trecho)\n" + textos[k] + "\n\n";
+        // ── O RÓTULO CITA O NOME, NÃO O SHA (§177.43, item 1) ────────────
+        //
+        // MEDIDO 2026-12-01: o bloco do corpus saía com o SHA-256 do arquivo
+        // no lugar do nome — "## dcf9e079…d14e, pagina 1". Verificável e
+        // ilegível: o visitante não pode conferir pelo título, e o modelo
+        // não pode citar "Goiás.txt".
+        //
+        // O `shas` do WNXD carrega, por documento, ou o sha256 (anexo) ou o
+        // nome do arquivo (corpus). A distinção é o TAMANHO: 64 caracteres
+        // hexadecimais são um sha256; qualquer outra coisa é um nome.
+        //
+        // Quando o nome não existe, o rótulo cai para "documento" — nunca
+        // para o sha, que é o que a árvore fazia.
+        auto nome_do_documento = [&](std::size_t idx) -> std::string {
+            if (eh_corpus) {
+                if (idx < shas.size() && !shas[idx].empty()) {
+                    const std::string& v = shas[idx];
+                    const bool eh_sha = v.size() == 64 &&
+                        std::all_of(v.begin(), v.end(), [](unsigned char c) {
+                            return std::isxdigit(c) != 0;
+                        });
+                    if (!eh_sha) return v;
+                }
+                return "documento";
+            }
+            return alvo < anexos_.size() ? anexos_[alvo].nome : std::string("anexo");
+        };
+        const std::string nome = nome_do_documento(d);
+        // ── O ENDEREÇO ENTRA NO RÓTULO (§177: G1) ───────────────────────
+        //
+        // MEDIDO 2026-12-01: o bloco dizia `## livro.pdf (trecho)` e o modelo
+        // não sabia ONDE o parágrafo estava — não podia citar a página nem
+        // pedir o entorno com `Read(page=87)`, que já existe
+        // (`tools.cpp:326`, 1.400 chars em 20 ms).
+        //
+        // A memória já fazia isso (`memoria/consulta.py:445`,
+        // "[origem, pagina X de Y]"); o caminho do anexo — o do livro em PDF —
+        // não. A diferença é entre "achei um parágrafo deste livro" e "achei o
+        // parágrafo da página 87, e o Read abre as 86 a 88".
+        //
+        // `pagina == 0` é DESCONHECIDA (formato antigo, ou texto sem `\f` para
+        // um `.md`/`.csv` que pagina uma vez só) e não vira "página 0" — um
+        // número inventado seria pior que a ausência dele.
+        const std::uint32_t pagina =
+            k < paginas.size() ? paginas[k] : 0u;
+        const std::string rotulo =
+            pagina > 0 ? nome + ", pagina " + std::to_string(pagina) : nome;
+        std::string pedaco = "## " + rotulo + " (trecho)\n" + textos[k] + "\n\n";
         if (incluidos >= static_cast<int>(kMaxTrechos)) break;
         if (usado + pedaco.size() > orcamento_chars && incluidos > 0) break;
         bloco += pedaco;

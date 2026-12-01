@@ -39,6 +39,28 @@ std::string build_body(const ClientConfig& config, const std::string& system,
     // limitar, passa `--max-tokens` explicitamente.
     if (config.max_tokens > 0) body["max_tokens"] = config.max_tokens;
 
+    // ── A SESSÃO VAI NO CORPO, E É O QUE SEPARA DOIS PREFIXOS ────────────
+    //
+    // MEDIDO 2026-11-30: o `sg-core` guardava UM prefixo para o processo
+    // inteiro. O agente do visitante e o observador de sessões falam com o
+    // mesmo motor; alternar entre eles custava o prefill inteiro dos dois, e
+    // o `cached_tokens` oscilava entre 1595 e 0.
+    //
+    // O campo não existe no formato OpenAI, e por isso é inofensivo: um
+    // provedor externo o ignora, e o `sg-core` — que é o provedor desta
+    // árvore — o usa como chave do cache. É o mesmo raciocínio do
+    // `cache_control` acima: um campo que só quem entende lê.
+    //
+    // Vem do ambiente porque o `session_id` do agente é da CLI (`--session`) e
+    // nem toda execução tem um; o gateway põe `WNNEX_SESSION_ID` no ambiente
+    // do processo que sobe.
+    //
+    // `setdefault` no gateway já garante o formato; aqui só se lê.
+    if (const char* sessao = std::getenv("WNNEX_SESSION_ID");
+        sessao != nullptr && *sessao != '\0') {
+        body["session_id"] = std::string(sessao);
+    }
+
     for (const auto& message : messages) body["messages"].push_back(message.to_json());
 
     // Only sent when the caller asked. An agent that sends a temperature it

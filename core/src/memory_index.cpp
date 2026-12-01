@@ -395,14 +395,26 @@ std::vector<ScoredEntry> recall_ranked(const MemoryIndex& index, const std::stri
         // skipped, so there is no state in which the agent gets the weaker one
         // without knowing.
         row.spectral = static_cast<double>(hrr_cosine(query_vector, item.vector));
-        row.combined = row.lexical + kSpectralWeight * row.spectral;
+        // O DEGRAU ENTRA NO PRODUTO, não no desempate.
+        //
+        // MEDIDO 2026-12-01: o comentário do `sort` prometia "then by tier" e
+        // o código desempatava por data — o degrau não pesava nada. Ver a nota
+        // de `peso_do_degrau` (memory_index.hpp) para o porquê de o fator ser
+        // multiplicativo: um desempate só age quando dois números coincidem, e
+        // uma nota de sessão recém-escrita coincidia com tudo.
+        row.combined = (row.lexical + kSpectralWeight * row.spectral) *
+                       peso_do_degrau(item.entry.tier);
         scored.push_back(row);
     }
 
     std::sort(scored.begin(), scored.end(), [](const ScoredEntry& a, const ScoredEntry& b) {
         if (a.combined != b.combined) return a.combined > b.combined;
-        // A tie is broken by the lexical term, then by tier: a note that shares
-        // a word is more defensible than one that merely looks similar.
+        // A tie is broken by the lexical term, then by recency.
+        //
+        // The tier is NOT here any more: it multiplies `combined` above, where
+        // it can actually change the order. A tiebreak only acts when two
+        // numbers coincide — which was why a session note written two seconds
+        // ago beat the owner's preference written two months ago.
         if (a.lexical != b.lexical) return a.lexical > b.lexical;
         return a.entry->timestamp > b.entry->timestamp;
     });

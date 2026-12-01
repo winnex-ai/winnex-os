@@ -155,6 +155,51 @@ ModelConfig load_config(const std::string& config_path) {
     c.rms_norm_eps = find_float("rms_norm_eps", -1.0f);
     c.tie_word_embeddings = find_int("tie_word_embeddings", 1) == 1;
     c.sliding_window = find_int("sliding_window", 0);
+    // ── AS MARCAS DE RACIOCÍNIO VÊM DO `chat_template`, NÃO DAQUI ────────
+    //
+    // O §134.5 desta árvore já provou a regra: nenhum número de arquitetura no
+    // código. Marca de raciocínio é arquitetura, e é o `chat_template` do
+    // `tokenizer_config.json` — arquivo IRMÃO do `config.json` — que a declara.
+    //
+    // MEDIDO 2026-11-30: o `qwen3-4b` não tem a marca no template; o
+    // `qwen-webworld-8b` tem `<think>`/`</think>` e gasta 70% dos tokens
+    // gerados dentro dela. Um `<think>` fixo no código mentiria no 4B (filtro
+    // que não acha nada e repassa o raciocínio inteiro) e mentiria de novo no
+    // dia em que um modelo usasse outra marca.
+    //
+    // A leitura é por NOME CONHECIDO, e não por regex no template: as marcas
+    // que este motor sabe extrair estão listadas abaixo, e um modelo com uma
+    // marca fora da lista fica sem filtro — que é o comportamento seguro
+    // (passagem direta) em vez de um palpite.
+    {
+        std::string dir;
+        const std::size_t barra = config_path.find_last_of('/');
+        dir = (barra == std::string::npos) ? std::string(".") : config_path.substr(0, barra);
+        std::ifstream tf(dir + "/tokenizer_config.json", std::ios::binary);
+        if (tf) {
+            const std::string t{std::istreambuf_iterator<char>(tf),
+                                std::istreambuf_iterator<char>()};
+            // Os pares que os templates desta árvore usam. `reason` foi
+            // observado na SAÍDA do 8B, mas NÃO está no template dele — a
+            // marca declarada é `think`, e é ela que vale.
+            static const std::pair<const char*, const char*> kPares[] = {
+                {"<think>", "</think>"},
+                {"<reason>", "</reason>"},
+            };
+            for (const auto& par : kPares) {
+                // A marca de ABERTURA tem de aparecer como token do template,
+                // não como substring de outra coisa: `<think>` casa em
+                // `'<|im_start|>' + role + '\n<think>\n'`.
+                if (t.find(par.first) == std::string::npos) continue;
+                if (t.find(par.second) == std::string::npos) continue;
+                c.marca_razao_abre = par.first;
+                c.marca_razao_fecha = par.second;
+                break;
+            }
+        }
+    }
+
+
     c.has_sliding_window = c.sliding_window > 0;
 
     // rope_scaling: o parser é de chave plana e `rope_scaling` é um objeto
@@ -1963,11 +2008,54 @@ void ForwardEngine::lm_head_logits(const float* hnorm, float* logits,
             return;
         } catch (const std::exception& e) {
             // Uma falha aqui não pode derrubar o token: o caminho da CPU logo
-            // abaixo produz o mesmo resultado. Marca para não tentar de novo a
-            // cada token — repetir o upload falho custaria mais que a CPU.
-            if (std::getenv("WINNEX_LMHEAD_DEBUG"))
-                std::fprintf(stderr, "[lm_head] GPU falhou, caindo para CPU: %s\n", e.what());
+            // abaixo produz o mesmo resultado.
+            //
+            // ── MAS "NÃO TENTAR DE NOVO" NÃO PODE SER PARA SEMPRE ─────────
+            //
+            // MEDIDO 2026-11-30: esta marcação é DEFINITIVA (`lm_head_on_cpu_
+            // = true` não tem volta), e a condição que a dispara — uma
+            // alocação de 0,78 GB que falhou — é transitória por natureza.
+            //
+            // O caso real: o KV foi dimensionado com 7/8 de 6,01 GB livres e
+            // sobrou 0,75 GB; o `lm_head` precisa de 0,78. Faltavam 30 MB.
+            // O `clCreateBuffer` devolveu -4 UMA vez, no primeiro token, e a
+            // tabela de 151.936 x 2560 passou o resto da vida do processo na
+            // CPU: 605 ms por token medidos, contra 2,5 ms no device.
+            //
+            // A tentação era não logar (o custo do log por token seria pior).
+            // Mas um fallback de 240x que não aparece em lugar nenhum é
+            // exatamente o tipo de defeito que sobrevive por semanas: o motor
+            // funciona, só devagar, e o número de tok/s não diz POR QUÊ.
+            //
+            // Agora: a falha é SEMPRE reportada, com o motivo, e a próxima
+            // chamada volta a tentar — mas a tentativa é limitada a uma por
+            // `lm_head_tentativas_` restante, para que uma falha permanente
+            // não custe um upload falho a cada token.
+            ++lm_head_falhas_;
+            std::fprintf(stderr,
+                "[lm_head] GPU FALHOU (%s) — token segue na CPU, %.1fx mais "
+                "lento. Tentativas restantes: %d\n",
+                e.what(),
+                // 605 ms de CPU contra 2,5 ms de device, medidos nesta placa
+                // com o Qwen3-4B. É ordem de grandeza, não precisão.
+                240.0,
+                (int)lm_head_tentativas_);
+            if (lm_head_tentativas_ > 0) {
+                --lm_head_tentativas_;
+                if (lm_head_tentativas_ == 0) {
+                    // A última tentativa vai ser feita agora; se ela falhar,
+                    // a CPU passa a ser definitiva e isso é dito UMA vez.
+                    std::fprintf(stderr,
+                        "[lm_head] ultima tentativa de GPU. Se falhar, a CPU "
+                        "fica definitiva ate' o processo reiniciar.\n");
+                }
+                // NÃO marca: a próxima chamada tenta de novo.
+                return;   // esta chamada ainda precisa produzir logits
+            }
             lm_head_on_cpu_ = true;
+            std::fprintf(stderr,
+                "[lm_head] CPU DEFINITIVA apos %d falhas. Reiniciar o motor "
+                "reabre a tentativa de GPU.\n", (int)lm_head_falhas_);
             lm_head_host_.clear();
             lm_head_host_.shrink_to_fit();
         }
@@ -2016,6 +2104,59 @@ void ForwardEngine::lm_head_logits(const float* hnorm, float* logits,
 
 // ── Device timing (forwarded to the OpenCL backend) ────────────────────────
 void ForwardEngine::profiling_enable(bool on) { if (gpu_) gpu_->profiling_enable(on); }
+
+size_t ForwardEngine::gpu_reserva_lm_head_bytes() const {
+    return gpu_ ? gpu_->reserva_lm_head_bytes() : 0;
+}
+
+bool ForwardEngine::gpu_weights_bf16() const {
+    return gpu_ != nullptr && gpu_->weights_are_bf16();
+}
+
+int ForwardEngine::gpu_kv_capacity() const {
+    return gpu_ ? gpu_->kv_capacity() : 0;
+}
+
+bool ForwardEngine::gpu_prepare_kv(int posicoes) {
+    if (gpu_ == nullptr || posicoes <= 0) return false;
+    return gpu_->prepare_kv(posicoes, cfg_.num_key_value_heads, cfg_.head_dim,
+                            cfg_.num_hidden_layers);
+}
+
+size_t ForwardEngine::gpu_device_bytes_in_use() const {
+    return gpu_ ? gpu_->device_bytes_in_use() : 0;
+}
+size_t ForwardEngine::gpu_device_total_bytes() const {
+    return gpu_ ? gpu_->device_memory_total() : 0;
+}
+
+void ForwardEngine::relatar_fallback() const {
+    // ── O LOG QUE FALTAVA ─────────────────────────────────────────────────
+    //
+    // MEDIDO 2026-11-30: o motor rodou o dia inteiro com o `lm_head` na CPU e
+    // o único vestígio era uma linha atrás de `WINNEX_LMHEAD_DEBUG`, que não
+    // estava ligada na unit. Fora isso, o sintoma era "o decode está lento" —
+    // que tem meia dúzia de causas possíveis.
+    //
+    // Este relatório é chamado UMA vez por turno (o chamador decide), e o que
+    // ele imprime responde à pergunta que o log do turno não respondia:
+    // **o motor está inteiro no dispositivo, ou uma parte caiu?**
+    const char* modo = gpu_enabled()
+        ? (device_weights_ ? "device" : "gpu-sem-pesos-residentes")
+        : "cpu";
+    std::fprintf(stderr,
+        "[motor] modo=%s lm_head=%s falhas_lm_head=%d reserva_lm_head=%.2fGB\n",
+        modo,
+        lm_head_on_cpu_ ? "CPU (LENTO)" : "GPU",
+        (int)lm_head_falhas_,
+        gpu_ ? gpu_->reserva_lm_head_bytes() / 1e9 : 0.0);
+    if (lm_head_on_cpu_) {
+        std::fprintf(stderr,
+            "[motor] AVISO: o lm_head esta na CPU. E' 77%% do custo do token "
+            "de decode e o motor vai rodar ~240x mais lento nessa fase. "
+            "Causa registrada no log de falha acima.\n");
+    }
+}
 double ForwardEngine::profiling_kernel_ms() const {
     return gpu_ ? gpu_->profiling_kernel_ms() : 0.0; }
 double ForwardEngine::profiling_wall_ms() const {
@@ -2275,6 +2416,38 @@ void ForwardEngine::enable_gpu(const std::string& opencl_lib) {
                          gpu_->device_memory_total() / 1073741824.0,
                          gpu_->device_memory_free() / 1073741824.0,
                          gpu_->device_weight_bytes() / 1073741824.0);
+        // ── A RESERVA DO `lm_head` É DECLARADA AQUI, ANTES DO PRIMEIRO KV ──
+        //
+        // MEDIDO 2026-11-30, e é a causa de o `lm_head` cair para a CPU pela
+        // vida inteira do processo:
+        //
+        //   total da placa                15,48 GB
+        //   - reserva da unit (2700 MB)    2,70
+        //   - pesos bf16                   6,77
+        //   = livre                        6,01 GB
+        //   x 7/8 (o que o KV toma)        5,26 GB  = 17.832 posicoes
+        //   = sobra                        0,75 GB
+        //   lm_head precisa               0,78 GB   <- FALTAVAM 30 MB
+        //
+        // O `clCreateBuffer` do `lm_head` devolvia -4, o `catch` marcava
+        // `lm_head_on_cpu_`, e a tabela que responde por 77% do token de
+        // decode ficava na CPU: 605 ms/token medidos, contra 2,5 ms no device.
+        //
+        // A ordem importa e é o que torna a correção possível: `kv_capacity()`
+        // é consultado no primeiro `prepare_kv`, que acontece no primeiro
+        // `prefill`. Se a reserva não existir ATÉ LÁ, o KV já tomou o espaço e
+        // não há como recuperá-lo — encolher o cache com comandos na fila
+        // destrói o heap do driver (ver o comentário de `prepare_kv`).
+        //
+        // A reserva é o tamanho da tabela no formato em que ela vai subir:
+        // bf16 quando o cache de pesos está em bf16, f32 quando não está.
+        if (warmed) {
+            const size_t v = (size_t)cfg_.vocab_size;
+            const size_t h = (size_t)cfg_.hidden_size;
+            const bool em_bf16 = gpu_->weights_are_bf16();
+            const size_t lm_head_bytes = v * h * (em_bf16 ? 2u : 4u);
+            if (!lm_head_on_cpu_) gpu_->reservar_para_lm_head(lm_head_bytes);
+        }
         if (warmed) {
             device_weights_ = true;
             weight_mode_ = "device";
@@ -2653,6 +2826,22 @@ std::string ForwardEngine::weight_mode() const {
     return weight_mode_.empty() ? "cpu" : weight_mode_;
 }
 
+std::string ForwardEngine::device_name() const {
+    return gpu_ != nullptr ? gpu_->device_name() : std::string();
+}
+
+size_t ForwardEngine::device_total_bytes() const {
+    return gpu_ != nullptr ? gpu_->device_memory_total() : 0;
+}
+
+size_t ForwardEngine::device_bytes_in_use() const {
+    return gpu_ != nullptr ? gpu_->device_bytes_in_use() : 0;
+}
+
+size_t ForwardEngine::device_free_bytes() const {
+    return gpu_ != nullptr ? gpu_->device_memory_free() : 0;
+}
+
 int ForwardEngine::kv_positions_que_cabem() const {
     if (gpu_ == nullptr) return 0;
     return gpu_->kv_positions_that_fit(cfg_.num_hidden_layers,
@@ -2739,6 +2928,21 @@ void ForwardEngine::reset_cache() {
     for (auto& c : k_caches_) std::vector<float>().swap(c);
     for (auto& c : v_caches_) std::vector<float>().swap(c);
     ctx_len_ = 0;
+    // ── AQUI JÁ HOUVE `gpu_->release_kv()`, E ELE QUEBROU A PARIDADE ─────
+    //
+    // MEDIDO 2026-11-30: eu acrescentei `release_kv()` no fim desta função
+    // para que o device trocasse a geração no MESMO ponto que o host. O
+    // `double free` parou — e o `sg_gpu_paridade` passou a divergir com
+    // `max|d| = 8,237` (contra 2,885e-05 antes).
+    //
+    // A causa: `reset_cache()` é chamado também no MEIO de uma geração
+    // (`prefill` chama, e o `step` seguinte lê o cache). Liberar o KV do
+    // device aqui apaga posições que o host ainda considera válidas, e a
+    // atenção passa a ler zeros.
+    //
+    // Revertido. O `double free` volta a ser possível com o KV residente, e
+    // por isso ele CONTINUA DESLIGADO em produção (§167.4). Um crash que eu
+    // entendo é melhor que um resultado silenciosamente errado.
 }
 
 std::vector<float> ForwardEngine::embed_ids(const std::vector<int>& ids) const {

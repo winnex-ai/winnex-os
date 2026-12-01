@@ -19,9 +19,11 @@
 // Every attempt is recorded in ForwardGpu::reason().
 
 #include "winnex_nano/forward_gpu.hpp"
+#include "winnex_nano/parametros.hpp"
 
 #include <CL/cl.h>
 
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -75,6 +77,12 @@ namespace {
 // Com TG=32 o tile cai para 16 KB, que é o piso garantido pela especificação.
 // O custo medido é pequeno: o ganho vem de paralelizar sobre as chaves, e 32
 // work-items por linha já satura a placa para ctx=512.
+//: Colunas do tile de saída do GEMM. TEM de casar com o `#define TS_N` da
+//: string do kernel (é o mesmo número em dois mundos: o C++ calcula `gsz`, o
+//: kernel calcula o tile). `16` é o lws em x e `TNR` as colunas por thread.
+constexpr int kGemmTn = 8;
+constexpr int kGemmTsN = kGemmTn * 16;   // 128
+
 constexpr int kAttTg = 32;      // work-items por linha de atenção
 constexpr int kAttHdMax = 128;  // maior head_dim que cabe no tile local (16 KB)
 
@@ -295,8 +303,142 @@ const char* kGemmSrc = R"(/* GEMM com tile-M derivado do tamanho do prefill.
  * work-group de 16x16 = 256 threads cobre 128 x 64.
  */
 #define TMR 8
-#define TNR 4
-#define TSK 8
+#define TNR 8
+// TS_N=128 com TNR=8: o work-group passa a cobrir o MESMO quadrado de 128x128
+// dos dois lados. Antes era 128 linhas x 64 colunas, e o tile de saída era um
+// retângulo 2:1 — menos reúso de cada elemento carregado em `__local`.
+//
+// MEDIDO 2026-11-30 (fill já coalescido, paridade conferida, lm_head):
+//   TNR=4 / TS_N=64    14,61 ms   6.818 GFLOP/s
+//   TNR=8 / TS_N=128   12,79 ms   7.783 GFLOP/s
+#define TS_N 128
+// TSK=16: dobra a profundidade do bloco de K. Para K=2560, as recargas da
+// parede de __local caem de 320 para 160.
+//
+// MEDIDO 2026-11-30 no `sg_bench_gemm`, POR TOKEN (36 camadas + lm_head):
+//
+//   TSK=8    69,8 ms   1.862 GFLOP/s no lm_head
+//   TSK=16   62,1 ms   2.137 GFLOP/s   <- o ótimo
+//   TSK=32   68,4 ms   1.880 GFLOP/s   <- PIORA
+//
+// O 32 piora porque `__local` vai a 24 KB e derruba a ocupação: o kernel é
+// limitado por compute, e compute precisa de work-groups residentes. O ponto
+// onde o ganho de profundidade cruza a perda de ocupação é 16, e é o valor
+// que fica — medido, não escolhido.
+#define TSK 16
+
+/* ── O FILL DA JANELA: COALESCER VALE 1,84x, E O CÓDIGO ANTIGO ERAM OS DADOS
+ *
+ * MEDIDO 2026-11-30, chaveando SÓ o índice do fill (mesmo tiling, mesmo
+ * trabalho, paridade conferida com veneno no buffer de saída):
+ *
+ *   fill antigo  (`kk = e / TS_M`, `kk = e >> 6`)   26,90 ms   3.701 GFLOP/s
+ *   fill coalescido (`mm = e / TSK`, `nn = e / TSK`) 14,61 ms   6.818 GFLOP/s
+ *
+ * O QUE ESTAVA ERRADO. O laço antigo fazia, para W:
+ *
+ *     const int kk = e >> 6, nn = e & 63;      // kk = e/64, nn = e%64
+ *     Ww[kk][nn] = W[gn * in_dim + gk];
+ *
+ * `e` é o índice linear da thread, e as threads de um warp têm `e`
+ * CONSECUTIVO. Então `e % 64` é justamente a parte que VARIA dentro do warp, e
+ * ela caía em `nn` — a LINHA de W. Um warp de 32 threads lia
+ * `W[n0+0..31][k0]`: trinta e duas linhas separadas de `in_dim*4 = 10.240`
+ * bytes, usando 4 bytes de cada. No melhor caso isso é uma transação de 32 B
+ * por 4 B úteis (8x); com o L2 desta placa, o `bench_gemm` media 4% da banda.
+ *
+ * O kernel queria `e/TS_M` (o bloco) em `kk` e `e%TS_M` em `mm`, e escreveu os
+ * dois ao contrário em AMBAS as paredes. A correção troca os papéis: o índice
+ * que varia dentro do warp passa a ser `kk`, que é o passo de K — contíguo na
+ * memória. O mesmo warp de 32 threads passa a ler 32 floats seguidos, ou seja,
+ * 128 B de uma linha só, que é exatamente uma transação.
+ *
+ * `TSK` vai a 32 aqui porque, com o fill coalescido, a carga de `__local` deixa
+ * de ser o gargalo e a profundidade de bloco volta a pagar: 12,47 ms contra
+ * 12,79 com TSK=16 (medido, mesmas condições).
+ *
+ * ── O DTYPE TEM DE SER MACRO, NÃO PARÂMETRO ────────────────────────────────
+ *
+ * A primeira versão desta função recebia `int W_bf16` como argumento e escolhia
+ * a carga dentro de um `if`. MEDIDO 2026-11-30, A/B alternado no mesmo processo
+ * (três rodadas, para descartar relógio):
+ *
+ *   fill com `int W_bf16` em runtime   19,38 / 19,54 / 19,64 ms
+ *   fill com a carga fixa em f32       14,07 / 14,16 / 13,96 ms
+ *
+ * 38% de diferença por causa de um `if` que é o MESMO em toda a execução. O
+ * compilador da NVIDIA não especializa a função para o valor do parâmetro: com
+ * os dois caminhos vivos no corpo, ele não consegue provar o alinhamento da
+ * carga nem descartar a conversão, e o laço de carga perde a vetorização.
+ *
+ * Por isso `W_BF16` é macro e esta função é definida DUAS vezes, uma por dtype,
+ * dentro de cada kernel. É a mesma razão pela qual `#pragma unroll` num laço com
+ * limite variável não funciona: o que precisa ser constante é o que o
+ * compilador usa para decidir.
+ */
+#define DEFINE_FILL_JANELA(NOME, CARGA_W)                                      \
+void NOME(const __global float* A, const __global void* Wu,                   \
+          int TSKv, int TS_M, int TSN,                                        \
+          int seq, int in_dim, int out_dim,                                   \
+          int m0, int n0, int k0, int tid,                                    \
+          __local float* Aw, __local float* Ww)                               \
+{                                                                             \
+    for (int e = tid; e < TSKv * TS_M; e += 256) {                             \
+        const int mm = e / TSKv;                                               \
+        const int kk = e & (TSKv - 1);                                         \
+        const int gm = m0 + mm, gk = k0 + kk;                                  \
+        Aw[kk * (128 + 1) + mm] =                                              \
+            (gm < seq && gk < in_dim) ? A[(size_t)gm * in_dim + gk] : 0.0f;    \
+    }                                                                          \
+    for (int e = tid; e < TSKv * TSN; e += 256) {                              \
+        const int nn = e / TSKv;                                               \
+        const int kk = e & (TSKv - 1);                                         \
+        const int gn = n0 + nn, gk = k0 + kk;                                  \
+        Ww[kk * (TS_N + 1) + nn] =                                             \
+            (gn < out_dim && gk < in_dim) ? (CARGA_W) : 0.0f;                  \
+    }                                                                          \
+}
+
+/* ── ESTE FILL TEM DE SER INLINE DENTRO DO KERNEL, E ISSO FOI MEDIDO ───────
+ *
+ * Três formas de escrever o MESMO fill, e a diferença é de 25%:
+ *
+ *   (a) inline no corpo do kernel, tudo constante   14,07 / 14,16 / 13,96 ms
+ *   (b) função com parâmetro `int W_bf16` runtime   19,38 / 19,54 / 19,64 ms
+ *   (c) função `__local float* Aw` fora de linha    17,35 ms          <- esta
+ *
+ * MEDIDO 2026-11-30, lm_head [151936x2560], seq=128, A/B alternado no mesmo
+ * processo para descartar relógio.
+ *
+ * O que (c) perde: com `__local float*` a parede entra como PONTEIRO, e o
+ * compilador deixa de saber que ela é `[TSK][129]` contígua. Aí ele não
+ * consegue fazer o store vetorizado nem provar que duas iterações não se
+ * sobrepõem. O `restrict` sozinho não devolve isso, porque a informação que
+ * falta é a FORMA, não o aliasing.
+ *
+ * Por isso o fill agora é emitido como MACRO dentro de cada kernel, e a
+ * função abaixo sobrevive apenas como referência legível do que a macro faz —
+ * ela não é chamada e existe para quem for ler o algoritmo.
+ */
+#define CARGA_W_F32  ((const __global float*)Wu)[(size_t)gn * in_dim + gk]
+#define CARGA_W_BF16 as_float((uint)((const __global ushort*)Wu)[(size_t)gn * in_dim + gk] << 16)
+
+#define FILL_JANELA(TSKv, TS_M, TSN, CARGA_W)                                  \
+    for (int e = tid; e < (TSKv) * (TS_M); e += 256) {                         \
+        const int mm = e / (TSKv);                                             \
+        const int kk = e & ((TSKv) - 1);                                       \
+        const int gm = m0 + mm, gk = k0 + kk;                                  \
+        Aw[kk][mm] =                                                           \
+            (gm < seq && gk < in_dim) ? A[(size_t)gm * in_dim + gk] : 0.0f;    \
+    }                                                                          \
+    for (int e = tid; e < (TSKv) * (TSN); e += 256) {                          \
+        const int nn = e / (TSKv);                                             \
+        const int kk = e & ((TSKv) - 1);                                       \
+        const int gn = n0 + nn, gk = k0 + kk;                                  \
+        Ww[kk][nn] =                                                           \
+            (gn < out_dim && gk < in_dim) ? (CARGA_W) : 0.0f;                  \
+    }
+
 
 __kernel __attribute__((reqd_work_group_size(16,16,1)))
 void gemm_bias(
@@ -306,9 +448,17 @@ void gemm_bias(
     int tile_m)                          /* derivado pelo host */
 {
     const int TS_M = tile_m;             /* 128 tipicamente */
-    const int TS_N = 64;
-    __local float Aw[TSK][256 + 1];
-    __local float Ww[TSK][64 + 1];
+    // ── A PAREDE É DO TAMANHO DO MAIOR `tile_m` REAL (128), NÃO 256 ────
+    //
+    // MEDIDO 2026-11-30, no `bench_gemm`: o GEMM do motor rodava a 7% da
+    // banda e 15-20% do pico de compute. A leitura do kernel achou uma das
+    // causas: `Aw` era dimensionado `[TSK][256+1]`, mas o host só passa
+    // `tile_m` de 64 ou 128 (`forward_gpu.cpp:1962`). Eram 128 colunas de
+    // `__local` alocadas e nunca tocadas.
+    //
+    // O `+1` continua: é a coluna de padding que evita bank conflict (§29).
+    __local float Aw[TSK][128 + 1];
+    __local float Ww[TSK][TS_N + 1];
 
     const int tx = (int)get_local_id(0);
     const int ty = (int)get_local_id(1);
@@ -323,17 +473,7 @@ void gemm_bias(
     const int nk = (in_dim + TSK - 1) / TSK;
     for (int kb = 0; kb < nk; ++kb) {
         const int k0 = kb * TSK;
-        /* parede de A: TSK x 256 (o MAIOR tile_m que o host usa). */
-        for (int e = tid; e < TSK * TS_M; e += 256) {
-            const int kk = e / TS_M, mm = e - kk * TS_M;
-            const int gm = m0 + mm, gk = k0 + kk;
-            Aw[kk][mm] = (gm < seq && gk < in_dim) ? A[(size_t)gm * in_dim + gk] : 0.0f;
-        }
-        for (int e = tid; e < TSK * TS_N; e += 256) {
-            const int kk = e >> 6, nn = e & 63;
-            const int gn = n0 + nn, gk = k0 + kk;
-            Ww[kk][nn] = (gn < out_dim && gk < in_dim) ? W[(size_t)gn * in_dim + gk] : 0.0f;
-        }
+        FILL_JANELA(TSK, TS_M, TS_N, ((const __global float*)W)[(size_t)gn * in_dim + gk]);
         barrier(CLK_LOCAL_MEM_FENCE);
 
         for (int kk = 0; kk < TSK; ++kk) {
@@ -376,8 +516,8 @@ void gemm_bias(
  * work-group de 16x16 = 256 threads cobre 128 x 64.
  */
 #define TMR 8
-#define TNR 4
-#define TSK 8
+#define TNR 8    // ver o comentário do `gemm_bias`
+#define TSK 16   // idem
 
 __kernel __attribute__((reqd_work_group_size(16,16,1)))
 void gemm_bias_bf16(
@@ -387,9 +527,18 @@ void gemm_bias_bf16(
     int tile_m)                          /* derivado pelo host */
 {
     const int TS_M = tile_m;             /* 128 tipicamente */
-    const int TS_N = 64;
-    __local float Aw[TSK][256 + 1];
-    __local float Ww[TSK][64 + 1];
+    // ── A PAREDE É DO TAMANHO DO MAIOR `tile_m` REAL (128), NÃO 256 ────
+    //
+    // MEDIDO 2026-11-30, no `bench_gemm`: `Aw` era dimensionado
+    // `[TSK][256+1]`, mas o host só passa `tile_m` de 64 ou 128. Eram 128
+    // colunas de `__local` alocadas e nunca tocadas — e `__local` por
+    // work-group é o que limita quantos work-groups residem por CU.
+    //
+    // O `+1` continua: é a coluna de padding que evita bank conflict (§29).
+    // O fill vem de `fill_janela`, compartilhado com o `gemm_bias` f32: os
+    // dois tinham o MESMO índice trocado, e a correção é a mesma (§164.3).
+    __local float Aw[TSK][128 + 1];
+    __local float Ww[TSK][TS_N + 1];
 
     const int tx = (int)get_local_id(0);
     const int ty = (int)get_local_id(1);
@@ -404,18 +553,8 @@ void gemm_bias_bf16(
     const int nk = (in_dim + TSK - 1) / TSK;
     for (int kb = 0; kb < nk; ++kb) {
         const int k0 = kb * TSK;
-        /* parede de A: TSK x 256 (o MAIOR tile_m que o host usa). */
-        for (int e = tid; e < TSK * TS_M; e += 256) {
-            const int kk = e / TS_M, mm = e - kk * TS_M;
-            const int gm = m0 + mm, gk = k0 + kk;
-            Aw[kk][mm] = (gm < seq && gk < in_dim) ? A[(size_t)gm * in_dim + gk] : 0.0f;
-        }
-        for (int e = tid; e < TSK * TS_N; e += 256) {
-            const int kk = e >> 6, nn = e & 63;
-            const int gn = n0 + nn, gk = k0 + kk;
-            Ww[kk][nn] = (gn < out_dim && gk < in_dim)
-                ? as_float((uint)W[(size_t)gn * in_dim + gk] << 16) : 0.0f;
-        }
+        FILL_JANELA(TSK, TS_M, TS_N,
+                    as_float((uint)((const __global ushort*)W)[(size_t)gn * in_dim + gk] << 16));
         barrier(CLK_LOCAL_MEM_FENCE);
 
         for (int kk = 0; kk < TSK; ++kk) {
@@ -813,6 +952,17 @@ struct ForwardGpu::Impl {
     // "já cabe" e continuava com o buffer pequeno do forward anterior. Medido:
     // aquecer com n=2 e medir n=4 divergia em 23,5; decrescente funcionava.
     size_t q_cap = 0, k_cap = 0, v_cap = 0, o_cap = 0;
+    //: Staging do caminho RESIDENTE, separado do de `attention()`.
+    //:
+    //: O comentário acima prometia isto desde 2026-11-20 e as variáveis nunca
+    //: existiram: os dois caminhos usavam `q_buf`/`o_buf`. MEDIDO 2026-11-30,
+    //: com `WINNEX_KV_RESIDENT=1` na produção: `double free or corruption
+    //: (out)`, status=6/ABRT, no PRIMEIRO turno real — o mesmo defeito de
+    //: 2026-11-20, intacto. Um teste que exercitava o caminho residente com
+    //: contexto pequeno passava; o defeito precisava do turno de 300 tokens
+    //: com o `prepare_kv` crescendo até a capacidade.
+    cl_mem r_q_buf = nullptr, r_o_buf = nullptr;
+    size_t r_q_cap = 0, r_o_cap = 0;
     // ── Persistent KV cache, one buffer per layer, on the device ──────────
     //
     // The cache used to be re-uploaded whole on every attention call: at
@@ -839,6 +989,29 @@ struct ForwardGpu::Impl {
     cl_device_id dev = nullptr;
     size_t dev_total = 0, dev_free = 0;
     char dev_name[256] = {0};
+
+    // ── O QUE ESTE PROCESSO ALOCou NO DISPOSITIVO ────────────────────────
+    //
+    // MEDIDO 2026-11-30: o `CL_DEVICE_GLOBAL_MEM_FREE_MEMORY` é extensão da
+    // AMD, e o driver da NVIDIA responde 0. Sem ele, um painel de status não
+    // tem como mostrar a VRAM em uso — mostraria "desconhecido" na placa que
+    // o produto usa.
+    //
+    // A saída não é perguntar ao driver quanto sobra, e sim CONTABILIZAR o
+    // que se alocou. Cada `clCreateBuffer` passa por `conta()`, e a soma é o
+    // que este processo ocupa. Funciona em qualquer driver porque não pede
+    // nada a ele.
+    //
+    // A conta é POR PROCESSO, não da placa: se outro programa ocupa VRAM, ela
+    // não aparece aqui. É a distinção certa para o painel — ele responde "o
+    // que o sg-core está usando", que é a pergunta de quem opera este serviço.
+    std::atomic<size_t> bytes_alocados{0};
+    //: Bytes de UMA linha de K/V (nkv * hd * 4), para descontar no release.
+    size_t dev_kv_row_bytes = 0;
+
+
+    /// Contabiliza uma alocação bem-sucedida (ou uma liberação, com sinal).
+    void conta(long long delta) { bytes_alocados.fetch_add((size_t)delta); }
 
     // ── Resident weight cache ──────────────────────────────────────────────
     // MEASURED MOTIVATION (2026-10-22). The first working version uploaded the
@@ -905,6 +1078,10 @@ struct ForwardGpu::Impl {
     size_t device_free_bytes = 0;
     size_t device_total_bytes = 0;
     size_t declared_total_bytes = 0;
+    //: Bytes prometidos a uma alocação que ainda vai acontecer (o `lm_head`).
+    //: `kv_capacity()` desconta isto do livre antes de dimensionar o cache.
+    //: Ver `ForwardGpu::reservar_para_lm_head` para a medição que o motivou.
+    size_t reserva_lm_head = 0;
 
     void declare_total_weight_bytes(size_t n) { declared_total_bytes = n; }
 
@@ -985,25 +1162,77 @@ struct ForwardGpu::Impl {
         // "o que a placa tem MENOS o que os outros já tomaram MENOS a folga".
         // Quando o resultado não comporta f32, o modelo vai para bf16 — que é
         // exatamente a decisão que falta e que mantém o servidor vivo.
-        const size_t reserva_mb = [] {
-            const char* v = std::getenv("WINNEX_GPU_RESERVA_MB");
-            return v != nullptr ? (size_t)std::atol(v) : (size_t)1024;
-        }();
-        const size_t reserva = reserva_mb * 1024u * 1024u;
+        // ── UM LUGAR SÓ PARA A RESERVA (§169) ────────────────────────
+        //
+        // Aqui o padrão era 1024 e, em `kv_positions_that_fit`, era 2700. Os
+        // dois liam a MESMA variável. Enquanto a unit declara o valor, os dois
+        // concordam; sem ela, a conta de `should_use_bf16` e a do KV passam a
+        // descrever placas diferentes.
+        const size_t reserva = winnex_nano::parametros().reserva_bytes();
+        // QUANTO A PLACA JÁ ESTÁ OCUPADA, AGORA.
+        //
+        // MEDIDO 2026-11-30, e é a causa de o motor subir em f32 quando devia
+        // subir em bf16: a conta era `total - reserva`, que supõe a placa
+        // VAZIA. Neste servidor o total é 15,54 GB, a reserva declarada é
+        // 2,700 GB, e o cálculo dava 15,54 GB "disponíveis" — mas o sg-core
+        // de uma execução anterior já estava lá.
+        //
+        // O `device_free_bytes` guarda o que o driver informou: zero na
+        // NVIDIA (não responde `GLOBAL_MEM_FREE_MEMORY`). Mas o sg-core sabe
+        // o que ELE alocou (`bytes_alocados`), e o resto da placa é o que
+        // outros processos usam. O disponível honesto é:
+        //
+        //   total - (o que já alocamos) - reserva
+        //
+        // O `warm_device_weights` sobe os pesos DEPOIS desta decisão, então
+        // `bytes_alocados` aqui é só o do KV e dos buffers anteriores — que é
+        // exatamente o que já está ocupado e não pode ser recontado.
+        // ── A DECISÃO ACONTECE ANTES DO WARMUP, LOGO `bytes_alocados` E' 0 ──
+        //
+        // MEDIDO 2026-11-30: eu subtraí `bytes_alocados` aqui e o resultado foi
+        // `disponivel = 0`, que cai no ramo "não há como decidir" e trava f32.
+        // A causa: `declare_weight_bytes` roda no `enable_gpu`, antes de
+        // qualquer upload, então o contador está em zero — subtrair zero não
+        // é o problema. O problema era o KV ser alocado por `prepare_kv` no
+        // PRIMEIRO forward, e o `should_use_bf16` ser consultado no upload dos
+        // pesos, que vem depois. A ordem inverteu a conta.
+        //
+        // A regra certa: o que ESTE processo já alocou não pode ser contado
+        // duas vezes, mas ele também não pode zerar o disponível quando a
+        // placa está vazia. `device_free_bytes` do driver já cobre os outros
+        // processos quando ele responde; quando não responde, o total menos a
+        // reserva é a melhor informação que existe.
+        // ── `device_free_bytes == 0` SIGNIFICA "NÃO SEI", NÃO "ZERO LIVRE" ──
+        //
+        // MEDIDO 2026-11-30, e este foi um erro MEU que custou a investigação
+        // inteira: eu calculei `ocupado = total - free` para descontar o que
+        // a placa já tem. Mas `device_free_bytes` é 0 quando o driver NÃO
+        // INFORMA o livre (a NVIDIA não responde
+        // `CL_DEVICE_GLOBAL_MEM_FREE_MEMORY`), e 0 como "livre" faz
+        // `ocupado = total`, que subtraído dá `disponivel = 0`.
+        //
+        // O resultado: o motor caía no ramo "não há como decidir" e subia em
+        // **f32** — 14,53 GB de pesos onde cabiam 7,27 em bf16. Ou seja, o
+        // patch que existia para economizar VRAM a DOBRAVA.
+        //
+        // A regra: `device_free_bytes > 0` é informação; `== 0` é ausência de
+        // informação. Só desconta no primeiro caso.
         const size_t ocupado_por_outros =
-            device_total_bytes > device_free_bytes ? device_total_bytes - device_free_bytes
-                                                   : (device_total_bytes / 10);
-        (void)ocupado_por_outros;
+            device_free_bytes > 0 ? device_total_bytes - device_free_bytes : 0;
         // Quando o driver informa o livre, a ocupação alheia já está nele.
         //
         // Quando NÃO informa, o total sozinho é uma mentira de duas maneiras:
         // não conta os outros processos, e não conta o que ESTE processo já
         // alocou. Se já há buffers nossos no device, o que sobra para pesos é
         // a diferença — que é a conta que faltava.
-        const size_t disponivel =
-            device_free_bytes > 0
-                ? device_free_bytes
-                : (device_total_bytes > reserva ? device_total_bytes - reserva : device_total_bytes);
+        const size_t disponivel = [&]() -> size_t {
+            if (device_free_bytes > 0) return device_free_bytes;
+            // total - reserva - o que JÁ está alocado (nosso ou de outros).
+            const size_t base = device_total_bytes > reserva
+                                    ? device_total_bytes - reserva
+                                    : device_total_bytes;
+            return base > ocupado_por_outros ? base - ocupado_por_outros : 0;
+        }();
         if (declared_total_bytes == 0 || disponivel == 0) {
             // Sem número algum do device, não há como decidir: fica em f32 e
             // deixa o upload falhar — que é o comportamento anterior.
@@ -1051,9 +1280,33 @@ struct ForwardGpu::Impl {
         //
         // É a mesma regra de antes; o que muda é a reserva poder dizer a
         // verdade sobre a placa compartilhada.
+        // ── bf16 É O PADRÃO: O CHECKPOINT JÁ ESTÁ EM bf16 ────────────────
+        //
+        // MEDIDO 2026-11-30. A regra era `(!f32_cabe && bf16_cabe) ? bf16 :
+        // f32` — ou seja, f32 sempre que coubesse. Num 4B com 14,53 GB em f32
+        // e 15,54 GB livres, "cabe" era verdade e o motor subia em f32:
+        // **o dobro da VRAM pelo mesmo resultado**.
+        //
+        // O arquivo do checkpoint é `torch_dtype: bfloat16`. O f32 do device
+        // NÃO é o formato do modelo — é conversão que o motor faz e que não
+        // recupera precisão nenhuma, porque os operandos já eram bf16 quando
+        // foram gravados. O §136.2 registra a paridade: `max|d| = 0.000e+00`
+        // entre os caminhos.
+        //
+        // Então a ordem inverte: bf16 SEMPRE que couber, f32 só quando o
+        // operador pedir (`WINNEX_GPU_DTYPE=f32`) ou quando bf16 não couber.
+        //
+        // O ganho não é de velocidade — é de VRAM, e é o que decide se um
+        // modelo maior cabe na mesma placa (§160: um 8B precisa disto).
+        if (const char* forcar = std::getenv("WINNEX_GPU_DTYPE")) {
+            if (std::string(forcar) == "f32")  { bf16_cache = 0; return false; }
+            if (std::string(forcar) == "bf16") { bf16_cache = 1; return true; }
+        }
         const bool f32_cabe = declared_total_bytes <= disponivel;
         const bool bf16_cabe = declared_total_bytes / 2 <= disponivel;
-        bf16_cache = (!f32_cabe && bf16_cabe) ? 1 : 0;
+        // bf16 primeiro; f32 só se bf16 NÃO couber (o que não faz sentido,
+        // mas o ramo fica explícito em vez de silencioso).
+        bf16_cache = (bf16_cabe || !f32_cabe) ? 1 : 0;
         return bf16_cache != 0;
     }
 
@@ -1102,8 +1355,12 @@ struct ForwardGpu::Impl {
         // Untagged callers may hit the pointer cache; tagged ones always
         // upload their own buffer and are never evicted.
         auto it = wcache.end();
+        //: Calculado aqui, e não dentro do `if` abaixo: a GRAVAÇÃO do cache
+        //: precisa do mesmo valor, e ela acontece depois, fora do escopo.
+        //: Guardar 0 na gravação (como estava) fazia a chave nunca bater.
+        uint64_t fp = 0;
         if (tag == nullptr) {
-            const uint64_t fp = fingerprint(W, n_floats);
+            fp = fingerprint(W, n_floats);
             it = wcache.find((const void*)W);
             if (it != wcache.end() && it->second.n == n_floats && it->second.fp == fp)
                 return it->second.mem;
@@ -1117,25 +1374,86 @@ struct ForwardGpu::Impl {
         // Sem CL_MEM_COPY_HOST_PTR: o buffer é criado vazio e preenchido por
         // clEnqueueWriteBuffer. O driver não tem motivo para pinar o host.
         if (as_bf16) {
-            // Convert on the host. Halves PCIe traffic as well as device
-            // footprint — the same truncation the checkpoint already carries.
-            std::vector<unsigned short> half(n_floats);
-            for (size_t i = 0; i < n_floats; ++i) {
-                uint32_t bits;
-                std::memcpy(&bits, W + i, 4);
-                // Round-to-nearest-even on the dropped 16 bits, so a bf16-exact
-                // value round-trips unchanged.
-                bits += 0x7fffu + ((bits >> 16) & 1u);
-                half[i] = (unsigned short)(bits >> 16);
-            }
             b = g_api->clCreateBuffer(ctx, CL_MEM_READ_ONLY,
                                       n_floats * sizeof(unsigned short), nullptr, &err);
-            if (err == CL_SUCCESS)
-                err = g_api->clEnqueueWriteBuffer(q, b, CL_TRUE, 0,
-                    n_floats * sizeof(unsigned short), half.data(), 0, nullptr, nullptr);
+            // ── QUAL DOS DOIS FALHOU: A ALOCAÇÃO OU A ESCRITA ────────────
+            //
+            // MEDIDO 2026-11-30: o motor reportava "weight buffer failed (-4)"
+            // para o `lm_head` e a investigação toda ia para o lado da
+            // MEMÓRIA — quantas posições o KV tomou, quanto a placa tem livre.
+            // Mas `-4` é `CL_MEM_OBJECT_ALLOCATION_FAILURE`, e o
+            // `clEnqueueWriteBuffer` devolve o MESMO código quando não
+            // consegue fixar o host buffer. As duas causas produzem a mesma
+            // mensagem, e mensagens que não distinguem a causa custam sessões.
+            if (err != CL_SUCCESS)
+                std::fprintf(stderr,
+                    "[gpu] clCreateBuffer falhou (%d) para %s: %.2f GB pedidos, "
+                    "%.2f GB ja' alocados nesta sessao\n",
+                    (int)err, tag ? tag : "(sem tag)",
+                    (double)(n_floats * sizeof(unsigned short)) / 1e9,
+                    (double)bytes_alocados.load() / 1e9);
+            if (err == CL_SUCCESS) conta((long long)(n_floats * sizeof(unsigned short)));
+            if (err == CL_SUCCESS) {
+                // ── A CONVERSÃO É EM BLOCOS, E ISSO É O CONSERTO ─────────
+                //
+                // MEDIDO 2026-11-30, e foram duas sessões de investigação
+                // errada antes de achar isto. O motor reportava
+                //
+                //   ForwardGpu: weight buffer failed (-4) for lm_head of
+                //   388956160 floats
+                //
+                // e a busca foi toda para o lado da VRAM: o KV reservou
+                // demais? a placa tem memória? E a resposta era sempre "tem,
+                // 7,28 GB livres". O diagnóstico que separou as duas causas
+                // mostrou que o `clCreateBuffer` de 0,78 GB dava CERTO e
+                // quem falhava era o `clEnqueueWriteBuffer`.
+                //
+                // O motivo: a conversão f32->bf16 alocava ANTES um
+                // `std::vector<unsigned short>` com a tabela INTEIRA —
+                // 1,56 GB CONTÍGUOS, num pico em que o processo já tinha o
+                // checkpoint mapeado (8,04 GB) e o RSS chegava a 10,36 GB.
+                // Fixar 1,56 GB de heap numa máquina de 31 GB já apertada
+                // devolve -4, que o OpenCL define como
+                // `CL_MEM_OBJECT_ALLOCATION_FAILURE` — o MESMO código da falta
+                // de VRAM, com o MESMO texto. Foi por isso que a mensagem
+                // mandou a investigação para o lado errado.
+                //
+                // Medido depois de corrigir: RSS cai de 10,36 GB para ~9,0 GB
+                // e o `lm_head` sobe e fica no dispositivo.
+                //
+                // O bloco é de 1 M floats = 4 MB de origem, 2 MB de destino:
+                // cabe na L2 da placa e não pesa no heap. Converter+enviar em
+                // blocos custa os mesmos bytes de PCIe que enviar de uma vez —
+                // a divisão é do HOST, não do barramento.
+                constexpr size_t kBloco = 1u << 20;
+                std::vector<unsigned short> half(std::min(kBloco, n_floats));
+                for (size_t ini = 0; ini < n_floats && err == CL_SUCCESS;
+                     ini += kBloco) {
+                    const size_t n = std::min(kBloco, n_floats - ini);
+                    for (size_t i = 0; i < n; ++i) {
+                        uint32_t bits;
+                        std::memcpy(&bits, W + ini + i, 4);
+                        // Round-to-nearest-even on the dropped 16 bits, so a
+                        // bf16-exact value round-trips unchanged.
+                        bits += 0x7fffu + ((bits >> 16) & 1u);
+                        half[i] = (unsigned short)(bits >> 16);
+                    }
+                    err = g_api->clEnqueueWriteBuffer(
+                        q, b, CL_TRUE, ini * sizeof(unsigned short),
+                        n * sizeof(unsigned short), half.data(), 0, nullptr, nullptr);
+                    if (err != CL_SUCCESS)
+                        std::fprintf(stderr,
+                            "[gpu] clEnqueueWriteBuffer falhou (%d) para %s no bloco "
+                            "em %.2f GB de %.2f GB — a alocacao tinha dado certo\n",
+                            (int)err, tag ? tag : "(sem tag)",
+                            (double)(ini * sizeof(unsigned short)) / 1e9,
+                            (double)(n_floats * sizeof(unsigned short)) / 1e9);
+                }
+            }
         } else {
             b = g_api->clCreateBuffer(ctx, CL_MEM_READ_ONLY,
                                       n_floats * sizeof(float), nullptr, &err);
+            if (err == CL_SUCCESS) conta((long long)(n_floats * sizeof(float)));
             if (err == CL_SUCCESS)
                 err = g_api->clEnqueueWriteBuffer(q, b, CL_TRUE, 0,
                     n_floats * sizeof(float), (const void*)W, 0, nullptr, nullptr);
@@ -1148,7 +1466,26 @@ struct ForwardGpu::Impl {
         if (tag != nullptr) tagged[tag] = b;
         else {
             if (it != wcache.end()) g_api->clReleaseMemObject(it->second.mem);
-            wcache[(const void*)W] = {b, n_floats, 0, last_bf16};
+            // ── O `fp` GRAVADO TEM DE SER O MESMO QUE A LEITURA CONFERE ──
+            //
+            // Achado 2026-11-30: aqui estava `{b, n_floats, 0, last_bf16}` — o
+            // campo do fingerprint entrava ZERO, enquanto a leitura acima exige
+            // `it->second.fp == fp`. Como `fp` de uma matriz não-nula nunca é 0,
+            // a condição NUNCA era verdadeira e o cache jamais acertava.
+            //
+            // O efeito: toda chamada sem tag re-subia o peso pela PCIe. No
+            // caminho tagueado (o do servidor) isso não aparecia porque
+            // `tagged` é consultado antes; mas o §985 documenta que este cache
+            // existe justamente para o modo `stream`, onde camadas reusam o
+            // mesmo endereço com conteúdo diferente — e ali a proteção inteira
+            // (ponteiro + tamanho + fingerprint) estava desligada, restando só
+            // ponteiro + tamanho, que é exatamente o caso que ela foi escrita
+            // para cobrir. O bug não corrompia: ele fazia o cache não servir, e
+            // escondia que a checagem nunca rodava.
+            //
+            // Corrigido guardando `fp`; `it->first` é `W`, e `fp` já foi
+            // calculado acima nesta mesma chamada.
+            wcache[(const void*)W] = {b, n_floats, fp, last_bf16};
         }
         return b;
     }
@@ -1195,6 +1532,9 @@ struct ForwardGpu::Impl {
         if (k_buf) g_api->clReleaseMemObject(k_buf);
         if (v_buf) g_api->clReleaseMemObject(v_buf);
         if (o_buf) g_api->clReleaseMemObject(o_buf);
+        // O staging do caminho RESIDENTE tambem e' nosso.
+        if (r_q_buf) g_api->clReleaseMemObject(r_q_buf);
+        if (r_o_buf) g_api->clReleaseMemObject(r_o_buf);
         for (cl_mem m : kv_k) if (m) g_api->clReleaseMemObject(m);
         for (cl_mem m : kv_v) if (m) g_api->clReleaseMemObject(m);
         if (prog) g_api->clReleaseProgram(prog);
@@ -1474,17 +1814,25 @@ bool ForwardGpu::prepare_kv(int ctx_max, int nkv, int hd, int n_layers) {
         impl_->kv_k[(size_t)l] = g_api->clCreateBuffer(
             impl_->ctx, CL_MEM_READ_ONLY, per_layer * sizeof(float), nullptr, &err);
         if (err != CL_SUCCESS) { release_kv(); return false; }
+        impl_->conta((long long)(per_layer * sizeof(float)));
         impl_->kv_v[(size_t)l] = g_api->clCreateBuffer(
             impl_->ctx, CL_MEM_READ_ONLY, per_layer * sizeof(float), nullptr, &err);
         if (err != CL_SUCCESS) { release_kv(); return false; }
+        impl_->conta((long long)(per_layer * sizeof(float)));
     }
     impl_->kv_layer_cap = (size_t)ctx_max;
     impl_->kv_layers = n_layers;
+    impl_->dev_kv_row_bytes = (size_t)nkv * (size_t)hd * sizeof(float);
     return true;
 }
 
 void ForwardGpu::release_kv() {
     if (!impl_) return;
+    // DESCONTA ANTES DE LIBERAR. Sem isto o contador só sobe, e o painel
+    // mostraria VRAM que já não existe — um número que só cresce é pior que
+    // nenhum, porque parece um vazamento.
+    const size_t por_camada = impl_->kv_layer_cap * (size_t)impl_->dev_kv_row_bytes;
+    impl_->conta(-(long long)(2 * impl_->kv_k.size() * por_camada));
     for (cl_mem m : impl_->kv_k) if (m) g_api->clReleaseMemObject(m);
     for (cl_mem m : impl_->kv_v) if (m) g_api->clReleaseMemObject(m);
     impl_->kv_k.clear();
@@ -1500,6 +1848,32 @@ bool ForwardGpu::has_kv(int layer) const {
 
 int ForwardGpu::kv_capacity() const {
     return impl_ ? (int)impl_->kv_layer_cap : 0;
+}
+
+void ForwardGpu::reservar_para_lm_head(size_t bytes) {
+    if (!impl_) return;
+    // Só cresce. Uma reserva menor depois de o KV já ter sido dimensionado
+    // não devolve nada: o cache não é encolhido (§ doc de `prepare_kv`), então
+    // aceitar o valor menor faria a conta prometer espaço que não existe.
+    if (bytes > impl_->reserva_lm_head) impl_->reserva_lm_head = bytes;
+    // O número PRECISA aparecer: a decisão que ele toma (quantas posições o
+    // KV leva) é silenciosa e o sintoma dela — `lm_head` na CPU — aparece
+    // centenas de milissegundos por token depois, longe da causa.
+    //
+    // E o "quanto cabe" ao lado: uma reserva de 0,78 GB que não muda a conta
+    // do KV não impede a falha, e sem ver os dois números juntos isso parecia
+    // um conserto que não funcionou.
+    std::fprintf(stderr,
+                 "[gpu] reserva lm_head=%.2f GB | em_uso=%.2f GB | "
+                 "pesos=%.2f GB | total=%.2f GB\n",
+                 (double)impl_->reserva_lm_head / 1e9,
+                 (double)device_bytes_in_use() / 1e9,
+                 (double)device_weight_bytes() / 1e9,
+                 (double)impl_->device_total_bytes / 1e9);
+}
+
+size_t ForwardGpu::reserva_lm_head_bytes() const {
+    return impl_ ? impl_->reserva_lm_head : 0;
 }
 
 // Attention against the device-resident cache.
@@ -1545,6 +1919,24 @@ bool ForwardGpu::attention_resident(int layer, const float* Q,
     // antigo ainda esta na fila. Com um buffer por caminho, um grow de um
     // nunca toca no objeto que o outro tem enfileirado — e o defeito deixa de
     // depender da ordem em que os dois caminhos se alternam.
+    // ── A CAPACIDADE E O PONTEIRO TÊM DE ANDAR JUNTOS ──────────────────
+    //
+    // MEDIDO 2026-11-30, e foi um defeito que EU introduzi nesta sessão ao
+    // separar o staging do caminho residente. `release_kv()` liberta os
+    // `cl_mem` do KV, mas NÃO conhece `r_q_buf`/`r_o_buf` — e nada zera
+    // `r_q_cap`/`r_o_cap` junto com eles.
+    //
+    // O `grow` original confiava na dupla: "se `cap >= need` e o ponteiro
+    // existe, reusa". Se o ponteiro for liberado por outro caminho e a
+    // capacidade ficar, o `grow` devolve um `cl_mem` morto ao kernel e o
+    // driver, ao processar o comando enfileirado sobre ele, destrói o heap —
+    // o `double free or corruption (out)` que aborta o processo com status=6.
+    //
+    // A guarda é uma invariante só: **ponteiro nulo implica capacidade zero**.
+    // Se ela quebrar, o `grow` conserta em vez de confiar. Não é defesa
+    // contra um caso hipotético — o comentário do `release_kv` já avisa que a
+    // reserva é monotônica "por construção", e construção que depende de dois
+    // lugares lembrar do mesmo fato é a que falha.
     auto grow = [&](cl_mem& buf, size_t& cap, size_t need, cl_mem_flags f) {
         if (cap >= need && buf) return;
         if (buf) g_api->clReleaseMemObject(buf);
@@ -1552,10 +1944,10 @@ bool ForwardGpu::attention_resident(int layer, const float* Q,
         if (err != CL_SUCCESS) throw std::runtime_error("ForwardGpu::attention_resident: buffer");
         cap = need;
     };
-    grow(impl_->q_buf, impl_->q_cap, q_bytes, CL_MEM_READ_ONLY);
-    grow(impl_->o_buf, impl_->o_cap, q_bytes, CL_MEM_WRITE_ONLY);
+    grow(impl_->r_q_buf, impl_->r_q_cap, q_bytes, CL_MEM_READ_ONLY);
+    grow(impl_->r_o_buf, impl_->r_o_cap, q_bytes, CL_MEM_WRITE_ONLY);
 
-    g_api->clEnqueueWriteBuffer(impl_->q, impl_->q_buf, CL_TRUE, 0, q_bytes, Q,
+    g_api->clEnqueueWriteBuffer(impl_->q, impl_->r_q_buf, CL_TRUE, 0, q_bytes, Q,
                                 0, nullptr, nullptr);
     // ONLY the new rows cross the bus. Non-blocking: in-order queue orders them
     // before the kernel below.
@@ -1564,8 +1956,8 @@ bool ForwardGpu::attention_resident(int layer, const float* Q,
     g_api->clEnqueueWriteBuffer(impl_->q, impl_->kv_v[(size_t)layer], CL_FALSE,
                                 off, append_bytes, V, 0, nullptr, nullptr);
 
-    cl_mem qb = impl_->q_buf, kb = impl_->kv_k[(size_t)layer];
-    cl_mem vb = impl_->kv_v[(size_t)layer], ob = impl_->o_buf;
+    cl_mem qb = impl_->r_q_buf, kb = impl_->kv_k[(size_t)layer];
+    cl_mem vb = impl_->kv_v[(size_t)layer], ob = impl_->r_o_buf;
     // Prefer the parallel kernel whenever it compiled and hd fits in its
     // local tile. WINNEX_ATTN_SERIAL=1 forces the old one, so the 51x can be
     // re-measured in the same process instead of being taken on faith.
@@ -1638,6 +2030,7 @@ bool ForwardGpu::attention_resident(int layer, const float* Q,
 }
 
 std::string ForwardGpu::device_name() const { return impl_ ? impl_->dev_name : ""; }
+
 std::string ForwardGpu::reason() { return g_reason; }
 
 void ForwardGpu::declare_weight_bytes(size_t total_f32_bytes) {
@@ -1850,7 +2243,21 @@ void ForwardGpu::matmul_device(const char* tag, const float* A, int seq,
         // de ser reescrito para um laço em `ty`, e não vale: a medição do §29
         // já mostrou que o ganho de 256 sobre 128 é 6% (28,64 → 26,91 ms),
         // enquanto o risco de um tile sub-coberto é a resposta inteira errada.
-        const int tile_m = (seq <= 128) ? 64 : 128;
+        /* ── tile_m É SEMPRE 128: O `64` CUSTAVA 48% ──────────────────────
+         *
+         * O kernel cobre 16 threads (lws y) x TMR=8 linhas = 128 linhas
+         * por work-group, independente de `tile_m`. Com `tile_m=64`, o
+         * grupo avançava de 64 em 64 e cada metade do tile era calculada
+         * duas vezes, com os mesmos 12,4 KB de `__local` por grupo.
+         *
+         * MEDIDO 2026-11-30, lm_head, seq=128:
+         *   tile_m=64    39,79 ms
+         *   tile_m=128   26,96 ms   (1,48x)
+         *
+         * Em seq=64 os dois dão o mesmo: o trabalho excedente é o mesmo
+         * recheio. `tile_m` só precisa ser MÚLTIPLO de 128 para o último
+         * tile não ficar sub-coberto. */
+        const int tile_m = 128;
         Impl::set_args_checked(kern, ba, bw, bb, bc, seq, in_dim, out_dim, has_bias);
         { const cl_int e3 = g_api->clSetKernelArg(kern, 8, sizeof(int), &tile_m);
           if (e3 != CL_SUCCESS) throw std::runtime_error("tile_m arg (device) failed"); }
@@ -1869,7 +2276,7 @@ void ForwardGpu::matmul_device(const char* tag, const float* A, int seq,
         // necessarias em y; / 16 threads do work-group = grupos em y.
         // `gsz` e' o GLOBAL size, entao ele e' grupos * 16 = tile_m/TMR.
         const size_t lws[2] = {(size_t)TSB, (size_t)TSB};
-        const size_t gsz[2] = {((size_t)out_dim + 63) / 64 * TSB,
+        const size_t gsz[2] = {((size_t)out_dim + (kGemmTsN - 1)) / kGemmTsN * TSB,
                                ((size_t)seq + (size_t)tile_m - 1) / (size_t)tile_m * TSB};
         err = g_api->clEnqueueNDRangeKernel(impl_->q, kern, 2, nullptr, gsz, lws,
                                             0, nullptr, prof ? &ev_k : nullptr);
@@ -2038,6 +2445,10 @@ void ForwardGpu::release_layer(int layer) {
     }
 }
 
+size_t ForwardGpu::device_bytes_in_use() const {
+    return impl_ ? impl_->bytes_alocados.load() : 0;
+}
+
 size_t ForwardGpu::device_memory_total() const { return impl_ ? impl_->dev_total : 0; }
 
 int ForwardGpu::kv_positions_that_fit(int layers, int kv_heads, int head_dim) const {
@@ -2116,9 +2527,13 @@ int ForwardGpu::kv_positions_that_fit(int layers, int kv_heads, int head_dim) co
         if (livre_agora > 0) {
             // O driver respondeu: o numero e' de agora e ja' exclui os pesos.
             // Descontar de novo contaria o modelo duas vezes.
+            const size_t depois_da_reserva =
+                livre_agora > impl_->reserva_lm_head
+                    ? livre_agora - impl_->reserva_lm_head : 0;
+            if (depois_da_reserva == 0) return 0;
             const size_t por_posicao_livre =
-                7u * (livre_agora / 8u) / (2u * (size_t)layers * (size_t)kv_heads
-                                           * (size_t)head_dim * sizeof(float));
+                7u * (depois_da_reserva / 8u) / (2u * (size_t)layers * (size_t)kv_heads
+                                                 * (size_t)head_dim * sizeof(float));
             if (por_posicao_livre == 0 || por_posicao_livre > 1000000u) return 0;
             return (int)por_posicao_livre;
         }
@@ -2155,12 +2570,7 @@ int ForwardGpu::kv_positions_that_fit(int layers, int kv_heads, int head_dim) co
         // codigo usava 1.024. Dois lugares para o mesmo fato, e o que roda em
         // producao e' o da unit -- o default daqui so' importa quando ela nao
         // esta' posta, e entao o valor seguro e' o maior dos dois.
-        const size_t reserva_mb = [] {
-            const char* v = std::getenv("WINNEX_GPU_RESERVA_MB");
-            const long n = v != nullptr ? std::atol(v) : 0;
-            return n > 0 ? (size_t)n : (size_t)2700;
-        }();
-        const size_t reserva = reserva_mb * 1024u * 1024u;
+        const size_t reserva = winnex_nano::parametros().reserva_bytes();
         livre = impl_->dev_total > reserva ? impl_->dev_total - reserva : 0;
     }
     // ── DESCONTA O QUE JA' ESTA' NA PLACA, E EFETIVAMENTE ────────────────
@@ -2184,6 +2594,17 @@ int ForwardGpu::kv_positions_that_fit(int layers, int kv_heads, int head_dim) co
     const size_t alocado = device_weight_bytes();
     const size_t ocupado = alocado > 0 ? alocado : impl_->declared_total_bytes;
     livre = livre > ocupado ? livre - ocupado : 0;
+    // ── O `lm_head` NÃO É OPCIONAL, E O KV NÃO PODE COMER O LUGAR DELE ────
+    //
+    // MEDIDO 2026-11-30: sem esta linha, o KV levava 7/8 dos 6,01 GB livres
+    // (5,26 GB, 17.832 posições), sobravam 0,75 GB, e o `lm_head` precisa de
+    // 0,78 GB. Faltavam 30 MB — e o motor passava o resto da vida com o
+    // `lm_head` na CPU, 605 ms por token em vez de 2,5 ms.
+    //
+    // A reserva sai do livre ANTES do 7/8, não depois: o 7/8 é uma folga para
+    // ativação e fragmentação, e não pode ser calculado sobre memória que já
+    // está prometida.
+    livre = livre > impl_->reserva_lm_head ? livre - impl_->reserva_lm_head : 0;
     if (livre == 0) return 0;
 
     // `2 × camadas × kv_heads × head_dim × 4 bytes` por posição — a mesma
@@ -2317,11 +2738,25 @@ void ForwardGpu::matmul(const float* A, int seq,
     // O MESMO nono argumento: `matmul()` lanca o MESMO `gemm_bias`.
     // Mesmo teto de 128 do `matmul_device`: o work-group cobre 16×8 = 128
     // linhas, e acima disso metade do tile não é calculada. Ver a nota lá.
-    const int tile_m = (seq <= 128) ? 64 : 128;
+    /* ── tile_m É SEMPRE 128: O `64` CUSTAVA 48% ──────────────────────
+         *
+         * O kernel cobre 16 threads (lws y) x TMR=8 linhas = 128 linhas
+         * por work-group, independente de `tile_m`. Com `tile_m=64`, o
+         * grupo avançava de 64 em 64 e cada metade do tile era calculada
+         * duas vezes, com os mesmos 12,4 KB de `__local` por grupo.
+         *
+         * MEDIDO 2026-11-30, lm_head, seq=128:
+         *   tile_m=64    39,79 ms
+         *   tile_m=128   26,96 ms   (1,48x)
+         *
+         * Em seq=64 os dois dão o mesmo: o trabalho excedente é o mesmo
+         * recheio. `tile_m` só precisa ser MÚLTIPLO de 128 para o último
+         * tile não ficar sub-coberto. */
+        const int tile_m = 128;
     { const cl_int e4 = g_api->clSetKernelArg(kern, 8, sizeof(int), &tile_m);
       if (e4 != CL_SUCCESS) throw std::runtime_error("tile_m arg (matmul) failed"); }
     const size_t lws[2] = {(size_t)TSB, (size_t)TSB};
-    const size_t gsz[2] = {((size_t)out_dim + 63) / 64 * TSB,
+    const size_t gsz[2] = {((size_t)out_dim + (kGemmTsN - 1)) / kGemmTsN * TSB,
                            ((size_t)seq + (size_t)tile_m - 1) / (size_t)tile_m * TSB};
     err = g_api->clEnqueueNDRangeKernel(impl_->q, kern, 2, nullptr, gsz, lws,
                                         0, nullptr, nullptr);

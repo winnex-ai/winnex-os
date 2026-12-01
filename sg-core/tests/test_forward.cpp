@@ -158,7 +158,32 @@ static int run_growth_check(const std::string& dir) {
         };
         for (const Case& c : cases) {
             auto ids = test_ids(V, c.len);
+            // O SERVIDOR PASSA `posicoes_totais`; ESTE TESTE NÃO PASSAVA.
+            //
+            // MEDIDO 2026-11-30: o `sg-core` travava com "ola" (9 tokens) e
+            // a GPU a 100% de utilização e 0% de memória — kernel girando. O
+            // `sg_forward_check` passava com os MESMOS pesos e o MESMO binário
+            // de forward.
+            //
+            // A diferença entre os dois caminhos: `serve.cpp:404` chama
+            // `prefill(entrada, posicoes_totais)` com o teto de contexto
+            // (~17.036), e este teste chamava `prefill(ids)` — sem reserva.
+            //
+            // Agora o teste cobre os DOIS: uma passada sem reserva (como era)
+            // e uma com a reserva que o servidor faz. Se a reserva for a
+            // causa do travamento, ela aparece aqui, onde o diagnóstico é
+            // possível, em vez de no servidor em produção.
             std::vector<float> lg = fe.prefill(ids);
+            {
+                std::vector<float> lg_reservado = fe.prefill(ids, 17036);
+                if (lg_reservado.size() != lg.size()) {
+                    printf("FALHOU (%s): prefill com posicoes_totais=17036 "
+                           "devolveu %zu logits, sem reserva %zu\n",
+                           c.what, lg_reservado.size(), lg.size());
+                    return 1;
+                }
+                printf("  (%s) prefill com reserva de 17036 posicoes: OK\n", c.what);
+            }
             if ((int)lg.size() != V) {
                 printf("FALHOU (%s): prefill devolveu %zu logits, esperado %d\n",
                        c.what, lg.size(), V);

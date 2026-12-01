@@ -54,6 +54,7 @@ public:
     bool ready() const;
     /** Device name reported by the driver. */
     std::string device_name() const;
+
     /** Human-readable reason for ready() == false (loader tried, build log). */
     static std::string reason();
 
@@ -144,11 +145,60 @@ public:
      */
     int kv_capacity() const;
 
+    /**
+     * Diz ao cálculo do KV que `bytes` da placa estão prometidos a outra coisa
+     * e não podem entrar na conta do cache.
+     *
+     * ── POR QUE ISTO EXISTE: O KV FAMINTAVA O `lm_head` POR 30 MB ──────────
+     *
+     * MEDIDO 2026-11-30, com os números desta instalação:
+     *
+     *   total da placa                15,48 GB
+     *   - reserva da unit (2700 MB)    2,70
+     *   - pesos bf16                   6,77
+     *   = livre                        6,01 GB
+     *   x 7/8 (o que `kv_capacity` destina ao cache)  5,26 GB  = 17.832 posições
+     *   = sobra                        0,75 GB
+     *   e o `lm_head` precisa          0,78 GB
+     *
+     * **Faltavam 30 MB.** O `clCreateBuffer` do `lm_head` devolvia -4, o
+     * `catch` marcava `lm_head_on_cpu_ = true`, e a tabela de 151.936 × 2560
+     * — que é 77% do custo de um token de decode — passava o resto da vida do
+     * processo na CPU, a 605 ms por token em vez de 2,5 ms.
+     *
+     * O KV reservava 17.832 posições de contexto que o produto nunca usa (o
+     * demo trabalha na casa dos milhares, e 4096 já dá 1,21 GB) enquanto a
+     * matriz mais quente do motor ficava sem 30 MB.
+     *
+     * A reserva tem de ser declarada ANTES de o KV ser dimensionado: quando o
+     * `lm_head` é pedido, o KV já tomou o espaço e não há como voltar atrás —
+     * `release_kv()` com comandos na fila destrói o heap do driver (§ doc do
+     * `prepare_kv`).
+     */
+    void reservar_para_lm_head(size_t bytes);
+
+    /** Quantos bytes foram reservados por `reservar_para_lm_head`. */
+    size_t reserva_lm_head_bytes() const;
+
     bool attention_resident(int layer, const float* Q,
                             const float* K, const float* V, float* O,
                             int seq, int nh, int nkv, int hd, int cache_pos);
 
     /** Device memory total and free, in bytes (0 when the driver will not say). */
+    /**
+     * Bytes que ESTE processo alocou no dispositivo.
+     *
+     * Contabilizado em cada `clCreateBuffer` e descontado em cada release —
+     * não perguntado ao driver. `CL_DEVICE_GLOBAL_MEM_FREE_MEMORY` é extensão
+     * da AMD e a NVIDIA responde 0, então perguntar daria "desconhecido" na
+     * placa que o produto usa.
+     *
+     * É a VRAM DESTE PROCESSO, não a da placa: outro programa ocupando memória
+     * não entra aqui. É a distinção que o painel precisa — "quanto o sg-core
+     * usa" é a pergunta de quem opera o sg-core.
+     */
+    size_t device_bytes_in_use() const;
+
     size_t device_memory_total() const;
     size_t device_memory_free() const;
 

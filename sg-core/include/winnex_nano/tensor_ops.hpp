@@ -215,6 +215,31 @@ std::vector<float> conv2d(const float* entrada, int C_in, int H, int W,
                           int kH, int kW, int stride, int pad,
                           const std::vector<float>* bias = nullptr);
 
+//: CONVOLUÇÃO COM PASSO E PADDING POR EIXO.
+//:
+//: O `conv2d` acima tem UM `stride` e UM `pad` para os dois eixos, porque foi
+//: escrito para o encoder de áudio, que usa 2/1 e 1/1 simétricos. O ONNX não
+//: tem essa restrição: o `Conv` carrega `strides = [s_h, s_w]` e
+//: `pads = [top, left, bottom, right]`, e um grafo pode perfeitamente pedir
+//: 2×1 com padding diferente em cada lado.
+//:
+//: MEDIDO 2026-12-01: o `onnx.cpp` chama esta função (linhas 1222 e 1250) e ela
+//: não existia em lugar nenhum da árvore — o arquivo nunca compilou, e o
+//: `ocr_nativo.cpp`, que depende dele, também não.
+//:
+//: O `conv2d` acima NÃO é reimplementado aqui: esta é a forma geral, e a
+//: simétrica continua sendo a porta que o áudio usa.
+//:
+//: LAYOUT: entrada `[C_in, H, W]`, peso `[C_out, C_in, kH, kW]`, saída
+//: `[C_out, H_out, W_out]` — a convenção do PyTorch. Trocar qualquer uma não
+//: falha: dá uma convolução embaralhada, e o sintoma é um modelo que carrega e
+//: responde mal.
+std::vector<float> conv2d_eixos(const float* entrada, int C_in, int H, int W,
+                                const std::vector<float>& peso, int C_out,
+                                int kH, int kW, int stride_h, int stride_w,
+                                int pad_h, int pad_w,
+                                const std::vector<float>* bias = nullptr);
+
 // ── AS TRÊS QUE O ViT DE ÁUDIO PEDE E O TEXTO NÃO TINHA (peça 3, §113.13) ───
 //
 // Cada uma corrige uma diferença que falha em silêncio: o modelo carrega,

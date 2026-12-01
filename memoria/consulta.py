@@ -72,6 +72,62 @@ LIMITE_TRECHO = int(os.getenv("WINNEX_MEMORIA_TRECHO_CHARS", "1200"))
 #: o piso 0,22 vence o ruído medido sem cortar o acerto. O `WINNEX_MEMORIA_PISO`
 #: continua mandando quando posto, para a próxima troca de encoder ser medida
 #: em vez de herdada.
+#:
+#: ── MEDIDO 2026-11-30, COM UM DATASET DE VERDADE (§173) ──────────────────
+#:
+#: Com 11 artigos da Wikipedia em português (Goiás + rios) indexados, o piso
+#: 0,22 **não discrimina nada** — ele deixa passar tudo:
+#:
+#:   pergunta                                   classe   top-1
+#:   "quais os principais rios de goias"        DENTRO   0,616
+#:   "qual e a capital de goias"                DENTRO   0,651
+#:   "o rio araguaia passa por quais estados"   DENTRO   0,681
+#:   "qual e a capital da franca"               FORA     0,387
+#:   "quem descobriu o brasil"                  FORA     0,481
+#:   "quais os maiores monumentos do mundo"     FORA     0,353
+#:
+#: A 0,22, as três perguntas FORA devolviam três trechos cada — o modelo
+#: receberia material irrelevante e teria de ignorá-lo sozinho, que é
+#: exatamente o que ele não faz (§172).
+#:
+#: A 0,50, o conjunto separa por completo: 3/3 dentro com trecho, 3/3 fora
+#: recusado. A faixa do "fora" vai até 0,481 (a mais próxima, medida perto do
+#: limite "descobriu o brasil", porque o artigo de Goiás menciona Brasília), e
+#: abaixo de 0,50 ela começa a passar.
+#:
+#: ── MAS O PISO ÚNICO É FRÁGIL, E ISSO FOI MEDIDO ────────────────────────
+#:
+#: O mesmo teste, com outro assunto (um contrato de fornecimento de 3 linhas e
+#: a pergunta "qual a multa por atraso?"), dá **0,4947 no trecho CERTO**. A
+#: 0,50 ele seria descartado — um falso negativo que a memória de um cliente
+#: pagaria.
+#:
+#: Ou seja: 0,4947 (acerto) e 0,481 (erro) são indistinguíveis por um número
+#: só. Escolher 0,48 deixa o erro passar; escolher 0,50 descarta o acerto.
+#:
+#: O piso continua em 0,50 por ser o melhor valor para ESTE dataset, e a nota
+#: fica porque ela é o argumento contra confiar nele: **o discriminador de
+#: verdade é relativo ao conjunto** — max(top-1) contra a distribuição DOS
+#: OUTROS trechos do mesmo grupo —, e isso é o que o §173.4 deixa medido e o
+#: gate (B) tem de usar, não o cosseno absoluto.
+#:
+#: O 0,22 continua correto para o encoder HRR (a nota acima). O encoder "nativo"
+#: expandiu a escala, e este piso estava herdado de quando era o outro.
+#:
+#: ── E O PADRÃO VOLTOU A 0,22: EU TINHA QUEBRADO DOIS TESTES (2026-11-30) ──
+#:
+#: Eu subi este padrão para 0,50 com base no dataset da Wikipédia. Medido
+#: depois: os dois testes que exercitam o escopo (`test_quem_esta_na_lista_
+#: recebe` e o do índice corrompido) FALHAM a 0,50, porque o fixture deles —
+#: um contrato de três linhas e "qual a multa por atraso?" — pontua **0,4947**
+#: no trecho CERTO.
+#:
+#: Um número que separa um dataset e corta o acerto de outro não é um piso: é
+#: um ajuste ao dataset do momento, feito escondido no código, quebrando o que
+#: já funcionava. Revertido para 0,22 e a separação fica DISPONÍVEL por
+#: operador, que é o lugar dela enquanto o discriminador relativo não existir:
+#:
+#:     WINNEX_MEMORIA_PISO=0.50    (para o dataset da Wikipédia)
 PISO = float(os.getenv("WINNEX_MEMORIA_PISO", "0.22"))
 
 
@@ -170,11 +226,45 @@ def buscar(pergunta: str, email: str, *, trechos: int = TRECHOS,
             prova[grupo] = {"erro": f"{type(exc).__name__}: {str(exc)[:120]}"}
             continue
         escopo = resultado.get("scope") or {}
+        # ── A PROVA INTEIRA, NÃO QUATRO CAMPOS DELA (§171) ──────────────
+        #
+        # MEDIDO 2026-11-30: o `store.search` devolve `topk_proven`,
+        # `kth_score`, `topk_id_overlap` e `claim` (store.py:594), e este dicionário
+        # copiava QUATRO campos e descartava esses — `proven` vinha de
+        # `rerank.proven`, um campo DIFERENTE de `topk_proven`.
+        #
+        # O resultado: a prova que o Madhava calcula chegava ao painel como
+        # "proven: true" e ao MODELO como nada. O bloco do prompt (§ abaixo)
+        # só usava `resultado["trechos"]`, e um modelo que não sabe quantos
+        # trechos existem nem se a busca foi exaustiva não pode dizer o que
+        # falta no material.
+        re_rank = escopo.get("rerank") or {}
         prova[grupo] = {
             "indexed": escopo.get("indexed"),
             "returned": escopo.get("returned"),
             "bound_violations": escopo.get("bound_violations"),
-            "proven": (escopo.get("rerank") or {}).get("proven"),
+            "pruned_by_bound": escopo.get("pruned_by_bound"),
+            "exact_evals": escopo.get("exact_evals"),
+            "proven": re_rank.get("proven"),
+            # ── ELES NÃO ESTÃO EM `rerank`, E EU PUS EM `rerank` (§173.17) ──
+            #
+            # MEDIDO 2026-11-30, depois de escrever o §171: `scope.rerank`
+            # tem SÓ três chaves — `policy`, `proven`, `reason`. As quatro que
+            # eu procurava ali (`topk_proven`, `kth_score`, `topk_id_overlap`,
+            # `claim`) estão em `scope`, no nível de cima
+            # (`store.py:431-445`).
+            #
+            # O efeito era silencioso e grave: o §171 ligou o bloco a
+            # `topk_proven`, ele chegou `None`, e o bloco passou a escrever a
+            # frase SEM prova ("Estes são 3 trechos de 193") em vez da frase
+            # COM prova. A correção funcionava pela metade e o teste não via.
+            #
+            # A lição é a do §167: ler a chave no lugar errado não dá erro,
+            # dá `None` — e `None` vira "sem prova" em toda comparação.
+            "topk_proven": escopo.get("topk_proven"),
+            "kth_score": escopo.get("kth_score"),
+            "topk_id_overlap": escopo.get("topk_id_overlap"),
+            "claim": escopo.get("claim"),
         }
         for hit in resultado.get("hits") or []:
             cosine = float(hit.get("cosine") or 0.0)
@@ -253,6 +343,73 @@ def bloco(pergunta: str, email: str, *, trechos: int = TRECHOS,
         "fossem — cite pelo nome do arquivo quando usar um fato deles.",
         "",
     ]
+    # ── O ESCOPO VAI AO MODELO, E É O QUE FALTAVA (§171) ────────────────
+    #
+    # MEDIDO 2026-11-30: o bloco dizia "aqui estão 6 trechos" e nada mais. O
+    # modelo não sabia se havia 60 ou 60.000, nem se a busca cobriu tudo.
+    #
+    # Isso não é enfeite: é a diferença entre "encontrei isto" e "encontrei
+    # isto E NADA MAIS ALCANÇA ESTE CORTE". A segunda frase é a que o Madhava
+    # sabe provar, e sem ela o modelo responde sobre o conjunto como se ele
+    # fosse só o que viu — que é exatamente o defeito que a árvore existe para
+    # não ter.
+    #
+    # A frase só é escrita quando a prova EXISTE. `topk_proven` falso ou
+    # ausente não vira "provavelmente" — vira silêncio, porque uma cobertura
+    # que o sistema não pode afirmar não pode ser sugerida.
+    # ── A PROVA CERTIFICA COBERTURA, NÃO RELEVÂNCIA (§173.19) ───────────
+    #
+    # MEDIDO 2026-11-30, com o dataset da Wikipédia: para a pergunta "qual é a
+    # capital da França" — fora do acervo — o `topk_proven` é **True** e o
+    # `kth_score` é 0,379. A prova está correta: entre os 193 trechos, estes 3
+    # são de fato os melhores. O que ela NÃO diz, e não pode dizer, é que os 3
+    # melhores sirvam para alguma coisa.
+    #
+    # A frase "com prova, os mais relevantes de 193" funde as duas perguntas —
+    # e é o próprio `busca.cpp` desta árvore que separa: *"the proof answers
+    # 'was anything omitted?', not 'was the right thing found?'"*.
+    #
+    # Por isso a frase de prova tem uma condição a mais: o material tem de
+    # ser RELEVANTE, não só ótimo dentro do conjunto. O corte é o `piso` — o
+    # mesmo número que já decidiu o que entra. Abaixo dele, "com prova" seria
+    # verdade e enganosa ao mesmo tempo.
+    _escopo = next(iter((resultado.get("prova") or {}).values()), None) or {}
+    _indexados = _escopo.get("indexed")
+    _devolvidos = _escopo.get("returned")
+    _provado = _escopo.get("topk_proven")
+    _corte = _escopo.get("kth_score")
+    #: O melhor trecho devolvido já passou do piso (o `buscar` não devolve
+    #: abaixo dele), então "o corte é relevante" é a mesma afirmação que "o
+    #: top-1 está acima do piso". Os trechos existirem é a prova disso.
+    _relevante = bool(resultado["trechos"]) and (
+        isinstance(_corte, (int, float)) and _corte >= piso)
+    if _indexados and _devolvidos:
+        if _provado is True and _relevante:
+            linhas.append(
+                f"Estes {_devolvidos} trechos são, com prova, os mais relevantes "
+                f"de {_indexados} indexados: nenhum outro documento alcança a "
+                f"pontuação do último trecho incluído.")
+        else:
+            # Sem prova: diz o que É verdade, sem afirmar cobertura. O
+            # `kth_score` existe mesmo aqui, e é o número que deixa o modelo
+            # perceber que o corte é um corte.
+            _corte = _escopo.get("kth_score")
+            linhas.append(
+                f"Estes são {_devolvidos} trechos de {_indexados} indexados."
+                + (f" O último atinge {_corte:.3f} de similaridade."
+                   if isinstance(_corte, (int, float)) else ""))
+        linhas.append(
+            "Se a resposta exigir material que não está acima, diga o que "
+            "procuraria — não presuma que o conjunto diz mais do que isto.")
+        linhas.append("")
+    elif _escopo.get("erro"):
+        # A busca falhou num grupo: o modelo TEM de saber que olhou para um
+        # conjunto incompleto, senão responde como se tivesse visto tudo.
+        linhas.append(
+            "Atenção: a busca na memória falhou em pelo menos um conjunto. "
+            "O que está acima pode não cobrir o material disponível.")
+        linhas.append("")
+
     for t in resultado["trechos"]:
         origem = t["nome"] or t["doc"]
         pagina = t.get("pagina") or 0

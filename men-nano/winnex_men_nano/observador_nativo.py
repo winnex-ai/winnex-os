@@ -43,6 +43,7 @@ from __future__ import annotations
 import json
 import os
 import time
+import threading
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -80,16 +81,147 @@ def _pedir(prompt: str, max_novos: int, url: str) -> Resposta:
         # temperatura 0 quando o campo está ausente ou é 0, que é o mesmo
         # comportamento — e é o que torna duas execuções do observador
         # comparáveis.
+        # O OBSERVADOR SE IDENTIFICA, E ISSO PROTEGE O CACHE DO VISITANTE.
+        #
+        # MEDIDO 2026-11-30: com `prefixo_` único por PROCESSO, o resumo do
+        # observador sobrescrevia o prefixo do turno do visitante, e o próximo
+        # turno dele pagava o prefill inteiro. Alternar entre os dois custava
+        # dois prefills por turno, um de cada.
+        #
+        # Com a chave, cada um tem o seu prefixo guardado, e o `comum` é
+        # calculado contra o do próprio cliente.
+        "session_id": "winnex-men-observador",
         "temperature": 0,
-        "stream": False,
+        # ── `stream: True`, E ISSO É SOBRE O MUTEX DO MOTOR, NÃO SOBRE O TEXTO
+        #
+        # MEDIDO 2026-11-30: o `_pedir` era o ÚNICO cliente da árvore que pedia
+        # `stream: False`. O `/v1/chat/completions` do `sg-core` toma o mutex do
+        # motor (`serve.cpp:364`, `lock_guard trava(uso)`) e só o solta no
+        # retorno. Num corpo único, o retorno é depois de TODA a geração — e um
+        # resumo é 900 tokens, que num turno carregado levam minutos.
+        #
+        # O EFEITO NO PRODUTO, registrado no §156.3 do TREE: enquanto o
+        # observador segura o mutex, toda outra requisição está em
+        # `futex_wait`. Ele é o cliente que faz pedidos longos o bastante para
+        # expor isso.
+        #
+        # ── E O QUE O SSE REALMENTE COMPRA (MEDIDO, NÃO SUPOSTO) ─────────
+        #
+        # `serve.cpp:364` põe o `lock_guard` na PRIMEIRA linha de `gerar()`, e
+        # o `emitir` de SSE roda DENTRO de `gerar`. Então o mutex NÃO é solto
+        # entre tokens — o SSE não conserta o mutex.
+        #
+        # O que ele conserta é outra coisa, e é a que dói no turno: o cliente
+        # passa a VER progresso. O `TETO_S` deste arquivo hoje é um prazo de
+        # PAREDE sobre uma operação silenciosa; com SSE ele vira o que devia
+        # ser, um detector de travamento. E a desistência do cliente chega ao
+        # servidor no meio da geração em vez de só no fim (`cliente_foi_embora`).
+        #
+        # A linha de 11,6 h registrada no §156 não voltaria com isso, mas o
+        # observador para de ser cego — que é o que ele era.
+        "stream": True,
     }).encode()
 
     pedido = urllib.request.Request(
         url.rstrip("/") + "/v1/chat/completions", data=corpo,
         headers={"content-type": "application/json"})
     inicio = time.time()
-    with urllib.request.urlopen(pedido, timeout=TETO_S) as resposta:
-        dados = json.loads(resposta.read())
+    # ── O `timeout` DO `urlopen` É DE SOCKET, NÃO DA OPERAÇÃO ────────────
+    #
+    # MEDIDO 2026-11-30: um resumo levou **41.822 s (11,6 horas)** com
+    # `TETO_S = 900`. O teto não era o teto.
+    #
+    # O `timeout` do `urllib` vale para cada `recv`: enquanto o servidor
+    # computa o prefill sem mandar um byte, nenhum `recv` está em curso, e
+    # nada expira. Quando a resposta começa a chegar, cada pedaço reinicia o
+    # relógio. Um resumo de 8.000 tokens em CPU passa horas assim.
+    #
+    # A correção é um prazo de PAREDE em volta da operação inteira: a
+    # requisição roda numa thread, e a principal espera `join(TETO_S)`. Se
+    # estourar, fecha o socket (o que faz o servidor descobrir a desistência
+    # na sonda dele) e levanta com o endereço e o tempo no erro.
+    #
+    # O fio NÃO é morto à força: `join` com timeout devolve o controle e a
+    # thread morre sozinha quando o socket fecha. Matar thread em Python não
+    # existe, e simular com `kill` deixaria o processo num estado pior que o
+    # problema.
+    resultado: dict = {}
+    erro: list = []
+
+    def _ler_sse(resposta) -> dict:
+        """Le um corpo SSE do `sg-core` e devolve o que um corpo unico daria.
+
+        O formato: cada evento e' `data: {json}` numa linha, e o fim e' `data:
+        [DONE]`. O servidor manda `content_block_delta` com o texto em
+        pedacos; aqui os pedacos sao concatenados e o `usage` do ultimo evento
+        com `usage` e' preservado — e' ele que traz `prompt_tokens` e
+        `prompt_tokens_details.cached_tokens`.
+
+        O QUE ESTE LEITOR NÃO FAZ, E É DE PROPÓSITO: ele não tenta ser um
+        cliente SSE completo. Sem retentativa, sem `Last-Event-ID`, sem
+        reconexão. O `sg-core` é o servidor da mesma árvore e emite um fluxo
+        bem formado; um cliente com retentativa em cima disso esconderia uma
+        falha de protocolo em vez de mostrá-la.
+        """
+        texto: list[str] = []
+        uso: dict = {}
+        #: O `usage` do `message_start` vem com `output_tokens: 0` (a geracao
+        #: ainda nao aconteceu) e o do `message_delta`, no fim, traz a
+        #: contagem cheia. Guardar os dois e ficar com o ultimo por CAMPO —
+        #: nao por objeto — e' o que evita perder o `input_tokens` do
+        #: primeiro quando o segundo so' atualiza a saida.
+        for bruto in resposta:
+            linha = bruto.decode("utf-8", "replace").strip()
+            if not linha.startswith("data:"):
+                continue
+            corpo = linha[5:].strip()
+            if not corpo or corpo == "[DONE]":
+                continue
+            try:
+                ev = json.loads(corpo)
+            except json.JSONDecodeError:
+                continue
+            for fonte in (ev.get("usage"),
+                          (ev.get("message") or {}).get("usage"),
+                          (ev.get("delta") or {}).get("usage")):
+                if isinstance(fonte, dict):
+                    uso.update({k: v for k, v in fonte.items() if v is not None})
+            # Duas formas: `choices[].delta.content` (OpenAI) e
+            # `content_block_delta.text` (Anthropic/`sg-core`).
+            for escolha in ev.get("choices") or ():
+                pedaco = (escolha.get("delta") or {}).get("content")
+                if pedaco:
+                    texto.append(pedaco)
+            delta = ev.get("delta") or {}
+            if isinstance(delta, dict) and delta.get("text"):
+                texto.append(delta["text"])
+        return {"choices": [{"message": {"role": "assistant",
+                                         "content": "".join(texto)}}],
+                "usage": uso}
+
+    def _executar():
+        try:
+            with urllib.request.urlopen(pedido, timeout=TETO_S) as resposta:
+                corpo = _ler_sse(resposta)
+                resultado["dados"] = corpo
+        except BaseException as exc:   # noqa: BLE001 — repassado abaixo
+            erro.append(exc)
+
+    fio = threading.Thread(target=_executar, daemon=True)
+    fio.start()
+    fio.join(TETO_S)          # prazo de PAREDE, não de socket
+    if fio.is_alive():
+        # O socket fecha quando o `daemon` da thread percebe que o processo
+        # saiu (é `daemon=True`). O `sg-core` descobre pela sonda dele, no
+        # `poll` que roda antes do prefill. Levantar aqui é o que impede o
+        # observador de ficar pendurado numa sessão que não vai terminar.
+        raise MotorIndisponivel(
+            f"o resumo passou de {TETO_S:.0f}s de parede em {url}; "
+            f"o pedido foi abandonado (o prefill continua no servidor e "
+            f"ele detecta a saida na proxima escrita)")
+    if erro:
+        raise erro[0]
+    dados = resultado.get("dados") or {}
     segundos = time.time() - inicio
 
     escolhas = dados.get("choices") or []
@@ -97,8 +229,12 @@ def _pedir(prompt: str, max_novos: int, url: str) -> Resposta:
         raise MotorIndisponivel(f"{url} respondeu sem `choices`: {str(dados)[:200]}")
     texto = (escolhas[0].get("message") or {}).get("content") or ""
     uso = dados.get("usage") or {}
+    # O `sg-core` fala o dialeto da Anthropic no SSE (`input_tokens`), e o
+    # OpenAI no corpo unico (`prompt_tokens`). Ler os DOIS nomes e' o que faz
+    # o mesmo `_pedir` servir aos dois formatos sem um `if` no chamador.
+    tokens = (uso.get("prompt_tokens") or uso.get("input_tokens") or 0)
     return Resposta(texto=texto, segundos=segundos,
-                    tokens_entrada=int(uso.get("prompt_tokens") or 0))
+                    tokens_entrada=int(tokens))
 
 
 class ObservadorNativo:
@@ -119,11 +255,34 @@ class ObservadorNativo:
     """
 
     #: O `LocalObserver` expõe estes; o `summarise_many` e o CLI os leem.
-    MAX_SEQ_LENGTH = 24000
-    MAX_CHARS = 24000
+    #:
+    #: ── 24.000 CHARS ERA 6x O QUE O RESUMO PRECISA (§156) ────────────────
+    #:
+    #: MEDIDO 2026-11-30, sobre 187 resumos: mediana de 14,1 s e p90 de
+    #: 225,9 s, com 7 casos acima de 20.000 s (o pior, 11,6 horas).
+    #:
+    #: A distribuição é bimodal porque o custo é do PREFILL, e ele é linear no
+    #: tamanho da entrada: uma sessão de 16 MB vira ~8.000 tokens, e 8.000
+    #: tokens em CPU custam 193 s medidos. Os 24.000 chars do pacote são o
+    #: teto do QUE CABE, não do que AJUDA.
+    #:
+    #: O resumo é um título, uma categoria e um parágrafo. Ele precisa do
+    #: começo e do FIM da sessão, não do meio: o começo diz o que se estava
+    #: fazendo e o fim diz como terminou. Cortar não perde "qual foi o
+    #: assunto"; perde detalhe do meio, que é o que se quer perder num resumo.
+    #:
+    #: O `Session.text` do pacote faz `body[:max_chars]` — só o começo. Por
+    #: isso `_generate` corta aqui, e não delega: `inicio` + `fim` com um
+    #: marcador entre eles. A metade de cá é o que faz o resumo saber onde a
+    #: sessão parou.
+    #:
+    #: 8.000 chars ≈ 2.000 tokens ≈ 50 s de prefill — dentro do `TETO_S` de
+    #: 900 s com folga de 18x, em vez de estourá-lo.
+    MAX_SEQ_LENGTH = 8000
+    MAX_CHARS = 8000
 
     def __init__(self, model_id: str | None = None,
-                 device: str | None = None, max_new_tokens: int = 900,
+                 device: str | None = None, max_new_tokens: int = 384,
                  verbose: bool = False):
         # `device` é aceito e IGNORADO: quem computa é o `sg-core`, em OpenCL.
         # Aceitar e ignorar é melhor que recusar — o chamador do pacote passa
@@ -132,7 +291,25 @@ class ObservadorNativo:
         self.device = "native"
         self.model_id = model_id or MODELO
         self.model = self.model_id
-        self.max_new_tokens = max_new_tokens
+        # ── O TETO DE SAÍDA É 384, E ELE VEM DE UMA MEDIÇÃO ─────────────
+        #
+        # MEDIDO 2026-11-30: o JSON que o `PROMPT` pede — `title`, `area`,
+        # `learned`, `completed`, `next_steps`, `files` —, preenchido com o
+        # texto de um resumo real, dá **593 caracteres = ~148 tokens**.
+        #
+        # O teto era 900: seis vezes o necessário. E um teto não é um alvo —
+        # é um LIMITE, e um limite alto é o que transforma um modelo que entra
+        # em laço num turno de 900 tokens. O §156.2 registrou a cauda:
+        # p90 de 226 s e um caso de 41.822 s.
+        #
+        # 384 é 2,6x o medido, o que cobre um resumo atipicamente longo sem
+        # cortar o JSON no meio — e cortar no meio é o que dispararia o retry
+        # com `SHORT_PROMPT` (320), que aí deixa de caber junto com o primeiro.
+        #
+        # O `WINNEX_OBSERVER_MAX_TOKENS` permite subir de volta sem recompilar,
+        # para quem tiver um modelo que precise.
+        self.max_new_tokens = int(os.getenv("WINNEX_OBSERVER_MAX_TOKENS")
+                                  or max_new_tokens)
         self.verbose = verbose
         self._url = (os.getenv("WINNEX_OBSERVER_URL")
                      or os.getenv("WINNEX_SG_CORE_URL")
@@ -167,6 +344,21 @@ class ObservadorNativo:
         Devolve `(texto, segundos, tokens_de_entrada)` — o `summarise` do
         pacote acumula os segundos e grava `tokens_in` no `Observation`.
         """
+        # ── O CORTE É COMEÇO + FIM, COM O MEIO MARCADO ───────────────────
+        #
+        # O `Session.text(MAX_INPUT_CHARS)` do pacote devolve
+        # `body[:max_chars]` — só o começo. Numa sessão de 500 turnos isso
+        # descreve o que se começou a fazer e nada de como terminou, e o fim é
+        # metade do que um resumo precisa.
+        #
+        # Aqui a metade vai para cada ponta, com um marcador explícito: o
+        # modelo lê que houve corte, em vez de acreditar que a sessão acabou
+        # onde o texto acaba. Sem o marcador, o resumo inventa um final.
+        if len(conversation) > self.MAX_CHARS:
+            metade = self.MAX_CHARS // 2
+            conversation = (conversation[:metade] +
+                            "\n\n[... trecho do meio omitido ...]\n\n" +
+                            conversation[-metade:])
         prompt = template.format(conversation=conversation)
         r = _pedir(prompt, max_new_tokens, self._url)
         return r.texto, r.segundos, r.tokens_entrada

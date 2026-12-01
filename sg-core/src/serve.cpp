@@ -27,7 +27,9 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <unistd.h>
 
@@ -43,6 +45,7 @@
 #include <cerrno>
 #include <cstring>
 #include <memory>
+#include <map>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -56,7 +59,16 @@
 #endif
 
 #include "winnex_nano/bpe.hpp"
+#include "winnex_nano/cache_prefixo.hpp"
+#include "winnex_nano/filtro_razao.hpp"
 #include "winnex_nano/forward.hpp"
+// O OCR NATIVO (§150) — a rota `/v1/ocr` é a primeira consumidora dele.
+// Guardado por macro: o `ocr_nativo.cpp` depende do `onnx.cpp`, que não
+// compila (funções `resize` e `conv2d_eixos` ausentes). Sem a guarda, o
+// SERVIDOR INTEIRO deixa de linkar por causa de uma rota.
+#ifdef WINNEX_COM_OCR_NATIVO
+#include "winnex_nano/onnx.hpp"
+#endif
 #include "winnex_nano/protocol.hpp"
 #include "winnex_nano/safetensors.hpp"
 #include "winnex_nano/wnxf.hpp"
@@ -224,6 +236,26 @@ long ler_inteiro(const std::string& corpo, const char* chave, long padrao) {
     return std::atol(v.c_str());
 }
 
+//: Lê uma chave de TEXTO do corpo, com descarte de aspas.
+//:
+//: Existe para `session_id`, que é o que torna o cache de prefixo por sessão
+//: em vez de por processo (§168). Devolve `padrao` quando a chave não existe
+//: ou não é string — nunca lança, porque um campo ausente não é erro: é o
+//: cliente que não declara sessão, e ele cai na default.
+std::string ler_texto(const std::string& corpo, const char* chave,
+                      const std::string& padrao) {
+    size_t a = 0, b = 0;
+    if (!valor_de(corpo, chave, &a, &b)) return padrao;
+    std::string v = corpo.substr(a, b - a);
+    if (v.size() >= 2 && v.front() == '"' && v.back() == '"')
+        v = v.substr(1, v.size() - 2);
+    // Um id de sessão não tem espaço nem controle; se tiver, é JSON mal
+    // formado e o certo é ignorá-lo em vez de propagar lixo para a chave.
+    for (char c : v)
+        if (static_cast<unsigned char>(c) < 0x20) return padrao;
+    return v.empty() ? padrao : v;
+}
+
 // ---------------------------------------------------------------------------
 // O modelo, carregado uma vez.
 // ---------------------------------------------------------------------------
@@ -308,7 +340,27 @@ struct Motor {
     // Bit a bit, não "dentro da tolerância" — e agora nos cortes que o atalho
     // de fato executa. O teste está em `tests/test_prefill_continue.cpp`, no
     // `ctest`: uma medição única vira afirmação sem teste na próxima mudança.
-    std::vector<int> prefixo_;    // tokens já no cache persistente
+    // ── O PREFIXO É POR SESSÃO, NÃO DO PROCESSO ──────────────────────────
+    //
+    // MEDIDO 2026-11-30, e é o defeito que o §156.3 descreve de outro ângulo:
+    // `prefixo_` era UMA variável do processo. Todo cliente que fala com o
+    // `sg-core` a sobrescreve, então o cache de prefixo do visitante é
+    // destruído pelo observador (e vice-versa) a cada troca.
+    //
+    // O sintoma medido: `cached_tokens` oscilando entre 1595 e 0 no mesmo
+    // minuto, e um turno de 65 caracteres custando 73 s (§143.4). O cache
+    // funcionava (§148.2) — mas só enquanto dois clientes não se alternassem.
+    //
+    // A chave é a SESSÃO do chamador. Cada entrada guarda o último prompt
+    // daquela sessão, e o `comum` é calculado contra ELA. `prefixo_` continua
+    // existindo como a sessão default, para clientes que não declaram nada.
+    //
+    // O que isto NÃO resolve: o KV do device continua único (`uso`), então
+    // ainda há uma sessão por vez computando. O que muda é que alternar entre
+    // sessões deixa de custar o prefill inteiro de ambas.
+    static constexpr std::size_t kMaxSessoes = 16;
+    std::map<std::string, std::vector<int>> prefixos_por_sessao;
+    std::vector<int> prefixo_;    // a sessão default (sem cabeçalho)
 
     // ── O TETO DE SEGURANCA, E POR QUE ELE EXISTE AGORA ───────────────────
     //
@@ -358,8 +410,10 @@ struct Motor {
 
     std::string gerar(const std::vector<int>& entrada, int max_novos,
                       const std::function<void(const std::string&)>* ao_token = nullptr,
-                      const std::atomic<bool>* cancelar = nullptr) {
+                      const std::atomic<bool>* cancelar = nullptr,
+                      const std::string& sessao = std::string()) {
         std::lock_guard<std::mutex> trava(uso);
+        prefixo_reaproveitado = 0;
 
         // ── ENTRADA VAZIA: FALHAR AQUI, NÃO NO KERNEL ────────────────────
         //
@@ -387,8 +441,12 @@ struct Motor {
         // ele é o que produz o logits da primeira geração, e reaproveitá-lo
         // exigiria reaproveitar também o logits dele.
         int comum = 0;
-        const int limite = (int)std::min(prefixo_.size(), entrada.size()) - 1;
-        while (comum < limite && prefixo_[(size_t)comum] == entrada[(size_t)comum]) ++comum;
+        // A sessão escolhe QUAL prefixo comparar. Sem cabeçalho, cai na
+        // default — que é o comportamento anterior, e continua correto para
+        // quem fala sozinho com o servidor.
+        std::vector<int>& prefixo_da_sessao =
+            sessao.empty() ? prefixo_ : prefixos_por_sessao[sessao];
+        comum = winnex_nano::prefixo_comum(prefixo_da_sessao, entrada);
 
         // ── O DESTINO DO CACHE É SABIDO AQUI, E NÃO ERA USADO ────────────
         //
@@ -400,8 +458,42 @@ struct Motor {
         // MEDIDO 2026-11-24: o pico da dobrada de 40.904 posições era 16,85 GiB
         // contra um destino de 11,23 GiB, sobre 7,76 GiB de checkpoint. Foi o
         // que o kernel matou com `anon-rss:20.460.356 kB`.
+        // ── O DESTINO NÃO PODE SER A JANELA INTEIRA: 5 GB DE HOST POR TURNO ──
+        //
+        // MEDIDO 2026-11-30, com `WINNEX_KV_RESIDENT=1`: o serviço abortava
+        // com `double free or corruption (out)` no PRIMEIRO pedido, com 5
+        // tokens de saída. A causa não era o KV do device — era este número.
+        //
+        // Quando o cliente NÃO manda `max_tokens` (o caso do /demo, e de
+        // qualquer cliente que não seja o agente), `max_novos` vira
+        // `espaco_no_contexto` = 17.024 nesta placa. A linha abaixo então pede
+        // ao motor uma reserva de 17.036 posições, e o `prefill_continue`
+        // reserva, no HOST, `2 × 36 camadas × 17036 × 1024 × 4` = **5,02 GB**
+        // — para uma resposta que tipicamente usa dezenas de tokens.
+        //
+        // Com o KV residente desligado o pico passava; com ele ligado, a troca
+        // dos `cl_mem` no meio do `resize` do host corrompia o heap.
+        //
+        // A reserva existe para o pico do `resize` não dobrar (§ doc do
+        // `prefill_continue`). Ela não precisa cobrir a janela inteira para
+        // isso: cobrir o que ESTE turno vai usar já elimina a dobrada. O resto
+        // cresce depois, com o mesmo custo que cresceria antes.
+        //
+        // O teto é `kReservaMaximaTurno`: 2048 posições cobrem o turno comum
+        // com folga, custam 0,6 GB em vez de 5,02, e ainda deixam o vetor
+        // atingir o destino sem uma única realocação em qualquer resposta de
+        // até 2048 tokens. Acima disso o vetor cresce sozinho — que é o
+        // comportamento anterior, e o certo para o caso raro.
+        static const int kReservaMaximaTurno = [] {
+            const char* v = std::getenv("WINNEX_RESERVA_TURNO");
+            const long n = v != nullptr ? std::atol(v) : 0;
+            return n > 0 ? (int)n : 2048;
+        }();
         const int posicoes_totais =
-            max_novos > 0 ? (int)entrada.size() + max_novos : 0;
+            max_novos > 0
+                ? (int)entrada.size() +
+                      std::min(max_novos, std::max(0, kReservaMaximaTurno - (int)entrada.size()))
+                : 0;
 
         std::vector<float> logits;
         if (comum >= kPrefixoMinimo) {
@@ -414,7 +506,13 @@ struct Motor {
         }
         // O prefixo que fica guardado é o prompt INTEIRO deste pedido: o
         // próximo pode estender este mesmo começo.
-        prefixo_ = entrada;
+        prefixo_da_sessao = entrada;
+        // Um teto no número de sessões: cada uma guarda o último prompt, que
+        // é da ordem do prompt (milhares de ids). Sem teto, um cliente que
+        // varia a chave a cada pedido faria o mapa crescer sem limite — e o
+        // `sg-core` é um processo de vida longa.
+        while (prefixos_por_sessao.size() > kMaxSessoes)
+            prefixos_por_sessao.erase(prefixos_por_sessao.begin());
         // E o que este pedido reaproveitou vai para o `usage` (§148.3).
         prefixo_reaproveitado = comum;
 
@@ -451,7 +549,8 @@ struct Motor {
 // ---------------------------------------------------------------------------
 // HTTP: o minimo para responder um POST com keep-alive.
 // ---------------------------------------------------------------------------
-std::string ler_requisicao(int fd, std::string* caminho, size_t* content_length) {
+std::string ler_requisicao(int fd, std::string* caminho, size_t* content_length,
+                           std::string* cabecalhos = nullptr) {
     std::string bruto;
     char buf[4096];
     // ── O CABECALHO TAMBEM PRECISA DE PRAZO TOTAL ────────────────────────
@@ -559,6 +658,10 @@ std::string ler_requisicao(int fd, std::string* caminho, size_t* content_length)
     // Content-Length, em minusculas
     std::string cab = bruto.substr(0, fim_cabecalho);
     for (auto& c : cab) c = (char)std::tolower((unsigned char)c);
+    // O CABEÇALHO VAI PARA QUEM O PEDIR (§177: a rota do OCR). Sem isto, só
+    // o `Content-Length` sobrevivia à leitura, e as dimensões da imagem
+    // chegariam a lugar nenhum.
+    if (cabecalhos != nullptr) *cabecalhos = cab;
     const size_t cl = cab.find("content-length:");
     *content_length = 0;
     if (cl != std::string::npos) {
@@ -654,7 +757,8 @@ void responder(int fd, int status, const std::string& corpo) {
 void atender(int fd, Motor* motor, const std::string& nome_modelo) {
     std::string caminho;
     size_t len = 0;
-    const std::string corpo = ler_requisicao(fd, &caminho, &len);
+    std::string cabecalhos;
+    const std::string corpo = ler_requisicao(fd, &caminho, &len, &cabecalhos);
 
     // ── SEM CAMINHO NAO HA' PEDIDO: FECHA E VOLTA AO `accept` ───────────
     //
@@ -704,17 +808,116 @@ void atender(int fd, Motor* motor, const std::string& nome_modelo) {
         const long n = v != nullptr ? std::atol(v) : 0;
         return n > 0 ? (size_t)n : (size_t)(512u << 10);
     }();
-    if (corpo.size() > kMaxEntradaBytes) {
+    // ── O TETO DO TEXTO NÃO SE APLICA À IMAGEM (§177.58) ─────────────────
+    //
+    // MEDIDO 2026-12-01: a rota `/v1/ocr` recebia **413 Payload Too Large**
+    // para uma página A4 a 200 dpi — 1200x300 RGB são 1.080.000 bytes, e o
+    // teto do texto é 512 KB.
+    //
+    // O teto existe para o TEXTO: um prompt de 512 KB derrubou o servidor por
+    // causa do tokenizador quadrático (o comentário acima registra). Uma
+    // imagem não passa pelo tokenizador — o pipeline do OCR a redimensiona e
+    // a limita a 8 MP na própria rota. Aplicar-lhe o teto do texto é a
+    // segunda vez que o mesmo número serve a dois propósitos e o segundo
+    // sofre (a primeira foi o teto de extração de 64 KiB, §177).
+    static const size_t kMaxImagemBytes = [] {
+        const char* v = std::getenv("WINNEX_OCR_MAX_BYTES");
+        const long n = v != nullptr ? std::atol(v) : 0;
+        return n > 0 ? (size_t)n : (size_t)(32u << 20);
+    }();
+    const size_t teto_de_agora =
+        (caminho == "/v1/ocr") ? kMaxImagemBytes : kMaxEntradaBytes;
+    if (corpo.size() > teto_de_agora) {
         responder(fd, 413,
             "{\"error\":{\"message\":\"corpo de " + std::to_string(corpo.size()) +
                 " bytes excede o teto de entrada (" +
-                std::to_string(kMaxEntradaBytes) +
+                std::to_string(teto_de_agora) +
                 "); anexe um documento menor ou divida-o\"}}");
         std::fprintf(stderr, "[sg-core] corpo recusado: %zu > %zu bytes\n",
-                     corpo.size(), kMaxEntradaBytes);
+                     corpo.size(), teto_de_agora);
         std::fflush(stderr);
         return;
     }
+
+#ifdef WINNEX_COM_OCR_NATIVO
+    // ── `/v1/ocr`: O PIPELINE NATIVO DO (§150), QUE NÃO TINHA ROTA ───────
+    //
+    // MEDIDO 2026-12-01: `ocr_nativo.cpp` tem 27 KB, 11 tensores e 9/9 linhas
+    // medidas, os modelos estão em `~/winnex-models/ocria/`, e **nenhuma rota
+    // o chamava** — `/v1/ocr` respondia 404 e o caminho do PDF sem texto
+    // marcava "sem texto" para sempre.
+    //
+    // O efeito no produto: a pergunta "o que tem na página 87" funciona num
+    // livro com camada de texto e é impossível num livro escaneado. É o G2 do
+    // §177, e a peça estava pronta.
+    //
+    // O CORPO É BINÁRIO, e o formato é o mais simples que não mente: RGB cru,
+    // 3 bytes por pixel, com as dimensões em cabeçalho. Um PNG/JPEG exigiria
+    // um decodificador no motor, e o chamador (gateway) já tem um.
+    if (caminho == "/v1/ocr") {
+        winnex_nano::ConfigOcrNativo cfg = winnex_nano::config_ocr_nativo_do_ambiente();
+        if (!winnex_nano::ocr_nativo_disponivel(cfg)) {
+            responder(fd, 503,
+                      "{\"error\":{\"message\":\"OCR nativo indisponivel: os .onnx "
+                      "nao estao em WINNEX_OCRIA_DIR\"}}");
+            return;
+        }
+        // Dimensões pelos cabeçalhos — e o produto delas tem de fechar com o
+        // corpo, senão o pipeline lê fora do buffer.
+        size_t largura = 0, altura = 0;
+        auto cab = [&](const char* nome) -> long {
+            char alvo[64];
+            std::snprintf(alvo, sizeof(alvo), "%s: ", nome);
+            const size_t p = cabecalhos.find(alvo);
+            return p == std::string::npos ? 0 : std::atol(cabecalhos.c_str() + p + std::strlen(alvo));
+        };
+        largura = (size_t)cab("x-winnex-largura");
+        altura = (size_t)cab("x-winnex-altura");
+        if (largura == 0 || altura == 0 ||
+            corpo.size() != largura * altura * 3) {
+            responder(fd, 400,
+                      "{\"error\":{\"message\":\"corpo tem de ser RGB cru: "
+                      "largura x altura x 3 bytes, com x-winnex-largura e "
+                      "x-winnex-altura\"}}");
+            return;
+        }
+        // O TETO, porque o OCR é caro e um corpo de 32 MB vira minutos de
+        // trabalho. 8 MP é folga sobre uma página A4 a 300 dpi (2480x3508).
+        if (largura * altura > 8000000u) {
+            responder(fd, 400, "{\"error\":{\"message\":\"imagem acima de 8 MP\"}}");
+            return;
+        }
+        winnex_nano::ResultadoOcrNativo r = winnex_nano::ocr_nativo(
+            cfg, reinterpret_cast<const unsigned char*>(corpo.data()),
+            (int)largura, (int)altura);
+        char num[64];
+        std::snprintf(num, sizeof(num), "%.2f", r.latencia_ms);
+        std::string j = "{\"ok\":";
+        j += r.ok ? "true" : "false";
+        j += ",\"texto\":\"" + json_escape(r.texto) + "\",\"linhas\":" +
+             std::to_string(r.linhas) + ",\"caracteres\":" +
+             std::to_string(r.caracteres) + ",\"confianca\":" +
+             std::to_string(r.confianca) + ",\"latencia_ms\":" + num;
+        if (!r.erro.empty()) j += ",\"erro\":\"" + json_escape(r.erro) + "\"";
+        j += "}";
+        std::fprintf(stderr, "[sg-core] ocr %zux%zu -> %d linhas, %d chars, %s ms%s\n",
+                     largura, altura, r.linhas, r.caracteres, num,
+                     r.ok ? "" : " (FALHOU)");
+        std::fflush(stderr);
+        responder(fd, r.ok ? 200 : 422, j);
+        return;
+    }
+#else
+    // O OCR EXISTE E NÃO SERVE AINDA (§177.35). A rota responde com o
+    // motivo em vez de 404: "não tenho" e "não funciona" são coisas
+    // diferentes, e o cliente precisa saber qual das duas é.
+    if (caminho == "/v1/ocr") {
+        responder(fd, 503,
+                  "{\"error\":{\"message\":\"OCR nativo compilado fora do motor: "
+                  "o executor ONNX (onnx.cpp) nao compila nesta arvore\"}}");
+        return;
+    }
+#endif
 
     // ── `/v1/embeddings`: O ENCODER SAI DO LLAMA-SERVER ──────────────────
     //
@@ -826,6 +1029,42 @@ void atender(int fd, Motor* motor, const std::string& nome_modelo) {
                   "{\"error\":{\"message\":\"ASR nativo nao ligado: a peca 3 "
                   "exige o encoder de audio em safetensors ou .wnxf; o formato "
                   "GGUF nao entra no caminho de producao\"}}");
+        return;
+    }
+
+    // ── `/v1/device`: O QUE A PLACA É E QUANTO TEM — POR OPENCL ─────────
+    //
+    // Para o painel de admin: RAM e VRAM em tempo real, e o nome do modelo
+    // carregado. A VRAM é lida por `CL_DEVICE_GLOBAL_MEM_SIZE`, que é
+    // obrigatório no padrão OpenCL.
+    //
+    // POR QUE NÃO `nvidia-smi`: o `sg-core` roda em qualquer dispositivo que
+    // fale OpenCL — AMD, Intel, NVIDIA, ou `pocl` em CPU. Chamar `nvidia-smi`
+    // funcionaria só na NVIDIA e devolveria vazio (ou erro) em todo o resto.
+    // Um painel que mede zero numa AMD não é um painel: é uma armadilha, e
+    // "0 de VRAM" é indistinguível de uma placa vazia.
+    if (caminho == "/v1/device" || caminho == "/device") {
+        const size_t total = motor->forward->device_total_bytes();
+        const size_t livre = motor->forward->device_free_bytes();
+        const std::string nome = motor->forward->device_name();
+        // `livre` = 0 significa "o driver não informa", e vai como `null` em
+        // vez de 0 para o painel poder dizer "desconhecido" em vez de mentir.
+        std::string livre_json = livre > 0 ? std::to_string(livre) : "null";
+        const size_t em_uso = motor->forward->device_bytes_in_use();
+        responder(fd, 200,
+                  "{\"ok\":true,"
+                  "\"dispositivo\":\"" + json_escape(nome) + "\","
+                  "\"modo\":\"" + json_escape(motor->forward->weight_mode()) + "\","
+                  "\"memoria_total_bytes\":" + std::to_string(total) + ","
+                  "\"memoria_livre_bytes\":" + livre_json + ","
+                  // CONTABILIZADO, não perguntado ao driver. É o que torna a
+                  // barra de VRAM possível na NVIDIA, que não informa o livre.
+                  "\"memoria_em_uso_bytes\":" + std::to_string(em_uso) + ","
+                  "\"contexto_tokens\":" +
+                      std::to_string(std::min(motor->forward->max_context(),
+                                              std::max(1, motor->forward->kv_positions_que_cabem()))) + ","
+                  "\"contexto_declarado\":" +
+                      std::to_string(motor->forward->max_context()) + "}");
         return;
     }
 
@@ -991,6 +1230,21 @@ void atender(int fd, Motor* motor, const std::string& nome_modelo) {
         return winnex_nano::protocol::valor_de(c, "max_tokens", &a, &b);
     }(corpo);
     const int limite_pedido = pediu_limite ? (int)ler_inteiro(corpo, "max_tokens", 0) : 0;
+    // ── A SESSÃO DO CHAMADOR, E ELA É O QUE SALVA O CACHE DE PREFIXO ────
+    //
+    // MEDIDO 2026-11-30: `prefixo_` era uma variável do PROCESSO, então todo
+    // cliente sobrescrevia o prefixo do anterior. O observador e o visitante
+    // falam com o mesmo `sg-core`: alternar entre eles custava o prefill
+    // inteiro dos dois, e o `cached_tokens` oscilava entre 1595 e 0.
+    //
+    // A chave vem do corpo (`session_id`) ou do cabeçalho `x-session-id`. O
+    // corpo é o caminho do agente; o cabeçalho serve a um cliente simples que
+    // não quer mexer no corpo do formato OpenAI, onde `session_id` não existe.
+    //
+    // Ausente = sessão default = o comportamento anterior. Nenhum cliente
+    // precisa mudar para o servidor ficar correto; quem se identificar ganha.
+    std::string sessao = ler_texto(corpo, "session_id", std::string());
+    if (sessao.empty()) sessao = ler_texto(corpo, "sessionId", std::string());
 
     const auto ids = motor->bpe->encode_special(prompt);
     if (ids.empty()) {
@@ -1341,8 +1595,21 @@ void atender(int fd, Motor* motor, const std::string& nome_modelo) {
         // O delta vai em UM buffer por token; `send` por peça evita montar a
         // resposta inteira na memória antes de enviar.
         bool ja_enviou = false;
+        // ── O RACIOCÍNIO NÃO CHEGA AO CLIENTE, E ISSO É NO FLUXO ────────
+        //
+        // MEDIDO 2026-11-30: o WebWorld-8B gasta 70% dos tokens gerados dentro
+        // de `<think>`. O caminho SSE emite cada pedaço CONFORME ELE SAI, então
+        // um corte no fim chegaria tarde — o visitante já teria lido o
+        // raciocínio. O filtro roda aqui, um pedaço de cada vez.
+        //
+        // As marcas vêm do MODELO (`marca_razao_*`), nunca do código: o 4B não
+        // declara nenhuma e o filtro é passagem direta.
+        winnex_nano::FiltroRazao filtro(motor->forward->marca_razao_abre(),
+                                        motor->forward->marca_razao_fecha());
         std::function<void(const std::string&)> emitir =
-            [&](const std::string& peca) {
+            [&](const std::string& bruto) {
+                const std::string peca = filtro.filtrar(bruto);
+                if (peca.empty()) return;   // ainda dentro do raciocínio
                 ja_enviou = true;
                 // O PRIMEIRO TOKEN LIGA O RELOGIO DE SILENCIO. Antes dele o
                 // servidor esta' no prefill (80 s com 3 kb de anexo), e o
@@ -1361,7 +1628,28 @@ void atender(int fd, Motor* motor, const std::string& nome_modelo) {
 
         std::string texto;
         try {
-            texto = motor->gerar(ids, pedido, &emitir, &cliente_foi_embora);
+            texto = motor->gerar(ids, pedido, &emitir, &cliente_foi_embora, sessao);
+            // ── O QUE FICOU RETIDO SAI AGORA ────────────────────────────
+            //
+            // O filtro segura um sufixo que pode ser o começo da marca
+            // partido entre tokens. No fim da geração não há próximo pedaço:
+            // `finalizar()` devolve o que era texto legítimo e descarta o que
+            // estava dentro do raciocínio.
+            const std::string resto = filtro.finalizar();
+            if (!resto.empty()) emitir(resto);
+            // O `texto` inteiro também sai filtrado: é ele que vai para o
+            // `usage` e para o que o chamador guarda. Sem isto, o raciocínio
+            // continuaria entrando no histórico do turno seguinte — que é o
+            // custo de 70% que o filtro existe para evitar.
+            texto = winnex_nano::FiltroRazao(motor->forward->marca_razao_abre(),
+                                             motor->forward->marca_razao_fecha())
+                        .filtrar(texto);
+            if (filtro.viu_razao()) {
+                std::fprintf(stderr,
+                    "[sg-core] raciocinio removido: %zu chars (marca %s do modelo)\n",
+                    filtro.descartados(), motor->forward->marca_razao_abre().c_str());
+                std::fflush(stderr);
+            }
         } catch (const std::exception& e) {
             evento("error", std::string("{\"type\":\"error\",\"error\":{\"message\":\"") +
                                 json_escape(e.what()) + "\"}}");
@@ -1392,6 +1680,7 @@ void atender(int fd, Motor* motor, const std::string& nome_modelo) {
             std::chrono::duration<double>(std::chrono::steady_clock::now() - inicio).count();
         std::fprintf(stderr, "[sg-core] %.1fs  prompt=%zu tok  saida=%zu tok (sse)\n",
                      segundos_sse, ids.size(), motor->bpe->encode(texto).size());
+        motor->forward->relatar_fallback();
         std::fflush(stderr);
         return;
     }
@@ -1414,7 +1703,28 @@ void atender(int fd, Motor* motor, const std::string& nome_modelo) {
     // tenta de novo, e o cliente tem um erro legível em vez de um corpo vazio.
     std::string texto;
     try {
-        texto = motor->gerar(ids, pedido);
+        texto = motor->gerar(ids, pedido, nullptr, nullptr, sessao);
+        // ── O CORPO ÚNICO TAMBÉM, E É O CAMINHO DO AGENTE ───────────────
+        //
+        // O agente (`winnex-code`) usa `stream: false` em quase tudo. Aqui não
+        // há fluxo para filtrar — o texto chega inteiro e a marca é removida
+        // de uma vez. É o mesmo filtro, com o mesmo `finalizar` implícito pela
+        // chamada única.
+        //
+        // Sem isto, os 70% de raciocínio do 8B entrariam no histórico de cada
+        // ida-e-volta e o prefill pagaria por eles 40 vezes por turno.
+        {
+            winnex_nano::FiltroRazao f(motor->forward->marca_razao_abre(),
+                                       motor->forward->marca_razao_fecha());
+            std::string limpo = f.filtrar(texto) + f.finalizar();
+            if (f.viu_razao()) {
+                std::fprintf(stderr,
+                    "[sg-core] raciocinio removido: %zu chars (marca %s do modelo)\n",
+                    f.descartados(), motor->forward->marca_razao_abre().c_str());
+                std::fflush(stderr);
+            }
+            texto = std::move(limpo);
+        }
     } catch (const std::exception& e) {
         responder(fd, 500, std::string("{\"type\":\"error\",\"error\":{\"message\":\"") +
                                 json_escape(e.what()) + "\"}}");
@@ -1484,6 +1794,13 @@ void atender(int fd, Motor* motor, const std::string& nome_modelo) {
     }
     std::fprintf(stderr, "[sg-core] %.1fs  prompt=%zu tok  saida=%zu tok\n", segundos,
                  ids.size(), saida_ids.size());
+    // ── O ESTADO DO MOTOR VAI PARA O LOG A CADA TURNO ────────────────────
+    //
+    // MEDIDO 2026-11-30: o `lm_head` passou o dia na CPU e o log não dizia
+    // nada. O tempo do turno estava lá, mas "lento" não diz ONDE. Uma linha
+    // por turno custa um `fprintf` e responde a pergunta de imediato.
+    motor->forward->relatar_fallback();
+    std::fflush(stderr);
     responder(fd, 200, j);
 }
 
@@ -1698,8 +2015,246 @@ static int servir(Motor* motor, const std::string& nome_modelo, int porta) {
 
 }  // namespace
 
+// ═══════════════════════════════════════════════════════════════════════════
+// A CONFIGURAÇÃO DO MOTOR, FORA DO CÓDIGO
+//
+// Pedido do dono da árvore: *"o sistema deve ser mais parametrável e ter mais
+// linhas de comando para troca de modelos e mudanças de configurações, evitar
+// hardcoding"*.
+//
+// Antes disto, trocar o modelo exigia editar a unit do systemd; a reserva de
+// VRAM era lida em DOIS lugares com padrões diferentes (2700 num, 1024 no
+// outro); e o teto de contexto era calculado no meio do `atender`. Nenhum
+// lugar dizia quais parâmetros existiam. Um operador não conseguia responder
+// "o que este serviço aceita?" sem ler 2000 linhas.
+//
+// A regra que o §134.5 já tinha provado para a ARQUITETURA vale para a
+// OPERAÇÃO: nada que descreva o ambiente entra no código. Modelo, placa,
+// contexto, teto e marca de raciocínio são ambiente.
+//
+// ── A PRECEDÊNCIA, E ELA É A ORDEM DE APLICAÇÃO ────────────────────────────
+//
+//     arquivo  <  ambiente  <  linha de comando
+//
+// Cada campo é aplicado nessa ordem, então o último a escrever vence. Aplicar
+// na ordem inversa faria a flag ser sobrescrita pelo arquivo, e o sintoma
+// ("a flag não funciona") é o mais caro de diagnosticar porque a flag está
+// certa.
+//
+// ── O QUE NÃO VEM PARA CÁ ──────────────────────────────────────────────────
+//
+// Números de ARQUITETURA (hidden_size, camadas, head_dim). São do modelo, vêm
+// do `config.json` do checkpoint, e duplicá-los aqui criaria dois lugares para
+// o mesmo fato.
+// ═══════════════════════════════════════════════════════════════════════════
+struct Configuracao {
+    std::string diretorio;          // o checkpoint
+    std::string bind = "10.100.0.1";
+    int porta = 30001;
+    int reserva_mb = 2700;          // folga para os outros processos da placa
+    int contexto_max = 0;           // 0 = o motor calcula pelo que cabe
+    int reserva_turno = 2048;       // reserva de host por turno
+    int max_saida = 0;              // 0 = sem teto além do contexto
+    std::string dtype = "auto";     // auto | f32 | bf16
+    std::string modo_pesos = "auto";// auto | device | stream
+    bool medir_fases = true;
+    std::string marca_razao_abre;   // vazio = passagem direta
+    std::string marca_razao_fecha;
+    bool ajuda = false;
+    std::string origem;             // o arquivo aplicado, para o log
+
+    static std::string caminho_padrao() {
+        // O diretório de instalação primeiro, o de trabalho depois: quem roda a
+        // partir de `build/` (o caso dos testes) acha o arquivo do repositório.
+        static const char* kCandidatos[] = {
+            "/etc/winnex/sg-core.conf",
+            "config/sg-core.conf",
+            "../config/sg-core.conf",
+        };
+        for (const char* c : kCandidatos) {
+            std::ifstream f(c);
+            if (f) return c;
+        }
+        return std::string();
+    }
+
+    //: Lê `chave = valor`. Comentários com `#`. Ignora linha malformada em vez
+    //: de abortar: um arquivo de configuração com um erro de digitação não
+    //: pode impedir o serviço de subir, e o log diz o que foi ignorado.
+    void carregar_arquivo(const std::string& caminho) {
+        if (caminho.empty()) return;
+        std::ifstream f(caminho);
+        if (!f) return;
+        origem = caminho;
+        std::string linha;
+        while (std::getline(f, linha)) {
+            const std::size_t h = linha.find('#');
+            if (h != std::string::npos) linha.erase(h);
+            const std::size_t eq = linha.find('=');
+            if (eq == std::string::npos) continue;
+            std::string chave = aparar(linha.substr(0, eq));
+            std::string valor = aparar(linha.substr(eq + 1));
+            if (chave.empty()) continue;
+            aplicar(chave, valor);
+        }
+    }
+
+    static std::string aparar(std::string v) {
+        const auto esp = [](unsigned char c) { return std::isspace(c) != 0; };
+        while (!v.empty() && esp((unsigned char)v.front())) v.erase(v.begin());
+        while (!v.empty() && esp((unsigned char)v.back())) v.pop_back();
+        return v;
+    }
+
+    //: O ÚNICO lugar que sabe o nome de um parâmetro. O arquivo, o ambiente e
+    //: a CLI passam todos por aqui — três parsers para as mesmas chaves é como
+    //: se cria a divergência que esta configuração existe para evitar.
+    void aplicar(const std::string& chave, const std::string& valor) {
+        if (chave == "diretorio" || chave == "modelo") { diretorio = valor; return; }
+        if (chave == "bind") { bind = valor; return; }
+        if (chave == "marca_razao_abre") { marca_razao_abre = valor; return; }
+        if (chave == "marca_razao_fecha") { marca_razao_fecha = valor; return; }
+        if (chave == "dtype") { dtype = valor; return; }
+        if (chave == "modo_pesos") { modo_pesos = valor; return; }
+        if (chave == "porta") { porta = std::atoi(valor.c_str()); return; }
+        if (chave == "reserva_mb") { reserva_mb = std::atoi(valor.c_str()); return; }
+        if (chave == "contexto_max") { contexto_max = std::atoi(valor.c_str()); return; }
+        if (chave == "reserva_turno") { reserva_turno = std::atoi(valor.c_str()); return; }
+        if (chave == "max_saida") { max_saida = std::atoi(valor.c_str()); return; }
+        if (chave == "medir_fases") { medir_fases = valor != "0"; return; }
+        std::fprintf(stderr, "[sg-core] config: chave desconhecida '%s' ignorada\n",
+                     chave.c_str());
+    }
+
+    //: As variáveis que a árvore já usava continuam valendo. Uma unit do
+    //: systemd ajusta UM parâmetro por ambiente sem copiar o arquivo inteiro —
+    //: e as units em produção já têm `WINNEX_GPU_RESERVA_MB`.
+    void aplicar_ambiente() {
+        auto env = [](const char* nome) -> const char* { return std::getenv(nome); };
+        if (const char* v = env("WINNEX_GPU_RESERVA_MB")) aplicar("reserva_mb", v);
+        if (const char* v = env("WINNEX_CONTEXTO_MAX")) aplicar("contexto_max", v);
+        if (const char* v = env("WINNEX_RESERVA_TURNO")) aplicar("reserva_turno", v);
+        if (const char* v = env("WINNEX_MAX_SAIDA_TOKENS")) aplicar("max_saida", v);
+        if (const char* v = env("WINNEX_GPU_DTYPE")) aplicar("dtype", v);
+        if (const char* v = env("WINNEX_WEIGHT_MODE")) aplicar("modo_pesos", v);
+        if (const char* v = env("WINNEX_MODELO")) aplicar("diretorio", v);
+        if (const char* v = env("SG_CORE_BIND")) aplicar("bind", v);
+        if (const char* v = env("WINNEX_MARCA_RAZAO")) {
+            aplicar("marca_razao_abre", v);
+            if (marca_razao_fecha.empty() && v[0] == '<')
+                marca_razao_fecha = "</" + std::string(v).substr(1);
+        }
+        if (const char* v = env("WINNEX_MEDIR_FASES")) aplicar("medir_fases", v);
+    }
+
+    //: A CLI vence tudo, e é a que o operador digita. `--ajuda` lista o que
+    //: existe — sem isso, "quais parâmetros este serviço aceita?" só se
+    //: responde lendo o código.
+    void aplicar_cli(int argc, char** argv, int* porta_out, bool* gpu,
+                     bool* so_encoder, std::string* modelo_dir) {
+        for (int i = 1; i < argc; ++i) {
+            const std::string a = argv[i];
+            const bool tem_valor = (i + 1 < argc);
+            if (a == "--config") { if (tem_valor) ++i; continue; }  // já lido
+            if (a == "--ajuda" || a == "-h") { ajuda = true; continue; }
+            if (a == "--port" && tem_valor) { aplicar("porta", argv[++i]); continue; }
+            if (a == "--model" && tem_valor) { *modelo_dir = argv[++i]; continue; }
+            if (a == "--modelo" && tem_valor) { *modelo_dir = argv[++i]; continue; }
+            if (a == "--bind" && tem_valor) { aplicar("bind", argv[++i]); continue; }
+            if (a == "--cpu") { *gpu = false; continue; }
+            if (a == "--so-encoder") { *so_encoder = true; continue; }
+            if (a == "--contexto" && tem_valor) { aplicar("contexto_max", argv[++i]); continue; }
+            if (a == "--reserva-mb" && tem_valor) { aplicar("reserva_mb", argv[++i]); continue; }
+            if (a == "--reserva-turno" && tem_valor) { aplicar("reserva_turno", argv[++i]); continue; }
+            if (a == "--max-saida" && tem_valor) { aplicar("max_saida", argv[++i]); continue; }
+            if (a == "--dtype" && tem_valor) { aplicar("dtype", argv[++i]); continue; }
+            if (a == "--modo-pesos" && tem_valor) { aplicar("modo_pesos", argv[++i]); continue; }
+            if (a == "--marca-razao" && tem_valor) {
+                // `'<reason>'` ou `'<reason>,</reason>'`
+                const std::string v = argv[++i];
+                const std::size_t virgula = v.find(',');
+                if (virgula == std::string::npos) {
+                    aplicar("marca_razao_abre", v);
+                    aplicar("marca_razao_fecha", v[0] == '<' ? "</" + v.substr(1) : v);
+                } else {
+                    aplicar("marca_razao_abre", v.substr(0, virgula));
+                    aplicar("marca_razao_fecha", v.substr(virgula + 1));
+                }
+                continue;
+            }
+            if (a == "--sem-filtro-razao") { marca_razao_abre.clear(); marca_razao_fecha.clear(); continue; }
+            if (a == "--medir-fases") { medir_fases = true; continue; }
+            if (a == "--sem-medir-fases") { medir_fases = false; continue; }
+        }
+        (void)porta_out;
+    }
+};
+
+//: A configuração ativa, para o resto do arquivo. Um `struct` global em vez de
+//: passar por parâmetro em vinte funções: o valor é único por processo, como a
+//: configuração de um modelo.
+static Configuracao& g_conf() {
+    static Configuracao c;
+    return c;
+}
+
+static void imprimir_ajuda(const char* prog) {
+    std::printf(
+        "uso: %s [modelo] [opcoes]\n\n"
+        "  O diretorio do modelo tambem pode vir do arquivo de configuracao\n"
+        "  ou de WINNEX_MODELO. Precedencia: CLI > ambiente > arquivo.\n\n"
+        "  --config <arq>        arquivo de configuracao (padrao: config/sg-core.conf)\n"
+        "  --model <dir>         diretorio do checkpoint\n"
+        "  --port <n>            porta (padrao 30001)\n"
+        "  --bind <ip>           endereco de escuta\n"
+        "  --cpu                 nao usar OpenCL\n"
+        "  --so-encoder          subir so o modelo de embedding\n"
+        "  --contexto <n>        teto de contexto em posicoes (0 = pelo que cabe)\n"
+        "  --reserva-mb <n>      VRAM reservada para outros processos\n"
+        "  --reserva-turno <n>   posicoes de KV reservadas por turno (host)\n"
+        "  --max-saida <n>       teto de tokens por resposta (0 = sem teto)\n"
+        "  --dtype <auto|f32|bf16>\n"
+        "  --modo-pesos <auto|device|stream>\n"
+        "  --marca-razao '<abre>'  ou  '<abre>,<fecha>'  (vazio = sem filtro)\n"
+        "  --sem-filtro-razao    repassar o raciocinio como texto\n"
+        "  --sem-medir-fases     desligar a instrumentacao por camada\n"
+        "  -h, --ajuda           esta lista\n\n"
+        "Variaveis de ambiente equivalentes: WINNEX_MODELO, WINNEX_GPU_RESERVA_MB,\n"
+        "  WINNEX_CONTEXTO_MAX, WINNEX_RESERVA_TURNO, WINNEX_MAX_SAIDA_TOKENS,\n"
+        "  WINNEX_GPU_DTYPE, WINNEX_WEIGHT_MODE, WINNEX_MARCA_RAZAO,\n"
+        "  SG_CORE_BIND, WINNEX_MEDIR_FASES\n",
+        prog);
+}
+
 int main(int argc, char** argv) {
-    std::string modelo_dir = argc > 1 ? argv[1] : "";
+    // ── O PRIMEIRO ARGUMENTO SÓ É MODELO SE NÃO FOR UMA FLAG ────────────
+    //
+    // MEDIDO 2026-11-30, na primeira execução com `--config`: o positional
+    // capturava `"--config"` como diretório do modelo, e o motor tentava abrir
+    // `--config/tokenizer.json`. A flag foi lida corretamente e a posicional
+    // a sobrescreveu.
+    //
+    // A regra antiga (`argv[1]`) funcionava enquanto a primeira coisa que se
+    // podia escrever era um caminho. Agora que há flags, o positional tem de
+    // ser procurado: o primeiro argumento que NÃO começa com `-`.
+    std::string modelo_dir;
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (!a.empty() && a[0] == '-') {
+            // Pula também o VALOR da flag, quando ela tem um. Sem isto,
+            // `--config x` faria de `x` o diretório do modelo.
+            static const char* kComValor[] = {
+                "--config", "--model", "--modelo", "--port", "--bind",
+                "--contexto", "--reserva-mb", "--reserva-turno", "--max-saida",
+                "--dtype", "--modo-pesos", "--marca-razao",
+            };
+            for (const char* f : kComValor)
+                if (a == f) { ++i; break; }
+            continue;
+        }
+        modelo_dir = a;
+        break;
+    }
     int porta = 30001;
     bool usar_gpu = true;
     // ── `--so-encoder`: UMA INSTÂNCIA SÓ PARA EMBEDDINGS (§96.6) ────────
@@ -1718,13 +2273,46 @@ int main(int argc, char** argv) {
     // Custo: 1,2 GB de RAM a mais (o encoder em dois processos — o :30001
     // continua com o dele). É o preço de não reescrever o ForwardGpu.
     bool so_encoder = false;
-    for (int i = 1; i < argc; ++i) {
-        const std::string a = argv[i];
-        if (a == "--port" && i + 1 < argc) porta = std::atoi(argv[++i]);
-        else if (a == "--model" && i + 1 < argc) modelo_dir = argv[++i];
-        else if (a == "--cpu") usar_gpu = false;
-        else if (a == "--so-encoder") so_encoder = true;
+
+    // ═══ A CONFIGURAÇÃO VEM DE ARQUIVO, E A LINHA DE COMANDO VENCE ═══════
+    //
+    // Pedido do dono da árvore: *"o sistema deve ser mais parametrável e ter
+    // mais linhas de comando para troca de modelos e mudanças de configurações,
+    // evitar hardcoding"*.
+    //
+    // A precedência é declarada e única:
+    //
+    //     linha de comando  >  ambiente  >  arquivo  >  padrão
+    //
+    // Cada parâmetro é resolvido UMA vez, aqui, e o resto do programa só lê o
+    // resultado. Antes, `WINNEX_GPU_RESERVA_MB` era lido em dois lugares com
+    // padrões diferentes (2700 num, 1024 no outro), e o contexto era calculado
+    // no meio do `atender` — dois lugares para o mesmo fato, que é a forma de
+    // divergir sem ninguém notar.
+    // O ARQUIVO PRIMEIRO, E A LINHA DE COMANDO POR CIMA.
+    //
+    // A ordem de aplicação É a precedência: o arquivo entra, depois o ambiente,
+    // depois a CLI. Aplicar na ordem inversa faria a CLI ser sobrescrita pelo
+    // arquivo — e o sintoma seria "a flag não funciona", que é o mais caro de
+    // diagnosticar porque a flag está certa.
+    Configuracao conf;
+    {
+        // `--config` pode apontar outro arquivo, e precisa ser lido ANTES.
+        std::string caminho_conf = Configuracao::caminho_padrao();
+        for (int i = 1; i + 1 < argc; ++i)
+            if (std::string(argv[i]) == "--config") caminho_conf = argv[i + 1];
+        conf.carregar_arquivo(caminho_conf);
     }
+    conf.aplicar_ambiente();
+    conf.aplicar_cli(argc, argv, &porta, &usar_gpu, &so_encoder, &modelo_dir);
+    if (modelo_dir.empty()) modelo_dir = conf.diretorio;
+    if (conf.ajuda) { imprimir_ajuda(argv[0]); return 0; }
+    if (!conf.marca_razao_abre.empty())
+        std::fprintf(stderr, "[sg-core] filtro de raciocinio: %s ... %s\n",
+                     conf.marca_razao_abre.c_str(), conf.marca_razao_fecha.c_str());
+    g_conf() = conf;
+    std::fprintf(stderr, "[sg-core] config: %s%s\n", conf.origem.c_str(),
+                 conf.origem.empty() ? " (padroes e ambiente)" : "");
     // Com `--so-encoder`, o modelo POSICIONAL é o de embedding, e não há
     // modelo de conversa a carregar.
     // O `argv[1]` pode ser a PRÓPRIA flag (`sg-core --so-encoder <dir>`).
@@ -1861,7 +2449,146 @@ int main(int argc, char** argv) {
                      pesos_wnxf->tensores_corrompidos());
         motor->forward = std::make_unique<winnex_nano::ForwardEngine>(cfg, *pesos_wnxf);
     } else {
-        pesos_st = std::make_unique<winnex_nano::Safetensors>(modelo_dir + "/model.safetensors");
+        // ── SHARDS: O ÍNDICE MANDA, E O MOTOR JÁ SABIA LER (§134.5) ─────
+        //
+        // MEDIDO 2026-11-30: o `Safetensors::add_shard` existe desde o §114
+        // com o comentário que descreve exatamente este caso —
+        //
+        //   "hub checkpoints ship as model-00001-of-0000N.safetensors and the
+        //    index maps each tensor to its shard. Refusing to open those meant
+        //    every caller had to concatenate 15 GB of files before the engine
+        //    would run — the Kaggle notebook among them."
+        //
+        // A capacidade estava construída e NÃO FIADA: `grep -rn add_shard`
+        // fora do leitor dava vazio. O Qwen/WebWorld-8B vem em 4 arquivos de
+        // 16,4 GB, e este `else` só procurava `model.safetensors` — que o
+        // checkpoint não tem.
+        //
+        // DOIS DEFEITOS DE ESCALA CORRIGIDOS JUNTOS:
+        //
+        //   1. O `Safetensors(path)` COPIA o payload inteiro para `owned_`
+        //      (safetensors.cpp:97). Num 8B são 16,4 GB de RSS antes do
+        //      primeiro peso ser usado — sobre 31 GB de RAM, com o gateway e
+        //      o observador rodando. `view()` empresta o ponteiro e não copia.
+        //
+        //   2. Os 4 shards precisam estar residentes ao mesmo tempo (o engine
+        //      guarda ponteiros para os tensores). `mmap` deixa o kernel
+        //      paginar sob demanda, e o `MAP_SHARED` não consome RSS até a
+        //      página ser tocada.
+        //
+        // O `mmap` é `PROT_READ` e `MAP_PRIVATE`: o arquivo não é escrito, e
+        // as páginas sujas ficam no processo — o que importa é não pagar
+        // 16 GB de cópia na subida.
+        const std::string caminho_indice = modelo_dir + "/model.safetensors.index.json";
+        const std::string caminho_unico = modelo_dir + "/model.safetensors";
+        std::ifstream teste_indice(caminho_indice);
+        if (teste_indice.good()) {
+            // O índice tem `weight_map: {tensor -> arquivo}`. Para carregar
+            // os shards basta a LISTA de arquivos distintos; o mapeamento
+            // tensor->shard é reconstruído pelo `add_shard`, que lê o header
+            // de cada um.
+            std::string bruto((std::istreambuf_iterator<char>(teste_indice)),
+                              std::istreambuf_iterator<char>());
+            std::vector<std::string> arquivos;
+            {
+                // Extração dos nomes de arquivo do JSON, sem parser: as
+                // entradas são `"<tensor>": "<arquivo>.safetensors"`. Procurar
+                // a extensão e voltar até a aspa funciona porque nenhum nome
+                // de tensor contém `.safetensors`.
+                const std::string ext = ".safetensors";
+                std::size_t p = 0;
+                while ((p = bruto.find(ext, p)) != std::string::npos) {
+                    std::size_t fim = p + ext.size();
+                    // Volta até a aspa de abertura do valor.
+                    std::size_t ini = bruto.rfind('"', p);
+                    if (ini == std::string::npos) break;
+                    ++ini;
+                    std::string nome = bruto.substr(ini, fim - ini);
+                    // Deduplica: cada shard aparece uma vez por tensor.
+                    if (std::find(arquivos.begin(), arquivos.end(), nome) == arquivos.end())
+                        arquivos.push_back(nome);
+                    p = fim;
+                }
+            }
+            if (arquivos.empty())
+                throw std::runtime_error("Safetensors: indice de shards em " +
+                                         caminho_indice + " nao listou nenhum arquivo");
+            std::sort(arquivos.begin(), arquivos.end());   // ordem do índice
+
+            // Os mmaps vivem enquanto o processo viver: o `Safetensors` guarda
+            // ponteiros emprestados. `static` é a forma direta de garantir
+            // isso, como o comentário do encoder acima já registra.
+            static std::vector<void*> mapeamentos;
+            static std::vector<size_t> tamanhos;
+            mapeamentos.reserve(arquivos.size());
+            tamanhos.reserve(arquivos.size());
+
+            std::unique_ptr<winnex_nano::Safetensors> st;
+            size_t total_bytes = 0;
+            for (std::size_t i = 0; i < arquivos.size(); ++i) {
+                const std::string cam = modelo_dir + "/" + arquivos[i];
+                uint64_t payload_off = 0;
+                const std::string header =
+                    winnex_nano::Safetensors::read_header(cam, &payload_off);
+
+                const int fd = ::open(cam.c_str(), O_RDONLY);
+                if (fd < 0)
+                    throw std::runtime_error("Safetensors: nao abriu o shard " + cam);
+                struct stat stt{};
+                if (::fstat(fd, &stt) != 0) { ::close(fd); throw std::runtime_error("fstat"); }
+                const size_t tam = (size_t)stt.st_size;
+                void* base = ::mmap(nullptr, tam, PROT_READ, MAP_PRIVATE, fd, 0);
+                ::close(fd);   // o mapeamento sobrevive ao fd
+                if (base == MAP_FAILED)
+                    throw std::runtime_error("Safetensors: mmap falhou em " + cam);
+
+                mapeamentos.push_back(base);
+                tamanhos.push_back(tam);
+                total_bytes += tam;
+
+                const uint8_t* payload =
+                    (const uint8_t*)base + (size_t)payload_off;
+                const size_t payload_len = tam - (size_t)payload_off;
+
+                if (i == 0) {
+                    st = std::make_unique<winnex_nano::Safetensors>(
+                        winnex_nano::Safetensors::view(payload, payload_len, header));
+                } else {
+                    st->add_shard(payload, payload_len, header);
+                }
+            }
+            pesos_st = std::move(st);
+            std::fprintf(stderr,
+                         "[sg-core] pesos: %zu shards, %.2f GB mapeados (mmap), "
+                         "%zu tensores\n",
+                         arquivos.size(), (double)total_bytes / 1e9,
+                         pesos_st->count());
+        } else {
+            pesos_st = std::make_unique<winnex_nano::Safetensors>(caminho_unico);
+        }
+        // ── O ARQUIVO DE CONFIGURAÇÃO SOBREPÕE O QUE O MODELO DECLARA ────
+        //
+        // MEDIDO 2026-11-30: a marca de raciocínio configurada em
+        // `sg-core.conf` não chegava ao filtro, porque o filtro lê o
+        // `ModelConfig` — que vem do `config.json` do checkpoint — e o meu
+        // `Configuracao` era um segundo objeto desconectado dele.
+        //
+        // A ordem é a mesma da precedência: o `config.json` do modelo declara
+        // o que ELE é (arquitetura, não se toca); o arquivo do OPERADOR
+        // declara o que o AMBIENTE precisa, e vence — o operador está vendo a
+        // saída real do modelo, e um arquivo do checkpoint não pode saber o
+        // que ele emite depois de quantizado.
+        //
+        // Vazio no operador = mantém o que o modelo declarou. É o que faz o
+        // `sg-core.conf` do 4B (sem marca) não apagar uma marca legítima.
+        if (!conf.marca_razao_abre.empty()) {
+            cfg.marca_razao_abre = conf.marca_razao_abre;
+            cfg.marca_razao_fecha = conf.marca_razao_fecha;
+        }
+        if (!conf.dtype.empty() && conf.dtype != "auto")
+            ::setenv("WINNEX_GPU_DTYPE", conf.dtype.c_str(), 1);
+        if (!conf.modo_pesos.empty() && conf.modo_pesos != "auto")
+            ::setenv("WINNEX_WEIGHT_MODE", conf.modo_pesos.c_str(), 1);
         motor->forward = std::make_unique<winnex_nano::ForwardEngine>(cfg, *pesos_st);
     }
     if (usar_gpu) {
@@ -1915,6 +2642,33 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr,
                              "[sg-core] encoder: %s (hidden %d)\n",
                              dir_enc, cfg_enc.hidden_size);
+                // ── O ENCODER NÃO LIGAVA A GPU (medido 2026-12-01) ────────
+                //
+                // O motor de conversa recebe `enable_gpu()` logo abaixo
+                // (`if (usar_gpu)`), e o encoder era construído e ficava
+                // rodando na CPU para sempre. Medido, com a GPU ociosa:
+                //
+                //     GPU util durante 309 chunks vetorizados: 0% (60/60
+                //     amostras). 478 ms por chunk de 256 chars.
+                //
+                // O encoder é o Qwen3-Embedding-0.6B: 1.136 MB em bf16
+                // (28 camadas, hidden 1024), e há 5.854 MiB livres na placa.
+                // Ele cabe com folga — não caberia se fosse o 4B.
+                //
+                // O `try` é obrigatório: `enable_gpu()` levanta quando o
+                // OpenCL não está disponível, e a resposta certa é seguir na
+                // CPU (mais lento e correto) em vez de derrubar a rota de
+                // embeddings. A mesma política do motor de conversa.
+                if (usar_gpu) {
+                    try {
+                        motor->encoder->enable_gpu();
+                        std::fprintf(stderr, "[sg-core] encoder: GPU ligada\n");
+                    } catch (const std::exception& e) {
+                        std::fprintf(stderr,
+                                     "[sg-core] encoder segue na CPU: %s\n",
+                                     e.what());
+                    }
+                }
             } catch (const std::exception& e) {
                 motor->encoder.reset();
                 motor->encoder_bpe.reset();

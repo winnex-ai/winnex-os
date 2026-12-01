@@ -46,6 +46,35 @@ namespace winnex {
 // would fall off.
 constexpr double kSpectralWeight = 1.0;
 
+//: Quanto o DEGRAU da memória multiplica a pontuação.
+//
+// ── O DEGRAU NÃO PESAVA NADA (medido 2026-12-01) ───────────────────────────
+//
+// O comentário do desempate dizia "then by tier", e o código desempatava por
+// `timestamp`. Um comentário que descreve o que o código não faz é a mesma
+// classe de defeito que esta árvore já registrou para `--vetores` (um `_ = x`
+// que descarta o valor em silêncio): não falha, e ninguém confere.
+//
+// A CONSEQÜÊNCIA, medida: `memory.hpp` declara três tempos de vida —
+// `source` sobrevive tudo, `project` morre com o projeto, `session` morre com
+// a sessão — e o ranqueamento tratava os três como iguais. Uma nota de sessão
+// escrita há 2 s vencia uma preferência do dono escrita há dois meses, porque
+// o desempate por data só age em empate exato de `combinado`, e o `combinado`
+// não sabia de que degrau a nota veio.
+//
+// O peso é o que os três tempos de vida SIGNIFICAM: o que o dono declarou
+// vale mais que o que o projeto registrou, que vale mais que o que esta sessão
+// viu. Não é um ajuste fino — é a razão de haver degraus.
+//
+// O fator entra como MULTIPLICADOR do `combinado`, e não como desempate: um
+// desempate só age quando dois números coincidem, e a intenção aqui é que a
+// fonte ganhe mesmo de uma nota de sessão lexicalmente mais próxima.
+inline double peso_do_degrau(const std::string& tier) {
+    if (tier == "source") return 1.30;
+    if (tier == "project") return 1.15;
+    return 1.00;   // session, e qualquer degrau desconhecido
+}
+
 // One entry with its spectral vector, and the cache identity that produced it.
 struct IndexedEntry {
     MemoryEntry entry;

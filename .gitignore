@@ -44,3 +44,14 @@ core/out/
 core/build-*/
 sg-core/build-*/
 demo/site/state/
+
+# Driver NVIDIA vendorizado — 514 MB e repositório git próprio.
+# Referenciar, não copiar (mesma regra do llama.cpp acima).
+driver/
+
+# Artefatos de dados gerados: o corpus e os vetores são PRODUZIDOS pela
+# ingestão, não fonte. O registro deles é o TREE + memoria/registro.
+*.wnxc
+
+# Binários de build que caem na raiz do core
+core/winnex-code*

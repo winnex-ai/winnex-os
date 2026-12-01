@@ -282,7 +282,15 @@ public:
         const std::vector<std::string>& textos,
         std::size_t orcamento_chars,
         ProvaDaConsulta* prova = nullptr,
-        const std::vector<std::string>& shas = {}) const;
+        const std::vector<std::string>& shas = {},
+        //: A página de cada trecho (formato WNXD, §177: G1).
+        //:
+        //: Vazio nos formatos anteriores. Com ela, o bloco cita
+        //: `## livro.pdf, pagina 87` — o endereço que o modelo pode repetir
+        //: na resposta e que o `Read(page=87)` abre. Sem ela, cita só o nome,
+        //: que é o que a árvore fazia e o que o produto não pode continuar
+        //: fazendo.
+        const std::vector<std::uint32_t>& paginas = {}) const;
 
     //: Measures every attachment's share of the ANALYSIS, for this question.
     //:

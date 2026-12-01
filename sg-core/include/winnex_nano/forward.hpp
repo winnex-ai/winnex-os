@@ -74,6 +74,24 @@ struct ModelConfig {
     bool has_sliding_window = false;  // sliding_window present in config
     int sliding_window = 0;           // its value; inert when >= max_position
 
+    // ── MARCAS DE RACIOCÍNIO, DECLARADAS PELO MODELO ─────────────────────
+    //
+    // Alguns modelos emitem o raciocínio antes da resposta, entre marcas. O
+    // caso medido nesta árvore (§168.6): o Qwen/WebWorld-8B gasta **70% dos
+    // tokens gerados** em raciocínio (169 de 220 numa amostra).
+    //
+    // O motor não pode saber a marca: ela é ARQUITETURA, e o §134.5 já provou
+    // que número de arquitetura não entra no código. Cada modelo declara a sua
+    // no `chat_template` do `tokenizer_config.json`:
+    //
+    //     qwen3-4b          sem a marca          -> não há o que filtrar
+    //     qwen-webworld-8b  <think> ... </think> -> filtra
+    //
+    // Vazio = passagem direta. É o caso do 4B, e é o certo: um filtro sem
+    // marca não deve tocar no texto.
+    std::string marca_razao_abre;    // ex.: "<think>"
+    std::string marca_razao_fecha;   // ex.: "</think>"
+
     // ── rope_scaling ──────────────────────────────────────────────────────
     // AUSENTE ATÉ AQUI, E ISSO ERA UM DEFEITO SILENCIOSO. O motor lia só
     // `rope_theta` e ignorava `rope_scaling`. Para Qwen2.5 (sem scaling) isso
@@ -341,6 +359,22 @@ public:
     // can never mistake CPU work for GPU work.
     void enable_gpu(const std::string& opencl_lib = "");
     bool gpu_enabled() const;
+
+    // ── O DISPOSITIVO, PARA O PAINEL DE ADMIN ───────────────────────────
+    //
+    // Lidos por OpenCL, não por driver. `/*_total` é 0 quando não há
+    // dispositivo; `/*_free` é 0 quando o driver não informa o livre (a
+    // NVIDIA devolve 0 em `CL_DEVICE_GLOBAL_MEM_FREE_MEMORY`, e o código
+    // trata isso como "desconhecido", nunca como "vazio").
+    //
+    // Por que aqui e não num `nvidia-smi`: o `sg-core` roda em qualquer
+    // placa que fale OpenCL — AMD, Intel, NVIDIA, ou `pocl` em CPU. Um
+    // painel que só lê NVIDIA mostraria "0 de VRAM" em todo o resto.
+    std::string device_name() const;
+    size_t device_total_bytes() const;
+    size_t device_free_bytes() const;
+    //: VRAM que ESTE processo alocou, contabilizada — não perguntada ao driver.
+    size_t device_bytes_in_use() const;
     // "cpu" | "resident" | "stream" — which weight strategy is active.
     // Residency needs the whole model in float32 RAM; when it does not fit,
     // enable_gpu() streams one layer at a time instead of failing.
@@ -417,11 +451,22 @@ private:
     // table is never resident. `hnorm` is H floats.
     void lm_head_logits(const float* hnorm, float* logits, int n_positions, int stride) const;
     bool has_separate_lm_head_ = false;  // true when lm_head.weight exists
-    // Vira true quando o upload da tabela do lm_head para o device falha.
-    // `mutable` porque lm_head_logits() é const e o caminho GPU é um cache:
-    // a primeira falha move o motor para a CPU de forma permanente, em vez de
-    // tentar de novo a cada token (o upload que falhou custa mais que a CPU).
+    // Vira true quando o upload da tabela do lm_head para o device falha
+    // `lm_head_tentativas_` vezes seguidas.
+    //
+    // A política anterior era "a primeira falha é definitiva". MEDIDO
+    // 2026-11-30: a falha que acontece de verdade é uma alocação de 0,78 GB
+    // disputando 0,75 GB disponíveis — transitória, e que custou 240x por
+    // token pelo resto da vida do processo. Ver `reservar_para_lm_head`.
+    //
+    // `mutable` porque lm_head_logits() é const e o caminho GPU é um cache.
     mutable bool lm_head_on_cpu_ = false;
+    //: Quantas tentativas de GPU ainda restam depois de uma falha. Uma falha
+    //: permanente (driver sem memória de verdade) não pode custar um upload
+    //: falho a cada token; uma transitória merece nova chance.
+    mutable int lm_head_tentativas_ = 3;
+    //: Falhas acumuladas, para o relatório. Não é tentativa: conta todas.
+    mutable int lm_head_falhas_ = 0;
     // Tabela do lm_head em host, carregada uma vez quando o device a recebe.
     // Fica vazia quando o motor fica na CPU (o caminho por blocos le do mmap
     // e nunca materializa a tabela inteira). mutable: preenchida no primeiro
@@ -496,6 +541,56 @@ public:
     int profiling_attn_calls() const;
     int profiling_kernels() const;
     std::vector<std::pair<std::string, std::pair<int, double>>> profiling_by_tag() const;
+
+    /**
+     * Imprime, em UMA linha, se o motor está inteiro no dispositivo.
+     *
+     * Existe porque o defeito que ele expõe é invisível de outro jeito: quando
+     * o `lm_head` cai para a CPU, o motor continua correto e continua gerando
+     * texto — só 240x mais devagar numa fase que é 77% do token de decode. O
+     * sintoma que chega é "está lento", e disso há meia dúzia de causas.
+     *
+     * Chame uma vez por turno, não por token: o custo é um `fprintf`.
+     */
+    void relatar_fallback() const;
+
+    /**
+     * O `lm_head` está na CPU?
+     *
+     * É a única testemunha DIRETA do fallback. Sem ela o sintoma é o tempo do
+     * turno, que tem meia dúzia de causas — e foi assim que o defeito passou
+     * (629 de 634 ms por token, sem nenhuma linha dizendo "isto está na CPU").
+     */
+    bool lm_head_na_cpu() const { return lm_head_on_cpu_; }
+
+    /** Quantos bytes o cálculo do KV reservou para a tabela do `lm_head`. */
+    size_t gpu_reserva_lm_head_bytes() const;
+
+    /** Os pesos residentes estão em bf16? Falso quando não há GPU. */
+    bool gpu_weights_bf16() const;
+
+    /** VRAM que ESTE processo alocou, e o total da placa. */
+    size_t gpu_device_bytes_in_use() const;
+    size_t gpu_device_total_bytes() const;
+
+    /**
+     * As marcas de raciocínio que o MODELO declara (vazio quando não declara).
+     *
+     * Vêm do `chat_template` do `tokenizer_config.json`, lidas em
+     * `load_config`. O servidor as usa para separar o raciocínio da resposta;
+     * um modelo sem marcas (o 4B) devolve vazio e o filtro é passagem direta.
+     */
+    const std::string& marca_razao_abre() const { return cfg_.marca_razao_abre; }
+    const std::string& marca_razao_fecha() const { return cfg_.marca_razao_fecha; }
+
+    /** Posições que o KV residente comporta (0 quando não há cache). */
+    int gpu_kv_capacity() const;
+
+    /** Pede ao motor para reservar `posicoes` de KV no dispositivo. */
+    bool gpu_prepare_kv(int posicoes);
+
+    /** Contexto já processado, em tokens. */
+    int current_context() const { return ctx_len_; }
 private:
 
     void load_layer(int layer, LayerWeights& w);

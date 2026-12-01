@@ -244,7 +244,16 @@ LOG_MAX_BYTES = int(os.getenv("WNNEX_LOG_MAX_BYTES", str(8 * 1024 * 1024)))
 #: esconderia o que interessa. A lista é de PREFIXOS.
 LOG_IGNORAR = (
     "/demo/ask?id=",        # polling do resultado (5 s)
-    "/demo/atividades",     # acompanhamento (700 ms)
+    # `/demo/atividades` ESTAVA AQUI E NÃO EXISTE MAIS.
+    #
+    # MEDIDO 2026-11-30: a rota foi removida do gateway em algum momento (o CSS
+    # `.atividades` e o `data-atividades="1"` ficaram como marcação do painel no
+    # fio, e o JS nunca a chama). A entrada continuava na lista de exclusão, e o
+    # efeito é que um 404 dessa rota — se alguém a chamasse de novo — não
+    # apareceria em `requests.jsonl`.
+    #
+    # Uma lista de exclusão serve para esconder ruído CONHECIDO. Uma entrada
+    # cuja rota não existe esconde o desconhecido, que é o que se quer ver.
     "/demo/assets/",        # estático
     "/demo/static/",
     "/assets/",
@@ -1485,6 +1494,21 @@ async def demo_anexos(request: Request):
         a.pop("caminho", None)
     return {"anexos": anexos, "metodo": ler_metodo(sessao)}
 
+#: Por quanto tempo uma resposta de `/demo/relevancia` vale.
+#:
+#: Medido 2026-12-01: a página pergunta a cada 5 s (observador) e a cada
+#: 700 ms (acompanhamento da medição), e cada pergunta montava DOIS
+#: subprocessos de ~14 MB. Foram 15.910 chamadas num dia para quatro
+#: perguntas — 641 minutos seguidos de ~25 chamadas por minuto.
+#:
+#: 1,5 s cobre o tique de 700 ms (o mais rápido) sem nunca servir dado
+#: velho por mais que isso. A chave do cache é o `mtime` do registro, então
+#: no instante em que o motor grava uma medição nova a entrada deixa de ser
+#: encontrada — o TTL é só o teto para o caso de o arquivo não mudar.
+_RELEVANCIA_CACHE_S = 1.5
+_relevancia_cache: dict = {}
+
+
 @app.get("/demo/relevancia")
 async def demo_relevancia(request: Request):
     """A relevância de cada arquivo nesta conversa: % análise e % resposta.
@@ -1537,6 +1561,46 @@ async def demo_relevancia(request: Request):
     #
     # `--resumo-anexos` devolve o resumo pronto, com a ordem determinística
     # (análise desc, resposta desc, nome asc) e a soma das frações.
+    #
+    # ── UM SUBCPROCESSO POR TIQUE, E O TIQUE VEM DUAS VEZES POR SEGUNDO ──
+    #
+    # MEDIDO 2026-12-01: esta rota recebeu **15.910 chamadas em um dia para
+    # quatro perguntas**. A página pergunta a cada 5 s (`observador`) e a cada
+    # 700 ms enquanto a medição não fecha (`acompanharMedicao`), e cada
+    # chamada daqui montava DOIS subprocessos — `--resumo-anexos` e `--escada`
+    # — de ~14 MB de RSS cada.
+    #
+    # O número que importa não é o custo por chamada (20 ms, medido); é a
+    # CONSTANTE: um navegador deixado aberto numa aba esquecida produzia
+    # ~1.700 subprocessos por hora sem que nada estivesse sendo respondido.
+    # O log de requisições é a prova de que isso aconteceu por 641 minutos
+    # seguidos.
+    #
+    # O REMÉDIO NÃO É UM TETO, É UM CACHe DE CURTA DURAÇÃO.
+    #
+    # Os números só mudam quando o motor grava `anexos.jsonl`, e ele grava uma
+    # vez por turno. Entre dois turnos, a resposta é a MESMA — então perguntar
+    # de novo é pagar duas vezes pela mesma leitura. Uma entrada de cache por
+    # (sessão, mtime do registro) serve os dois relógios sem servir dado velho:
+    # no instante em que o motor medir, o `mtime` muda e a próxima chamada
+    # relê.
+    #
+    # Um TTL puro seria a escolha errada — ele pode servir uma medição que já
+    # mudou por até o TTL inteiro. A chave pelo `mtime` não tem esse erro: o
+    # resultado é sempre o do arquivo que está no disco agora.
+    # A CHAVE DO CACHE: (sessão, mtime do registro). Consultada aqui, servida
+    # no fim — quando o corpo estiver montado.
+    try:
+        _chave_cache = (
+            str(sessao),
+            (sessao / "anexos.jsonl").stat().st_mtime_ns,
+        )
+    except OSError:
+        _chave_cache = (str(sessao), 0)
+    _guardado = _relevancia_cache.get(_chave_cache)
+    if _guardado is not None and (time.monotonic() - _guardado[0]) < _RELEVANCIA_CACHE_S:
+        return _guardado[1]
+
     try:
         processo = await asyncio.create_subprocess_exec(
             WINNEX_ENGINE, "--resumo-anexos",
@@ -1631,7 +1695,7 @@ async def demo_relevancia(request: Request):
         except (OSError, asyncio.TimeoutError, json.JSONDecodeError):
             escada = {}
 
-    return {
+    _resposta = {
         "ok": True,
         "documentos": documentos,
         # A escada em %, pronta do motor. `degraus` tem a fração de cada um;
@@ -1705,10 +1769,19 @@ async def demo_relevancia(request: Request):
         "documentos_medidos": len([d for d in documentos
                                    if d.get("analise") is not None]),
     }
+    _relevancia_cache[_chave_cache] = (time.monotonic(), _resposta)
+    if len(_relevancia_cache) > 64:
+        # O cache é por (sessão, mtime). Uma sessão antiga cujo arquivo nunca
+        # mais muda nunca expira sozinha — o teto existe para o dicionário não
+        # crescer com o histórico inteiro do serviço.
+        _mais_velho = min(_relevancia_cache, key=lambda k: _relevancia_cache[k][0])
+        _relevancia_cache.pop(_mais_velho, None)
+    return _resposta
 
 
 # ---------------------------------------------------------------------------
 # O EXPLORADOR: OS ARQUIVOS DO DIRETÓRIO DE TRABALHO
+# ---------------------------------------------------------------------------
 # ---------------------------------------------------------------------------
 # A barra recolhida à ESQUERDA é o diretório em que o agente trabalha; a da
 # direita é o que o visitante anexou. São coisas diferentes e por isso ficam de
@@ -3678,6 +3751,156 @@ async def demo_voz_falar(request: Request):
                     headers={"x-voz-ms": str(ms)})
 
 
+@app.get("/demo/admin/status")
+async def demo_admin_status(request: Request):
+    """RAM, VRAM e modelos — o estado da máquina AGORA, para o admin.
+
+    POR QUE UM ENDPOINT SEPARADO DO `/demo/admin/metricas`
+    ------------------------------------------------------
+    O `metricas` responde "o serviço está saudável" (rotas lentas, erros,
+    custo) lendo arquivo. Este responde "a máquina está aguentando" — RAM e
+    VRAM são estado instantâneo, não histórico, e ler arquivo para isso seria
+    medir o passado.
+
+    A VRAM VEM DO `sg-core`, POR OPENCL
+    -----------------------------------
+    Não de `nvidia-smi`. O `sg-core` roda em qualquer dispositivo que fale
+    OpenCL — AMD, Intel, NVIDIA, ou `pocl` em CPU — e um painel que só lê
+    NVIDIA mostraria "0 de VRAM" em todo o resto, que é indistinguível de uma
+    placa vazia. A rota `/v1/device` do `sg-core` lê
+    `CL_DEVICE_GLOBAL_MEM_SIZE`, que é obrigatório no padrão.
+
+    Quando o driver não informa o livre (a NVIDIA devolve 0 em
+    `CL_DEVICE_GLOBAL_MEM_FREE_MEMORY`), o campo chega `null` e a página diz
+    "desconhecido" — em vez de um zero que mentiria.
+    """
+    email = _email_da_requisicao(request)
+    if not email:
+        raise HTTPException(status_code=401, detail="Sessão do demo inválida")
+    if auth.papel_de(email) != "admin":
+        raise HTTPException(status_code=404, detail="Não encontrado")
+
+    def _ram_mb() -> dict:
+        """RAM da máquina, do /proc — sem dependência externa.
+
+        `MemAvailable` e não `MemFree`: o segundo conta só a memória que
+        nenhum processo usa, e num servidor com cache de página ele fica
+        perto de zero mesmo com a máquina folgada. `MemAvailable` é a
+        estimativa do kernel do que um processo novo conseguiria alocar.
+        """
+        dados = {}
+        try:
+            with open("/proc/meminfo", encoding="ascii") as f:
+                for linha in f:
+                    chave, _, resto = linha.partition(":")
+                    if chave in ("MemTotal", "MemAvailable", "MemFree"):
+                        dados[chave] = int(resto.split()[0]) // 1024  # kB -> MB
+        except (OSError, ValueError):
+            pass
+        return {
+            "total_mb": dados.get("MemTotal", 0),
+            "disponivel_mb": dados.get("MemAvailable", 0),
+            "livre_mb": dados.get("MemFree", 0),
+        }
+
+    def _ler(endereco: str) -> dict | None:
+        import urllib.request
+        try:
+            with urllib.request.urlopen(endereco, timeout=3) as r:
+                return json.loads(r.read())
+        except (urllib.error.URLError, OSError, ValueError, json.JSONDecodeError):
+            return None
+
+    sg = await asyncio.to_thread(_ler, WINNEX_SG_CORE_URL.rstrip("/") + "/v1/device")
+    modelos = await asyncio.to_thread(_ler, WINNEX_SG_CORE_URL.rstrip("/") + "/v1/models")
+
+    # ── A VRAM DO PROCESSO, DO `/proc` ──────────────────────────────────
+    #
+    # O `sg-core` devolve `memoria_livre_bytes: null` na NVIDIA, porque
+    # `CL_DEVICE_GLOBAL_MEM_FREE_MEMORY` é extensão da AMD e o driver da
+    # NVIDIA a responde com 0. Sem ela, o painel mostraria o total da placa e
+    # nenhum número de uso — que é a informação que o operador veio ver.
+    #
+    # `VmRSS` do processo é o que o motor declarou ter residente em HOST.
+    # Não é VRAM, mas os pesos estão mapeados nos dois (o `sg-core` carrega
+    # 10,5 GB de RSS e ~7,5 GB de VRAM, e a diferença é o checkpoint copiado).
+    # Misturar os dois num campo só seria mentir; vão separados, com os nomes
+    # do que são.
+    def _rss_mb() -> int | None:
+        try:
+            alvo = subprocess.run(["pgrep", "-f", "sg-core/build/sg-core"],
+                                  capture_output=True, text=True, timeout=3)
+            pid = (alvo.stdout or "").split()[0]
+            with open(f"/proc/{pid}/status", encoding="ascii") as f:
+                for linha in f:
+                    if linha.startswith("VmRSS:"):
+                        return int(linha.split()[1]) // 1024
+        except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+            pass
+        return None
+
+    rss = await asyncio.to_thread(_rss_mb)
+
+    # O QUE ESTÁ CARREGADO, E ONDE.
+    #
+    # Só o que responde agora: um serviço parado não entra na lista com nome
+    # inventado. `None` é "não respondeu", e a página diz isso.
+    carregados = []
+    if sg:
+        total_b = sg.get("memoria_total_bytes") or 0
+        livre_b = sg.get("memoria_livre_bytes")
+        carregados.append({
+            "servico": "sg-core",
+            "dispositivo": sg.get("dispositivo") or "",
+            "modo": sg.get("modo") or "",
+            "modelo": ((modelos or {}).get("data") or [{}])[0].get("id", "")
+                      if modelos else "",
+            "vram_total_mb": round(total_b / 1048576) if total_b else None,
+            "vram_livre_mb": round(livre_b / 1048576) if livre_b else None,
+            # CONTABILIZADO pelo sg-core, não perguntado ao driver. É o que
+            # permite a barra de VRAM na NVIDIA, que não informa o livre.
+            "vram_em_uso_mb": round((sg.get("memoria_em_uso_bytes") or 0) / 1048576)
+                              or None,
+            "contexto_tokens": sg.get("contexto_tokens"),
+            "contexto_declarado": sg.get("contexto_declarado"),
+            # RSS em HOST — não é VRAM, e o campo diz isso pelo nome.
+            "rss_host_mb": rss,
+        })
+
+    for nome, unidade, porta in (("men-nano", "winnex-men-nano", 8091),
+                                 ("men-observer", "winnex-men-observer", None)):
+        # O `men-nano` tem porta e responde; o observador é um ciclo, não um
+        # servidor — o estado dele é do systemd e vai como `ativo`.
+        if porta is not None:
+            vivo = await asyncio.to_thread(_ler, f"http://127.0.0.1:{porta}/health")
+            if vivo is not None:
+                carregados.append({"servico": nome, "modelo": "Qwen3-4B (OpenCL)",
+                                   "modo": "device"})
+        else:
+            try:
+                saida = await asyncio.create_subprocess_exec(
+                    "systemctl", "--user", "is-active", unidade,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.DEVNULL)
+                bruto, _ = await asyncio.wait_for(saida.communicate(), timeout=3)
+                if bruto.decode("utf-8", "replace").strip() == "active":
+                    carregados.append({"servico": nome, "modelo": "no ciclo",
+                                       "modo": "ciclico"})
+            except (OSError, asyncio.TimeoutError):
+                pass
+
+    return {
+        "ok": True,
+        "quando": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "ram": _ram_mb(),
+        "gpu": sg,
+        "modelos": carregados,
+        # O carregador da página não precisa saber disto; está aqui para quem
+        # for diagnosticar a própria rota.
+        "sg_core_url": WINNEX_SG_CORE_URL,
+    }
+
+
 @app.get("/demo/admin/metricas")
 async def demo_admin_metricas(request: Request, janela_min: int = 60):
     """O serviço em números, para monitorar e achar gargalo.
@@ -4702,6 +4925,89 @@ STREAM_JS = r"""
   /* O BOTÃO "histórico" FICA NA PONTA DIREITA DA BARRA, DEPOIS DO "+".
      Ele é uma AÇÃO da barra, não uma aba: sem o visual de aba, ele não é
      confundido com uma conversa e não disputa o olhar com elas. */
+  /* ── O BOTÃO E O PAINEL DE STATUS (admin) ──────────────────────────── */
+  #abas #abrir-status{
+    align-self:flex-start; margin-top:6px; margin-left:4px; flex-shrink:0;
+    background:none; border:1px solid var(--line-soft);
+    color:var(--text-mute); font:inherit; font-size:11px;
+    padding:4px 9px; border-radius:6px; cursor:pointer;
+  }
+  #abas #abrir-status:hover{color:var(--accent); border-color:var(--accent)}
+
+  /* O painel é um DIÁLOGO, não uma aba: status é consulta, não conversa.
+     Fecha com Esc e com clique fora, como o de memória. */
+  #painel-status{
+    position:fixed; inset:0; z-index:60; display:none;
+    background:#000000a8; align-items:center; justify-content:center;
+    padding:24px;
+  }
+  #painel-status.aberto{display:flex}
+  #painel-status .caixa{
+    background:var(--bg-elev); border:1px solid var(--line);
+    border-radius:10px; width:min(560px, 100%);
+    max-height:min(80vh, 640px); overflow:auto;
+    box-shadow:0 18px 48px #0009;
+    font-family:var(--mono); font-size:12px;
+  }
+  #painel-status .topo{
+    display:flex; align-items:center; gap:8px;
+    padding:10px 14px; border-bottom:1px solid var(--line);
+    position:sticky; top:0; background:var(--bg-elev);
+  }
+  #painel-status .topo h2{margin:0; font:inherit; font-size:13px; color:var(--text)}
+  #painel-status .topo .quando{margin-left:auto; color:var(--text-dim); font-size:10.5px}
+  #painel-status .topo button{
+    background:none; border:0; color:var(--text-mute);
+    cursor:pointer; font-size:16px; line-height:1; padding:0 2px;
+  }
+  #painel-status .topo button:hover{color:var(--text)}
+  #painel-status .secao{padding:12px 14px; border-bottom:1px solid var(--line-soft)}
+  #painel-status .secao:last-child{border-bottom:0}
+  #painel-status .rotulo{
+    font-size:10.5px; color:var(--text-dim); text-transform:uppercase;
+    letter-spacing:.04em; margin-bottom:7px;
+  }
+  /* A BARRA: mesma linguagem do resto do painel — trilho escuro, preenchi-
+     mento na cor de destaque. 6px de altura porque é leitura, não controle. */
+  #painel-status .barra{
+    height:6px; border-radius:3px; background:var(--bg-sunk);
+    overflow:hidden; margin:5px 0 3px;
+  }
+  #painel-status .barra .cheio{
+    height:100%; background:var(--accent); border-radius:3px;
+    transition:width .35s ease-out;
+  }
+  #painel-status .barra .cheio.alerta{background:#e0a04c}
+  #painel-status .barra .cheio.critico{background:#e06c6c}
+  #painel-status .numeros{
+    display:flex; justify-content:space-between; color:var(--text-mute);
+    font-size:11px;
+  }
+  #painel-status .numeros b{color:var(--text); font-weight:normal}
+  #painel-status .modelo{
+    display:flex; flex-direction:column; gap:2px;
+    padding:8px 10px; margin-bottom:6px;
+    background:var(--bg-sunk); border-radius:6px;
+    border-left:2px solid var(--accent-dim);
+  }
+  #painel-status .modelo .linha1{
+    display:flex; gap:8px; align-items:baseline;
+  }
+  #painel-status .modelo .servico{color:var(--text); font-size:11.5px}
+  #painel-status .modelo .modo{
+    margin-left:auto; font-size:10px; color:var(--text-dim);
+    border:1px solid var(--line-soft); border-radius:4px; padding:0 5px;
+  }
+  #painel-status .modelo .nome-arq{
+    color:var(--text-mute); font-size:10.5px;
+    overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
+  }
+  #painel-status .vazio{color:var(--text-dim); font-size:11px; font-style:italic}
+  #painel-status .erro{color:#e06c6c; font-size:11px}
+  @media (prefers-reduced-motion:reduce){
+    #painel-status .barra .cheio{transition:none}
+  }
+
   #abas #abrir-historico{
     /* `align-self` casa com a altura das ABAS, não com a faixa de respiro do
        menu: a barra é `flex-start` desde que ganhou a faixa (§21), e um
@@ -6331,6 +6637,23 @@ STREAM_JS = r"""
         // a "quanto ele pesou", e não pode depender desta.
         if (!r.ok) { atualizarAdmin(); return; }
         var dados = await r.json();
+
+        // A LISTA SÓ É PINTADA SE AINDA FOR A CONVERSA ATIVA.
+        //
+        // MEDIDO 2026-11-30, e é a segunda metade do "as seções em upload
+        // estão se misturando": `atualizarAnexos` é chamada pela troca de aba
+        // e não é aguardada. Duas trocas rápidas deixam duas requisições de
+        // relevância em voo; a que voltar por último pinta o painel, mesmo
+        // sendo de uma conversa que o visitante já deixou. O resultado é a
+        // lista de documentos da aba A aparecendo sob a aba B.
+        //
+        // A checagem é a MESMA da conversa (ver `ABA_PEDIDA` no
+        // `recuperarConversa`), e pelo mesmo motivo: o que chega fora de
+        // tempo é descartado em vez de desenhado.
+        if ((window.WNNEX_CONVERSA || "") !== conversa) {
+          atualizarAdmin();
+          return;
+        }
         // O painel espera `anexos`; o endpoint devolve `documentos`.
         pintarAnexos({
           anexos: dados.documentos || [],
@@ -8660,6 +8983,21 @@ STREAM_JS = r"""
     // o que o visitante vê.
 
     var CARREGANDO_ABA = false;
+    //: O id da conversa que o ÚLTIMO `recuperarConversa` foi buscar.
+    //:
+    //: MEDIDO 2026-11-30, pelo relato do visitante ("as seções em upload estão
+    //: se misturando") e pelos três blocos de resposta no mesmo turno: trocar
+    //: de aba chama `recuperarConversa()` SEM `await` (é o `abasTrocar`, que
+    //: não é async). Duas trocas rápidas deixam DUAS requisições de histórico
+    //: em voo, e elas chegam na ordem que a rede quiser — a resposta da aba A
+    //: aterrissa depois da aba B, chama `limparTela()` e pinta A sobre B.
+    //:
+    //: O `CARREGANDO_ABA` existia para impedir isso e NUNCA ERA LIDO — a trava
+    //: estava declarada e morta, que é a mesma classe do §112.5 (invariante que
+    //: passa por vacuidade). Este campo a substitui por uma checagem que
+    //: compara o pedido com o estado atual: o que voltar de uma conversa que
+    //: não é mais a ativa é DESCARTADO, não desenhado.
+    var ABA_PEDIDA = null;
 
     function limparTela() {
       var area = document.getElementById("thread");
@@ -8672,15 +9010,32 @@ STREAM_JS = r"""
     async function recuperarConversa() {
       var area = document.getElementById("thread");
       if (!area) return;
+      // O ID VAI JUNTO COM O PEDIDO, e é ele que decide se a resposta vale.
+      //
+      // Trocar de aba duas vezes antes da primeira resposta chegar deixava
+      // duas requisições em voo; a que voltasse por último pintava a tela,
+      // mesmo sendo de uma conversa que o visitante já tinha deixado. É a
+      // origem dos três blocos de resposta empilhados no mesmo turno.
+      var conversa = window.WNNEX_CONVERSA || "";
+      ABA_PEDIDA = conversa;
       CARREGANDO_ABA = true;
       try {
-        var conversa = window.WNNEX_CONVERSA || "";
         var r = await original_fetch(
           "/demo/historico?conversa=" + encodeURIComponent(conversa),
           { credentials: "same-origin" });
         if (!r.ok) return;
         var dados = await r.json();
         var turnos = dados.turnos || [];
+
+        // A RESPOSTA SÓ É DESENHADA SE AINDA FOR A CONVERSA ATIVA.
+        //
+        // `ABA_PEDIDA` guarda a última conversa pedida e `window.WNNEX_CONVERSA`
+        // é a ativa agora. Se as duas divergirem, houve troca de aba enquanto
+        // esta requisição voava: o que chegou é de uma tela que não existe
+        // mais, e desenhá-lo é exatamente a mistura.
+        if (ABA_PEDIDA !== conversa || (window.WNNEX_CONVERSA || "") !== conversa) {
+          return;
+        }
 
         limparTela();
         if (!turnos.length) return;
@@ -8979,6 +9334,24 @@ STREAM_JS = r"""
           if (window.WNNEX_AUDITORIA_ABRIR) window.WNNEX_AUDITORIA_ABRIR(true);
         };
         barra.appendChild(aud);
+
+        // ── O STATUS DA MÁQUINA, SÓ PARA ADMIN ──────────────────────────
+        //
+        // RAM, VRAM e modelos carregados, em tempo real. Fica ao lado da
+        // auditoria porque é a mesma pergunta de operação: "o que está
+        // acontecendo agora?". A auditoria responde sobre a CADEIA (o que foi
+        // registrado); este responde sobre a MÁQUINA (o que está rodando).
+        //
+        // Sem ele, a única forma de ver VRAM era `nvidia-smi` num terminal —
+        // que o visitante-admin não tem aberto quando está no demo.
+        var st = document.createElement("button");
+        st.id = "abrir-status";
+        st.textContent = "status";
+        st.title = "RAM, VRAM e modelos carregados, agora";
+        st.onclick = function () {
+          if (window.WNNEX_STATUS_ABRIR) window.WNNEX_STATUS_ABRIR(true);
+        };
+        barra.appendChild(st);
       }
 
       window.WNNEX_CONVERSA = estado.ativa;
@@ -9339,6 +9712,202 @@ STREAM_JS = r"""
         });
     }
     window.WNNEX_AUDITORIA_ABRIR = auditoriaAbrir;
+
+    // ─── O PAINEL DE STATUS: RAM, VRAM E MODELOS ────────────────────────
+    //
+    // Consulta `/demo/admin/status` a cada 2 s enquanto estiver aberto, e
+    // para ao fechar. O intervalo é 2 s porque o painel é para VER o consumo
+    // subir durante uma geração — 5 s perderia o pico de um turno curto.
+    //
+    // A VRAM vem do `sg-core` por OpenCL, não de `nvidia-smi`: o mesmo código
+    // do painel funciona em AMD, Intel e CPU (pocl). Quando o driver não
+    // informa o livre, o campo chega `null` e a página escreve "desconhecido"
+    // em vez de mostrar um zero que mentiria.
+    var STATUS_TIMER = null;
+
+    //: Escapa texto vindo do servidor antes de pôr em `innerHTML`.
+    //:
+    //: O nome do modelo é um CAMINHO de arquivo (`/home/.../qwen3-4b`), e vai
+    //: num `title=` e no corpo. Um caminho com `"` ou `<` quebraria o HTML —
+    //: o painel é de admin, mas a regra de não montar HTML com dado do
+    //: servidor sem escape vale igual.
+    function statusEsc(v) {
+      return String(v === null || v === undefined ? "" : v)
+        .replace(/&/g, "&amp;").replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+    }
+
+    function statusAbrir() {
+      if (document.getElementById("painel-status")) {
+        var p = document.getElementById("painel-status");
+        p.classList.add("aberto");
+        statusAtualizar();
+        statusLigar();
+        return;
+      }
+      var painel = document.createElement("aside");
+      painel.id = "painel-status";
+      painel.className = "aberto";
+      painel.innerHTML =
+        '<div class="caixa">' +
+          '<div class="topo">' +
+            '<h2>status da máquina</h2>' +
+            '<span class="quando"></span>' +
+            '<button type="button" title="fechar (Esc)">×</button>' +
+          '</div>' +
+          '<div class="corpo"></div>' +
+        '</div>';
+      document.body.appendChild(painel);
+
+      painel.querySelector(".topo button").onclick = statusFechar;
+      // Fecha ao clicar FORA da caixa — o `closest` evita fechar quando o
+      // clique cai dentro, que é o defeito clássico de overlay.
+      painel.onclick = function (ev) {
+        if (!ev.target.closest(".caixa")) statusFechar();
+      };
+      document.addEventListener("keydown", statusTecla);
+
+      statusAtualizar();
+      statusLigar();
+    }
+
+    function statusTecla(ev) {
+      if (ev.key === "Escape") statusFechar();
+    }
+
+    function statusLigar() {
+      statusDesligar();
+      STATUS_TIMER = setInterval(statusAtualizar, 2000);
+    }
+
+    function statusDesligar() {
+      if (STATUS_TIMER) { clearInterval(STATUS_TIMER); STATUS_TIMER = null; }
+    }
+
+    function statusFechar() {
+      statusDesligar();
+      document.removeEventListener("keydown", statusTecla);
+      var p = document.getElementById("painel-status");
+      if (p) p.remove();
+    }
+
+    //: Uma barra de uso. `pct` pode ser null — e aí o painel DIZ "desconhecido"
+    //: em vez de desenhar uma barra vazia, que leria como "zero em uso".
+    function statusBarra(rotulo, usado, total) {
+      if (!total || total <= 0) {
+        return '<div class="rotulo">' + rotulo + '</div>' +
+               '<div class="vazio">sem leitura do dispositivo</div>';
+      }
+      var pct = usado === null || usado === undefined
+        ? null : Math.max(0, Math.min(100, Math.round(100 * usado / total)));
+      var classe = pct === null ? "" : (pct >= 90 ? " critico" : (pct >= 70 ? " alerta" : ""));
+      var texto = pct === null
+        ? '<span>uso <b>desconhecido</b> — o driver não informa o livre</span>'
+        : '<span>uso <b>' + pct + '%</b>' +
+          (rotulo.indexOf("VRAM") === 0 ? ' · deste processo' : '') + '</span>';
+      return '<div class="rotulo">' + rotulo + '</div>' +
+             '<div class="numeros">' +
+               '<span><b>' + (usado === null ? "?" : usado.toLocaleString("pt-BR")) + '</b> MB em uso</span>' +
+               '<span><b>' + total.toLocaleString("pt-BR") + '</b> MB no total</span>' +
+             '</div>' +
+             '<div class="barra"><div class="cheio' + classe + '" style="width:' +
+               (pct === null ? 0 : pct) + '%"></div></div>' +
+             '<div class="numeros">' + texto + '</div>';
+    }
+
+    async function statusAtualizar() {
+      var painel = document.getElementById("painel-status");
+      if (!painel) return;
+      var corpo = painel.querySelector(".corpo");
+      try {
+        var r = await fetch("/demo/admin/status", { credentials: "same-origin" });
+        if (!r.ok) {
+          corpo.innerHTML = '<div class="secao"><div class="erro">' +
+            (r.status === 404 ? "só o administrador vê o status" : "status indisponível") +
+            '</div></div>';
+          return;
+        }
+        var d = await r.json();
+        var html = "";
+
+        // RAM. `disponivel` e não `livre`: num servidor com cache de página o
+        // `MemFree` fica perto de zero mesmo com a máquina folgada.
+        var ram = d.ram || {};
+        var ramTotal = ram.total_mb || 0;
+        var ramUsado = ramTotal && ram.disponivel_mb !== undefined
+          ? ramTotal - ram.disponivel_mb : null;
+        html += '<div class="secao">' +
+                  statusBarra("RAM da máquina", ramUsado, ramTotal) +
+                '</div>';
+
+        // GPU. O total vem do dispositivo; o uso, do que o sg-core declara
+        // ter em VRAM. Sem a livre informada, o uso vai null e a barra diz
+        // "desconhecido" — em vez de sugerir 0%.
+        var gpu = d.gpu || {};
+        var vTotal = (gpu.memoria_total_bytes || 0) / 1048576;
+        var vLivre = gpu.memoria_livre_bytes === null ||
+                     gpu.memoria_livre_bytes === undefined
+          ? null : gpu.memoria_livre_bytes / 1048576;
+        // O USO VEM CONTABILIZADO QUANDO O DRIVER NÃO INFORMA O LIVRE.
+        //
+        // MEDIDO 2026-11-30: a NVIDIA responde 0 em
+        // `CL_DEVICE_GLOBAL_MEM_FREE_MEMORY`, então `vLivre` chegava null e o
+        // painel mostrava "desconhecido" — inútil justamente na placa que o
+        // produto usa. O `sg-core` passa a contabilizar cada
+        // `clCreateBuffer`, e esse número é o uso real do processo.
+        //
+        // A ordem: se há livre, `total - livre` (que inclui o que OUTROS
+        // processos usam na placa); senão, o contabilizado (que é só deste
+        // processo). Os dois respondem perguntas diferentes, e o rótulo diz
+        // qual está na tela.
+        var vContado = (gpu.memoria_em_uso_bytes || 0) / 1048576;
+        var vUsado = vTotal && vLivre !== null
+          ? vTotal - vLivre
+          : (vContado > 0 ? vContado : null);
+        html += '<div class="secao">' +
+                  statusBarra("VRAM" + (gpu.dispositivo ? " · " + gpu.dispositivo : ""),
+                              vUsado, vTotal) +
+                  (gpu.contexto_tokens
+                    ? '<div class="numeros" style="margin-top:6px">' +
+                        '<span>contexto <b>' + gpu.contexto_tokens.toLocaleString("pt-BR") + '</b> tokens</span>' +
+                        '<span>declarado <b>' + (gpu.contexto_declarado || 0).toLocaleString("pt-BR") + '</b></span>' +
+                      '</div>'
+                    : '') +
+                '</div>';
+
+        // MODELOS.
+        var ms = d.modelos || [];
+        html += '<div class="secao"><div class="rotulo">modelos carregados</div>';
+        if (!ms.length) {
+          html += '<div class="vazio">nenhum serviço respondeu agora</div>';
+        } else {
+          ms.forEach(function (m) {
+            html += '<div class="modelo">' +
+                      '<div class="linha1">' +
+                        '<span class="servico">' + statusEsc(m.servico) + '</span>' +
+                        (m.modo ? '<span class="modo">' + statusEsc(m.modo) + '</span>' : '') +
+                      '</div>' +
+                      '<span class="nome-arq" title="' + statusEsc(m.modelo) + '">' +
+                        statusEsc(String(m.modelo || "").split("/").pop() || "—") +
+                      '</span>' +
+                      (m.rss_host_mb
+                        ? '<span class="nome-arq">' + m.rss_host_mb.toLocaleString("pt-BR") +
+                          ' MB residentes em host</span>'
+                        : '') +
+                    '</div>';
+          });
+        }
+        html += '</div>';
+
+        corpo.innerHTML = html;
+        painel.querySelector(".quando").textContent = (d.quando || "").slice(11, 19);
+      } catch (e) {
+        corpo.innerHTML = '<div class="secao"><div class="erro">falha ao ler o status: ' +
+                          statusEsc(String(e && e.message || e)) + '</div></div>';
+      }
+    }
+
+    window.WNNEX_STATUS_ABRIR = statusAbrir;
 
     function instalarAuditoria() {
       if (document.getElementById("painel-auditoria")) return;
@@ -11457,9 +12026,100 @@ def _argv_motor(entrada: str, turnos: int, anexos: list | None = None,
     # É a §34 outra vez, na forma mais difícil de ver: o código está certo e a
     # premissa do comentário está errada. Um `_ = x` é a assinatura do defeito
     # — o parâmetro existe, o valor é descartado, e nada falha.
+    # ── O CORPUS TAMBÉM PASSA PELO MADHAVA (§175) ───────────────────────
+    #
+    # MEDIDO 2026-12-01: o motor já tem o caminho dos trechos para o CORPUS
+    # (`main.cpp:1529`/`:1747`, corrigidos no §174.37), e ele decide lê-lo
+    # pela lista de shas do arquivo. O que faltava era o gateway passar o
+    # arquivo quando o método é `madhava` e o corpus FOI indexado — do mesmo
+    # jeito que já faz com os anexos.
+    #
+    # Três fontes, nesta ordem, e a primeira que existir vence:
+    #
+    #   1. `WINNEX_CORPUS_VETORES` — o arquivo pronto, medido e verificado.
+    #      É o caminho do teste e o da instalação que quer o determinístico
+    #      sem pagar vetorização por turno.
+    #   2. o mesmo arquivo ao lado do corpus, com nome fixo
+    #      (`corpus.wnxc`), para uma base instalada se identificar sozinha.
+    #   3. nada — o turno segue como hoje, com a listagem de nomes.
+    #
+    # A CONDIÇÃO É O MÉTODO, não o arquivo existir: no modo rápido o visitante
+    # pediu velocidade, e passar vetores faria o motor pontuar por Madhava
+    # mesmo assim — a comparação que a UI oferece deixaria de ser entre dois
+    # modos e passaria a ser entre dois rótulos do mesmo.
+    #
+    # ── O CORPUS DEIXA DE SER O ÚLTIMO RECURSO (MEDIDO 2026-12-01) ───────
+    #
+    # A condição era `not vetores_path`: o corpus só era procurado quando
+    # NADA MAIS preencheu o parâmetro. Medido, o efeito é o inverso do que o
+    # comentário acima quer dizer:
+    #
+    #   conversa COM anexo    -> `demo_ask` passa os vetores do anexo em
+    #                            `vetores_path`, e o corpus de 552 chunks NUNCA
+    #                            é procurado. O turno responde sobre o anexo e
+    #                            ignora a base que o produto diz consultar.
+    #
+    #   conversa SEM anexo    -> `vetores_path` é None, o corpus é achado — e
+    #                            é aí que ele funciona.
+    #
+    # Foi a segunda que respondeu certo o teste: `--vetores core/corpus.wnxc`
+    # devolveu os 11 rios da base, literais. A primeira inventou 5 de 6.
+    #
+    # O QUE ELE PASSA A FAZER: quando os vetores do turno JÁ EXISTEM (o anexo),
+    # o corpus entra ao lado deles em vez de ser descartado. As duas fontes
+    # cabem no mesmo `--vetores` — o motor já concatena (`_combinar_wnxc`) e
+    # separa por `dono`. E `--busca` já está abaixo, no mesmo `if`: uma
+    # mudança de condição, não uma segunda passagem.
+    if metodo.lower() == "madhava":
+        candidatos_corpus = []
+        if os.getenv("WINNEX_CORPUS_VETORES"):
+            candidatos_corpus.append(Path(os.environ["WINNEX_CORPUS_VETORES"]))
+        if WINNEX_WORKSPACE:
+            candidatos_corpus.append(Path(WINNEX_WORKSPACE) / "corpus.wnxc")
+        corpus_achado = None
+        for cand in candidatos_corpus:
+            try:
+                # O CORPUS NÃO PODE SER O PRÓPRIO ARQUIVO DO TURNO: se o
+                # anexo JÁ É o corpus (o caso do teste), combinar consigo
+                # mesmo duplicaria cada trecho e a busca devolveria pares.
+                if vetores_path is not None and cand.resolve() == Path(vetores_path).resolve():
+                    break
+                if cand.is_file() and cand.stat().st_size > 0:
+                    corpus_achado = cand
+                    break
+            except OSError:
+                continue
+        if corpus_achado is not None:
+            if vetores_path is None:
+                vetores_path = corpus_achado
+            else:
+                # Os DOIS. `_combinar_wnxc` recebe os arquivos prontos e
+                # devolve um só, na ordem do registro; o corpus entra como o
+                # último documento, e o bloco o cita pelo nome como qualquer
+                # outro.
+                try:
+                    vetores_path = _combinar_wnxc(
+                        [Path(vetores_path), corpus_achado], "")
+                except (OSError, ValueError) as exc:
+                    # Combinação falhou: o anexo sozinho ainda serve o turno.
+                    # Perder o anexo por causa do corpus seria trocar um
+                    # problema por dois.
+                    log.warning("corpus nao combinou com os vetores do turno: %s", exc)
+                    corpus_achado = None
+            if corpus_achado is not None:
+                log.info("corpus no madhava: %s (%.1f MB)",
+                         corpus_achado, corpus_achado.stat().st_size / 1e6)
     if vetores_path and metodo.lower() == "madhava":
         argv += ["--vetores", str(vetores_path),
-                 "--dim-vetor", str(WINNEX_DIM)]
+                 "--dim-vetor", str(WINNEX_DIM),
+                 # `--busca` NÃO ERA PASSADO, E O MOTOR TEM O FLAG.
+                 #
+                 # O comentário acima diz que "a busca existe como API C++ e é
+                 # chamada pelo próprio motor". Verdade para o ANEXO — e falso
+                 # para a escolha do visitante: o `bloco_para_prompt_dos_trechos`
+                 # usa `buscar_madhava` sempre que recebe vetores, então sem
+                 # esta flag o modo rápido com vetores pontuaria por Madhava.
+                 "--busca", metodo.lower()]
     argv += [
         "--max-turns", str(turnos),
         # O TETO DE DÓLARES, QUE FALTAVA.
@@ -12894,7 +13554,32 @@ async def _concluir_em_background(processo, pedido_id: str,
     lidos_aqui = 0
     try:
         while True:
-            linha = await processo.stdout.readline()
+            # ── O SILÊNCIO TEM PRAZO ──────────────────────────────────────
+            #
+            # `await readline()` sem teto espera para sempre quando o motor
+            # travou SEM fechar o pipe — que é o caso do motor bloqueado numa
+            # requisição de geração ao sg-core. Medido ao vivo em 2026-11-29:
+            # 8 min 30 s de processo vivo, CPU zero, e o sg-core queimando
+            # 200% para um cliente que já tinha ido embora.
+            #
+            # O `TimeoutError` não é falha do turno: é o fim do que havia para
+            # ler. O que já foi acumulado em `partes` é publicado do mesmo
+            # jeito, e o motor é encerrado logo abaixo pelo `finally` que já
+            # existe. Publicar o parcial é melhor que segurar tudo por causa de
+            # uma linha que nunca vem — é a mesma escolha do caminho de
+            # vetorização quando o vetor não fica pronto.
+            try:
+                linha = await asyncio.wait_for(processo.stdout.readline(),
+                                               timeout=MOTOR_SILENCIO_MAX_S)
+            except asyncio.TimeoutError:
+                log.warning("motor em silencio ha %.0f s; encerrando pid=%s "
+                            "(%d chars ja lidos)", MOTOR_SILENCIO_MAX_S,
+                            getattr(processo, "pid", "?"), len("".join(partes)))
+                try:
+                    await _encerrar(processo, gracioso=2.0)
+                except Exception:
+                    pass
+                break
             if not linha:
                 break
             bruta = linha.decode("utf-8", "replace").strip()
@@ -13157,6 +13842,33 @@ async def responder_com_motor(pergunta: str, historico: list | None = None,
         # O motor usa WNNEX_BASE_URL como o endpoint do protocolo (main.cpp:1010).
         ambiente["WNNEX_BASE_URL"] = WINNEX_ALIAS_URL
     ambiente.pop("WNNEX_MAX_TURNS", None)
+    # ── O AGENTE SE IDENTIFICA AO MOTOR, E ISSO PROTEGE O CACHE ──────────
+    #
+    # MEDIDO 2026-11-30: o `prefixo_` do `sg-core` era uma variável do
+    # PROCESSO. O observador (que fala direto com o motor, para resumir
+    # sessões) e o agente do visitante sobrescreviam o prefixo um do outro, e
+    # cada troca custava o prefill inteiro de ambos os lados.
+    #
+    # O motor agora guarda um prefixo POR sessão, e a chave é declarada pelo
+    # cliente. Aqui ela é o diretório de sessão do papel, que já existe e já é
+    # único por visitante — usar um id novo exigiria inventar e persistir mais
+    # um identificador para responder a mesma pergunta.
+    # A CHAVE DA SESSÃO É O COMEÇO DO HISTÓRICO, E NÃO UM ID NOVO.
+    #
+    # O cache de prefixo do motor compara os PRIMEIROS N tokens do prompt. Um
+    # cliente que se identifica com o mesmo id sempre teria o prefixo
+    # sobrescrito quando a conversa muda — e um cliente com id por conversa
+    # nunca reaproveita nada, porque cada conversa é uma sessão nova.
+    #
+    # O que funciona é o meio: a sessão é a CONVERSA, identificada pelo que já
+    # está no prompt. Duas chamadas do mesmo diálogo mandam o mesmo começo e
+    # caem na mesma entrada; dois visitantes diferentes não colidem.
+    #
+    # `historico` é a parte estável: a pergunta muda a cada turno, o histórico
+    # é o que o próximo turno repete.
+    _base = (historico[0].get("content", "") if historico else "") or pergunta
+    ambiente.setdefault("WNNEX_SESSION_ID",
+                        "gw-" + hashlib.sha1(_base.encode("utf-8")).hexdigest()[:12])
     argv = _argv_motor(entrada, turnos or WINNEX_MAX_TURNS, anexos)
 
     async with _vagas_motor:
@@ -13552,6 +14264,83 @@ def _sha_do_arquivo(caminho) -> str:
     return h.hexdigest()
 
 
+def _maior_cosseno_do_wnxc(caminho) -> "float | None":
+    """O cosseno do MELHOR trecho contra a consulta deste `.wnxc`.
+
+    É o número que o Madhava usa para decidir se a base cobre a pergunta, e o
+    gateway precisa dele ANTES de subir o motor — para não chamar o modelo
+    quando não há material (§175.9).
+
+    ── POR QUE AQUI E NÃO NO MOTOR ─────────────────────────────────────────
+    O motor já faz este corte (`anexos.cpp:1856`) e o resultado é um bloco de
+    texto que o 4B ignora. O veredito tem de ser do sistema, e o sistema que
+    decide se chama o motor é este.
+
+    ── O QUE É LIDO, E O QUE NÃO É ─────────────────────────────────────────
+    Só o cabeçalho, a consulta e a matriz — os textos vêm depois e são a maior
+    parte do arquivo. Para um `.wnxc` de 941 KB isso são ~0,8 MB lidos e um
+    `matmul` de 1024×193: milissegundos.
+
+    Devolve `None` quando o arquivo não tem o que ler (formato antigo, sem
+    consulta, vazio). `None` é "não sei", e o chamador NÃO recusa por não
+    saber — recusar por falta de informação seria trocar uma resposta por um
+    erro exato.
+    """
+    import struct as _st                                       # noqa: PLC0415
+    import numpy as _np                                        # noqa: PLC0415
+    try:
+        with open(caminho, "rb") as f:
+            cab = f.read(20)
+            if len(cab) != 20:
+                return None
+            magic, dim, ncons, nch, _ = _st.unpack("<5I", cab)
+            # ── AS DUAS VERSÕES, E A ORDEM DE CADA UMA (§177: G1) ────────
+            #
+            # WNXC (0x574E5843, v2): 5 contadores + n_shas (sem n_paginas)
+            # WNXD (0x574E5844, v3): 5 contadores + n_paginas + n_shas
+            #
+            # MEDIDO 2026-12-01: esta função recusava o WNXD e devolvia None —
+            # e None significa "não sei", então o corpus novo passava ao motor
+            # sem passar pelo gate. Um portão que não abre para a versão que
+            # está em produção é o mesmo que não existir.
+            if magic not in (0x574E5843, 0x574E5844) or dim == 0 or ncons == 0 or nch == 0:
+                return None
+            if magic == 0x574E5844:
+                # O sexto campo é `n_paginas`, e a lista de shas começa em 24.
+                if not f.read(4):
+                    return None
+            # A consulta vem DEPOIS da lista de shas quando ela existe.
+            pos = f.tell()
+            nsh = _st.unpack("<I", f.read(4) or b"\0\0\0\0")[0]
+            if 0 < nsh < 100000:
+                for _ in range(nsh):
+                    (tam,) = _st.unpack("<I", f.read(4))
+                    if tam > 128:
+                        f.seek(pos)
+                        nsh = 0
+                        break
+                    f.seek(tam, 1)
+            else:
+                f.seek(pos)
+            consulta = _np.frombuffer(f.read(dim * 4), dtype=_np.float32)
+            matriz = _np.frombuffer(f.read(nch * dim * 4), dtype=_np.float32)
+        if consulta.size != dim or matriz.size != nch * dim:
+            return None
+        # A CONSULTA ZERADA NÃO É UM VEREDITO, É UM ARQUIVO MAL FORMADO.
+        #
+        # MEDIDO 2026-12-01: eu gerei um `.wnxc` com a consulta em zeros e
+        # todas as pontuações saíram 0,0000 — inclusive para a pergunta que a
+        # base cobre. Um gate que confiasse nisso recusaria TUDO.
+        if not float(_np.linalg.norm(consulta)):
+            return None
+        mat = matriz.reshape(nch, dim)
+        cnorm = float(_np.linalg.norm(consulta))
+        mnorm = _np.linalg.norm(mat, axis=1)
+        return float(_np.max((mat @ consulta) / _np.maximum(mnorm * cnorm, 1e-30)))
+    except (OSError, ValueError, _st.error):
+        return None
+
+
 def _encodar_destacado(pergunta: str, arquivos: list) -> "Path | None":
     """Encoda num processo que NÃO morre com o turno.
 
@@ -13678,16 +14467,128 @@ def _combinar_wnxc(caminhos: list, pergunta: str):
     dim = consulta.size
     for caminho in caminhos:
         with open(caminho, "rb") as f:
-            magic, d, nc, nch, nanx = struct.unpack("<5I", f.read(20))
-            if magic != 0x574E5843 or d != dim:
+            # ── UM ARQUIVO TRUNCADO NÃO PODE DERRUBAR O TURNO ────────────
+            #
+            # MEDIDO 2026-11-29, no log do demo, e o visitante recebeu erro
+            # de stream no meio do turno:
+            #
+            #     File "gateway.py", line 13689, in _combinar_wnxc
+            #       (tam,) = struct.unpack("<I", f.read(4))
+            #     struct.error: unpack requires a buffer of 4 bytes
+            #
+            # A causa: o `.wnxc` em cache foi escrito por um encoding que
+            # morreu no meio — o processo destacado é interrompido quando o
+            # serviço reinicia ou o `kill` do prazo o alcança. O arquivo fica
+            # no cache com o cabeçalho íntegro e o corpo pela metade, e a
+            # próxima vez que ele é lido o `struct.unpack` estoura.
+            #
+            # A leitura passa a conferir o que recebeu. Um pedaço ilegível é
+            # PULADO, não fatal: os outros anexos continuam valendo, e o turno
+            # segue com o que tem — a mesma escolha que o resto do caminho faz
+            # quando o vetor não fica pronto (responder com o que existe é
+            # melhor que não responder).
+            # ── 28 BYTES, E NÃO 20: O WNXD TEM SETE CONTADORES ───────────
+            #
+            # O leitor lia 20 bytes (5 contadores) porque o WNXC v2 tem cinco.
+            # O escritor do WNXD (`embed_vetores.py:1421`) grava `<7I`: os
+            # dois últimos são `n_paginas` e `n_shas`, e eles vêm no MESMO
+            # pack — não num bloco seguinte. Ler 20 e tentar os outros 8
+            # depois deixa o stream 8 bytes à frente da lista de shas.
+            #
+            # O magic vem nos primeiros 4 bytes, então os dois tamanhos são
+            # decididos por ele antes de ler o resto.
+            primeiro = f.read(4)
+            if len(primeiro) < 4:
+                log.warning("wnxc truncado no magic, pulando: %s", caminho)
                 continue
+            (magic,) = struct.unpack("<I", primeiro)
+            # ── O LEITOR NÃO CONHECIA O FORMATO QUE O ESCRITOR GRAVA ──────
+            #
+            # MEDIDO 2026-12-01: esta função aceitava SÓ `0x574E5843` (WNXC
+            # v2) e o `embed_vetores.py` grava `0x574E5844` (WNXD v3) desde
+            # que a página passou a viajar com o chunk (§177.26). O efeito:
+            # `magic != ...` -> `continue` para todo anexo do formato novo,
+            # `pedacos_vec` vazio, `return None`. Silencioso — nem um warning.
+            tem_paginas = magic == 0x574E5844
+            if magic not in (0x574E5843, 0x574E5844):
+                log.warning("wnxc formato nao reconhecido (%#x), pulando: %s",
+                            magic, caminho)
+                continue
+            resto_cab = f.read(24 if tem_paginas else 16)
+            if len(resto_cab) < (24 if tem_paginas else 16):
+                log.warning("wnxc truncado no cabecalho, pulando: %s", caminho)
+                continue
+            if tem_paginas:
+                # A ORDEM DO ESCRITOR, LIDA NO ESCRITOR (§177.25).
+                #
+                # `embed_vetores.py:1421` grava `<7I`: magic, dim, n_consulta,
+                # n_chunks, n_arquivos, n_paginas, n_shas — os SETE no mesmo
+                # pack. Depois, a lista de shas (cada um com `u32 tam`), a
+                # consulta, a matriz, o `dono`, o VETOR DE PÁGINAS, e só então
+                # os textos.
+                d, nc, nch, nanx, n_paginas, n_shas = struct.unpack("<6I", resto_cab)
+            else:
+                d, nc, nch, nanx = struct.unpack("<4I", resto_cab)
+                n_shas = 0
+            if d != dim:
+                log.warning("wnxc com dim %d (esperado %d), pulando: %s",
+                            d, dim, caminho)
+                continue
+            if tem_paginas:
+                # ── O `seek` DUPLICAVA O SALTO (medido 2026-12-01) ───────
+                #
+                # O laço lê `u32 tam` e depois fazia `f.seek(tam, 1)` — e o
+                # `raise` já tinha avançado 4 bytes. O salto real era
+                # `4 + tam`, mas o `seek(tam, 1)` só pulava `tam`, ficando 4
+                # bytes ATRÁS da cada sha. Com 11 shas o stream terminava 44
+                # bytes antes da consulta, e a matriz lia 44 bytes de lixo no
+                # fim — o laço dos textos estourava e o arquivo inteiro era
+                # descartado (`wnxc truncado nos textos`, silencioso).
+                #
+                # A leitura correta é a do escritor: `u32 tam` SEGUIDO de
+                # `tam` bytes. Sem `seek` nenhum — é só `f.read(tam)`.
+                for _ in range(n_shas):
+                    cab = f.read(4)
+                    if len(cab) < 4:
+                        break
+                    (tam_sha,) = struct.unpack("<I", cab)
+                    f.read(tam_sha)
+                if not n_shas:
+                    log.warning("wnxd sem lista de shas, pulando: %s", caminho)
+                    continue
             f.read(nc * 4)
-            matriz = np.frombuffer(f.read(nch * d * 4), dtype=np.float32)
-            dono = np.frombuffer(f.read(nch * 4), dtype=np.uint32)
+            bruto_matriz = f.read(nch * d * 4)
+            bruto_dono = f.read(nch * 4)
+            if tem_paginas:
+                # O vetor de páginas fica entre `dono` e os textos. Não o
+                # transportamos na combinação (o formato de saída continua
+                # v2), mas temos de PULAR sobre ele, senão a leitura dos
+                # textos começa 4·nch bytes antes.
+                f.read(n_paginas * 4)
+            if len(bruto_matriz) < nch * d * 4 or len(bruto_dono) < nch * 4:
+                log.warning("wnxc truncado no corpo, pulando: %s", caminho)
+                continue
+            matriz = np.frombuffer(bruto_matriz, dtype=np.float32)
+            dono = np.frombuffer(bruto_dono, dtype=np.uint32)
             textos = []
+            truncado = False
             for _ in range(nch):
-                (tam,) = struct.unpack("<I", f.read(4))
-                textos.append(f.read(tam).decode("utf-8", "replace"))
+                cabeca_tam = f.read(4)
+                if len(cabeca_tam) < 4:
+                    truncado = True
+                    break
+                (tam,) = struct.unpack("<I", cabeca_tam)
+                corpo_txt = f.read(tam)
+                if len(corpo_txt) < tam:
+                    truncado = True
+                    break
+                textos.append(corpo_txt.decode("utf-8", "replace"))
+            if truncado:
+                # Os textos são o que o agente LÊ; sem eles o pedaço não
+                # serve para citar. Pular é mais honesto que entregar vetor
+                # sem texto e deixar o motor achar que tem o documento.
+                log.warning("wnxc truncado nos textos, pulando: %s", caminho)
+                continue
         pedacos_vec.append(matriz.reshape(nch, d))
         pedacos_dono.append(dono + np.uint32(base_dono))
         pedacos_txt.extend(textos)
@@ -14523,6 +15424,46 @@ async def demo_ask(request: Request):
                 except Exception as exc:                    # noqa: BLE001
                     log.warning("vetorizacao falhou: %s", type(exc).__name__)
                     vet_local = None
+        # ── A BARRA DO CORPUS: QUANTO DA BASE ENTROU NO CONTEXTO (§175.7) ──
+        #
+        # MEDIDO 2026-12-01: a barra existente lê "N/M trechos (P%)" da
+        # VETORIZAÇÃO do anexo (demo.html:1767). Com o corpus no modo Madhava
+        # não havia número nenhum para ela ler — o visitante via a base entrar
+        # no prompt sem saber quanto dela entrou.
+        #
+        # O número é honesto e é o mesmo que o motor usa: `n_chunks` (os
+        # trechos indexados) e `n_anexos` (os documentos) do cabeçalho do
+        # `.wnxc`. O bloco que vai ao prompt leva no máximo `kMaxTrechos = 24`
+        # (`anexos.cpp:1879`), então a fração é 24/M — e é isso que a barra
+        # mostra enquanto a resposta é escrita.
+        #
+        # A frase tem de casar com a expressão que a barra já entende
+        # (`(\d+)\s*/\s*(\d+)\s*trechos(?:\s*\((\d+)%\))?`). Um formato novo
+        # exigiria mudar o JS, e o JS é o que roda em demo.winnex.ai hoje.
+        #
+        # Falha aqui não pode derrubar o turno: um cabeçalho ilegível é a
+        # ausência de um número, não a ausência de uma resposta.
+        if busca == "madhava" and vet_local is not None:
+            try:
+                import struct as _st      # noqa: PLC0415
+                with open(vet_local, "rb") as _f:
+                    _cab = _f.read(20)
+                if len(_cab) == 20:
+                    _magic, _d, _nc, _nch, _nanx = _st.unpack("<5I", _cab)
+                    if _magic == 0x574E5843 and _nch > 0:
+                        _no_bloco = min(24, _nch)
+                        _pct = max(0, min(100, int(100 * _no_bloco / _nch)))
+                        _ev = {"type": "situacao", "fase": "preparo", "turn": 0,
+                               "texto": (f"base: {_no_bloco}/{_nch} trechos "
+                                         f"({_pct}%) de {_nanx} documento(s)")}
+                        await anotar(_ev)
+                        yield _sse(_ev)
+                        log.info("corpus no prompt: %d de %d trechos (%d%%)",
+                                 _no_bloco, _nch, _pct)
+            except Exception as exc:                        # noqa: BLE001
+                # Cabeçalho ilegível é a ausência de um NÚMERO, não a de uma
+                # RESPOSTA: o turno segue, e o log diz por quê.
+                log.warning("progresso do corpus ilegivel: %s", type(exc).__name__)
         preparo.set()
 
         # Os `text_delta` do motor são repassados com caminho cru (o caminho
@@ -14579,6 +15520,49 @@ async def demo_ask(request: Request):
         # (o próximo chunk e a fila do pulso) e repassar o que chegar primeiro.
         # É o mesmo desenho de `asyncio.wait(FIRST_COMPLETED)` que a
         # vetorização usa acima, aplicado ao stream inteiro.
+        # ── O GATE: BASE QUE NÃO COBRE NÃO CHAMA O MODELO (§175.9) ────────
+        #
+        # MEDIDO 2026-12-01: o corte de relevância em `anexos.cpp:1856` monta
+        # o bloco "a base não cobre esta pergunta" e o 4B o recebe como
+        # SUGESTÃO — a resposta foi "A capital da França é " (sem trechos,
+        # mas respondendo de parâmetro). Instrução no prompt não é gate.
+        #
+        # O gate verdadeiro é não subir o processo do motor. E o veredito não
+        # vem de texto: vem do cosseno do melhor trecho contra o piso, que é
+        # aritmética sobre o vetor da consulta que já está no `.wnxc`.
+        #
+        # Três condições, e todas precisam valer:
+        #   1. método `madhava` — no rápido o visitante pediu velocidade, e o
+        #      rápido não promete cobertura;
+        #   2. há vetores (a base foi indexada);
+        #   3. o melhor trecho não alcança `WINNEX_PISO_ASSUNTO`.
+        #
+        # Fora da condição 3 o turno segue exatamente como antes.
+        _gate_recusa = False
+        if busca == "madhava" and vet_local is not None:
+            try:
+                _topo = _maior_cosseno_do_wnxc(vet_local)
+                _piso = float(os.getenv("WINNEX_PISO_ASSUNTO", "0.399"))
+                if _topo is not None and _topo < _piso:
+                    _gate_recusa = True
+                    log.info("gate: a base nao cobre a pergunta "
+                             "(melhor trecho %.3f < piso %.3f)", _topo, _piso)
+            except Exception as exc:                        # noqa: BLE001
+                # Um erro aqui é a AUSÊNCIA de um veredito, não um veredito de
+                # recusa: o turno segue pelo caminho normal.
+                log.warning("gate nao avaliado: %s", type(exc).__name__)
+        if _gate_recusa:
+            _aviso = ("O material desta base de dados não cobre esta pergunta. "
+                      "Nenhum trecho alcançou o piso de relevância, então não "
+                      "há fonte para responder — e no modo determinístico a "
+                      "resposta que não vem da base não é dada.")
+            await anotar({"type": "text", "turn": 1, "text": _aviso})
+            yield _sse({"type": "text", "turn": 1, "text": _aviso})
+            _fim = {"type": "result", "subtype": "success", "num_turns": 0,
+                    "result": _aviso, "tool_calls": 0, "usage": {}}
+            await anotar(_fim)
+            yield _sse(_fim)
+            return
         gerador_motor = gerar_eventos_motor(
                 entrada, turnos, cliente_ip(request), ao_evento=anotar,
                 modo=auth.modo_do_papel(auth.papel_de(email)),
@@ -14924,6 +15908,24 @@ def _id_valido(valor: str) -> bool:
 # e está dito aqui em vez de ser descoberto depois.
 _demo_pedidos: dict[str, dict] = {}
 DEMO_RETENCAO_S = int(os.getenv("WINNEX_DEMO_RETENCAO_S", "900"))
+
+#: Quanto tempo o motor pode ficar SEM ESCREVER UMA LINHA antes de ser morto.
+#:
+#: MEDIDO 2026-11-29, ao vivo: o visitante fechou a aba às 22:07:27 e o motor
+#: ficou 8 min 30 s com o `pid` vivo e ZERO CPU (`wchan = wait_woken`),
+#: bloqueado numa leitura do socket do `sg-core`. O `_concluir_em_background`
+#: lia o stdout com `while True: await readline()` — sem prazo. Enquanto o
+#: motor não FECHA o pipe, o laço espera; e um motor travado numa requisição
+#: de geração não fecha, não escreve e não morre.
+#:
+#: O custo disso não é só o processo: o `sg-core` ficou a ~200% de CPU
+#: gerando a 2,7 tok/s para um cliente que não existia mais, e a máquina
+#: inteira subiu para carga 43. Um turno órfão degrada TODOS os outros.
+#:
+#: 180 s é o dobro do maior silêncio já medido num turno vivo (90 s, o mesmo
+#: teto que a página usa para desistir). Quem precisa de mais ajusta por
+#: ambiente — o valor existe para haver um, não para acertar o número.
+MOTOR_SILENCIO_MAX_S = float(os.getenv("WINNEX_MOTOR_SILENCIO_MAX_S", "180"))
 
 #: As tarefas de trabalho em andamento, por id de pedido.
 #:

@@ -1,6 +1,7 @@
 // tensor_ops.cpp — native tensor operations (model-agnostic).
 #include "winnex_nano/tensor_ops.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -656,6 +657,97 @@ std::vector<float> conv2d(const float* entrada, int C_in, int H, int W,
 
         // Y[o][n] = Σ_k W[o][k] · col[k][n]. O produto por saída com a soma em
         // k é a forma que o `dense_matmul` já vetoriza.
+#pragma omp parallel for schedule(static)
+        for (int o = 0; o < C_out; ++o) {
+            const float* wrow = peso.data() + (size_t)o * (size_t)K;
+            float* linha_saida = parcial.data() + (size_t)o * (size_t)N_bloco;
+            for (int n = 0; n < N_bloco; ++n) {
+                float s = bias ? (*bias)[(size_t)o] : 0.0f;
+                for (int k = 0; k < K; ++k) {
+                    s += wrow[k] * col[(size_t)k * (size_t)N_bloco + (size_t)n];
+                }
+                linha_saida[(size_t)n] = s;
+            }
+        }
+
+        for (int o = 0; o < C_out; ++o) {
+            for (int r = 0; r < nb; ++r) {
+                std::memcpy(saida.data() + ((size_t)o * (size_t)N + (size_t)(h0 + r) * (size_t)W_out),
+                            parcial.data() + (size_t)o * (size_t)N_bloco + (size_t)r * (size_t)W_out,
+                            (size_t)W_out * sizeof(float));
+            }
+        }
+    }
+    return saida;
+}
+
+//: A FORMA GERAL DA CONVOLUÇÃO: passo e padding POR EIXO (§177.51).
+//:
+//: O `conv2d` acima usa um `stride` e um `pad` para os dois eixos. O ONNX não:
+//: o nó `Conv` carrega `strides = [s_h, s_w]` e `pads = [top, left, bottom,
+//: right]`, e um grafo pode pedir 2×1 com padding assimétrico.
+//:
+//: MEDIDO 2026-12-01: o `onnx.cpp` chamava esta função e ela não existia — o
+//: arquivo nunca compilou, e com ele o `ocr_nativo.cpp`. O corpo é deliberadamente
+//: o mesmo formato do `conv2d` (im2col em blocos de 8 linhas, produto com a soma
+//: em k), e a única diferença é o índice de entrada de cada eixo:
+//:
+//:   ih = oh * stride_h + kh - pad_h
+//:   iw = ow * stride_w + kw - pad_w
+//:
+//: O `pad` do ONNX vem em PAR (top/bottom, left/right) e aqui só o primeiro de
+//: cada par é usado: o `Conv` do OCR traz paddings simétricos, e aceitar só o
+//: lado esquerdo/superior é a escolha que falha ALTO se um dia não for — o
+//: tamanho da saída não bate e a camada seguinte reclama. Assimetria fica para
+//: quando um grafo real a pedir, com teste.
+std::vector<float> conv2d_eixos(const float* entrada, int C_in, int H, int W,
+                                const std::vector<float>& peso, int C_out,
+                                int kH, int kW, int stride_h, int stride_w,
+                                int pad_h, int pad_w,
+                                const std::vector<float>* bias) {
+    std::vector<float> saida;
+    if (!entrada || C_in <= 0 || H <= 0 || W <= 0 || C_out <= 0 || kH <= 0 || kW <= 0)
+        return saida;
+    if (stride_h <= 0 || stride_w <= 0 || pad_h < 0 || pad_w < 0) return saida;
+    if (peso.size() != (size_t)C_out * (size_t)C_in * (size_t)kH * (size_t)kW) return saida;
+    if (bias && bias->size() != (size_t)C_out) return saida;
+
+    const int H_out = (H + 2 * pad_h - kH) / stride_h + 1;
+    const int W_out = (W + 2 * pad_w - kW) / stride_w + 1;
+    if (H_out <= 0 || W_out <= 0) return saida;
+
+    const int K = C_in * kH * kW;
+    const int N = H_out * W_out;
+    saida.assign((size_t)C_out * (size_t)N, 0.0f);
+
+    const int bloco = 8;
+    std::vector<float> col((size_t)K * (size_t)W_out * (size_t)bloco);
+    std::vector<float> parcial((size_t)C_out * (size_t)W_out * (size_t)bloco);
+
+    for (int h0 = 0; h0 < H_out; h0 += bloco) {
+        const int nb = std::min(bloco, H_out - h0);
+        const int N_bloco = nb * W_out;
+        std::fill(col.begin(), col.end(), 0.0f);
+
+        for (int c = 0; c < C_in; ++c) {
+            for (int kh = 0; kh < kH; ++kh) {
+                for (int kw = 0; kw < kW; ++kw) {
+                    const int linha = (c * kH + kh) * kW + kw;
+                    for (int r = 0; r < nb; ++r) {
+                        const int ih = (h0 + r) * stride_h + kh - pad_h;
+                        if (ih < 0 || ih >= H) continue;
+                        for (int ow = 0; ow < W_out; ++ow) {
+                            const int iw = ow * stride_w + kw - pad_w;
+                            if (iw < 0 || iw >= W) continue;
+                            col[(size_t)linha * (size_t)N_bloco + (size_t)(r * W_out + ow)] =
+                                entrada[((size_t)c * (size_t)H + (size_t)ih) * (size_t)W +
+                                        (size_t)iw];
+                        }
+                    }
+                }
+            }
+        }
+
 #pragma omp parallel for schedule(static)
         for (int o = 0; o < C_out; ++o) {
             const float* wrow = peso.data() + (size_t)o * (size_t)K;

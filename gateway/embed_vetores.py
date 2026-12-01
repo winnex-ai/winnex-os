@@ -40,6 +40,7 @@ dimension, and the encoder name. The gateway logs it, so the price of choosing
 
 from __future__ import annotations
 
+import bisect
 import hashlib
 import json
 import os
@@ -724,6 +725,56 @@ def _pedir_ao_servidor(textos: list[str]) -> "list[list[float]] | None":
     return None
 
 
+def _paginas_do_texto(texto: str) -> list:
+    """Onde cada página começa e termina, no texto inteiro (§177: G1).
+
+    ── EMPRESTADA DE `memoria/ingestao.py`, E NÃO REESCRITA ────────────────
+    MEDIDO 2026-12-01: a versão ingênua (`a <= off < b`) devolve **0** nos
+    offsets que caem exatamente num `\\f` — 3 de 8 fronteiras num PDF real de
+    11 páginas. E 0 é "página desconhecida" na convenção do bloco, então
+    esses chunks sairiam sem endereço, sem erro nenhum.
+
+    A função da ingestão usa `bisect_right` e devolve a página anterior.
+    Duas implementações de "onde estou no texto" divergem no primeiro
+    caractere de fronteira; esta árvore já pagou por isso três vezes nesta
+    sessão (§173.4, §174.31, §177.22).
+
+    Devolve `[(pagina, inicio, fim)]`, com 1 para a primeira página. Texto sem
+    `\\f` (um `.md`, um `.csv`) vira uma página só — correto, não degradação.
+    """
+    paginas = []
+    inicio = 0
+    numero = 1
+    for i, c in enumerate(texto):
+        if c != "\f":
+            continue
+        # Página vazia não conta: um `\f` duplicado produziria uma página
+        # fantasma e deslocaria toda a numeração seguinte.
+        if texto[inicio:i].strip():
+            paginas.append((numero, inicio, i))
+            numero += 1
+        inicio = i + 1
+    if not paginas and texto.strip():
+        return [(1, 0, len(texto))]
+    return paginas
+
+
+def _pagina_do_offset(paginas, offset: int) -> int:
+    """Em que página cai este deslocamento. Busca binária; 0 se não houver.
+
+    `bisect_right` sobre os inícios: a página é a última cujo início é
+    `<= offset`. É o que faz o offset de fronteira devolver a página ANTERIOR
+    em vez de 0 — a diferença medida no §177.23.
+    """
+    if not paginas:
+        return 0
+    inicios = [p[1] for p in paginas]
+    i = bisect.bisect_right(inicios, offset) - 1
+    if i < 0:
+        return paginas[0][0]
+    return paginas[i][0]
+
+
 def _texto_do_arquivo(caminho: Path) -> str:
     """O TEXTO de um documento — extraído, não lido como bytes.
 
@@ -1021,6 +1072,12 @@ def main() -> int:
     # é o conteúdo de CADA arquivo.
     chunks: list[str] = []
     dono: list[int] = []            # qual arquivo cada chunk pertence
+    #: A página de cada chunk, no mesmo índice de `chunks` (§177: G1).
+    #:
+    #: Sem isto o bloco de trechos cita `## livro.pdf (trecho)` e o modelo não
+    #: sabe onde o parágrafo está — não pode citar a página nem pedir o entorno
+    #: com `Read(page=87)`, que já existe (`tools.cpp:326`).
+    paginas_do_chunk: list[int] = []
     texto_de: list[str] = []        # o texto de cada arquivo, para a chave
     for indice_arq, caminho in enumerate(arquivos):
         texto = ""
@@ -1041,6 +1098,23 @@ def main() -> int:
         previstos = max(1, (len(texto) + passo - 1) // passo)
         if previstos > MAX_CHUNKS_POR_DOC:
             passo = max(passo, len(texto) // MAX_CHUNKS_POR_DOC)
+        # ── A PÁGINA DE CADA CHUNK (§177: G1) ─────────────────────────────
+        #
+        # MEDIDO 2026-12-01: o produto é um chat que cita o CORPO e o
+        # ENDEREÇO dele ("o que tem na página 87"). O caminho da memória já
+        # cita (`memoria/consulta.py:445`, "[origem, pagina X de Y]"); o
+        # caminho do ANEXO — o do livro em PDF — não, porque o formato `.wnxc`
+        # não levava a página e o bloco citava só o nome do arquivo.
+        #
+        # O `\f` que o `pdftotext` emite entre páginas SOBREVIVE até aqui
+        # (medido: 11 páginas num PDF real). O que faltava era chamar quem o
+        # lê — e quem o lê já existe em `memoria/ingestao.py`.
+        #
+        # AS DUAS FUNÇÕES VÊM EMPRESTADAS, NÃO REESCRITAS. A versão ingênua
+        # (`a <= off < b`) devolve 0 nos offsets de fronteira — 3 de 8 num PDF
+        # de 11 páginas — e 0 significa "página desconhecida" no bloco. O
+        # `pagina_do_offset` da ingestão usa `bisect_right` e resolve.
+        paginas = _paginas_do_texto(texto)
         for i in range(0, len(texto), passo):
             pedaco = texto[i : i + TAMANHO_CHUNK].strip()
             # 20 characters, not 80.
@@ -1052,6 +1126,13 @@ def main() -> int:
             if len(pedaco) >= 20:
                 chunks.append(pedaco)
                 dono.append(indice_arq)
+                # A PÁGINA ANDA JUNTO COM O CHUNK, DENTRO DO MESMO `if`.
+                #
+                # Fora dele, `paginas_do_chunk` ficaria maior que `chunks` e o
+                # escritor do `.wnxc` produziria dois vetores de comprimentos
+                # diferentes — o desalinhamento silencioso que o leitor não
+                # detecta (ele lê por contagem, não por soma de tamanhos).
+                paginas_do_chunk.append(_pagina_do_offset(paginas, i))
 
     if not chunks:
         # No text: write only the query vector, and say so. The engine will
@@ -1288,32 +1369,66 @@ def main() -> int:
     # sobre 513 chunks daria 16 KB a mais. Em vez disso o cabeçalho leva a
     # LISTA de shas, e o `dono` é o índice NELA — e essa lista é do arquivo,
     # não do registro.
-    MAGIC_CHUNKS = 0x574E5843          # "WNXC"
+    MAGIC_CHUNKS = 0x574E5844          # "WNXD" — v3, com n_paginas (§177)
     shas = []
     for caminho in arquivos:
         try:
-            h = hashlib.sha256()
-            with open(caminho, "rb") as fh:
-                for blk in iter(lambda: fh.read(1 << 20), b""):
-                    h.update(blk)
-            shas.append(h.hexdigest())
+            # ── O `shas` GUARDA O NOME, E O SHA VAI EM OUTRO LUGAR ──────
+            #
+            # MEDIDO 2026-12-01: o bloco do prompt citava o SHA-256 do
+            # arquivo no lugar do nome — "## dcf9e079…d14e, pagina 1". O
+            # visitante não confere pelo título, e o modelo não pode citar
+            # "Goiás.txt".
+            #
+            # O campo é o ENDEREÇO do documento no prompt. Para um anexo ele
+            # era o sha porque o registro da sessão é indexado por sha; para o
+            # corpus o endereço útil é o NOME. O leitor (`anexos.cpp`)
+            # distingue pelo tamanho: 64 hexadecimais são sha256, o resto é
+            # nome.
+            shas.append(os.path.basename(str(caminho)))
         except OSError:
             shas.append("")
     # `dono` JÁ EXISTE: é a lista que diz a qual arquivo cada chunk pertence,
     # construída pelo laço que monta os chunks. Uma segunda contagem aqui
     # seria a mesma regra em dois lugares.
     dono_vetor = np.asarray(dono, dtype=np.uint32)
+    #: A página de cada chunk. Alinhada com `chunks` por construção — o
+    #: `append` fica dentro do mesmo `if` que acrescenta o chunk.
+    #:
+    #: O `[: len(chunks)]` é o cinto: se algum caminho de cache produzir listas
+    #: de comprimentos diferentes, o escritor emite o que o leitor espera em
+    #: vez de gravar um vetor mais longo — um desalinhamento aqui não estoura,
+    #: desloca todos os textos seguintes.
+    paginas_vetor = np.asarray(
+        (paginas_do_chunk + [0] * len(chunks))[: len(chunks)], dtype=np.uint32)
 
     with open(saida, "wb") as f:
         import struct as _struct
         # O CABEÇALHO PASSA A TER UM CAMPO A MAIS: `n_shas`, e a lista logo
         # depois. A versão do formato sobe para 2, e o leitor antigo recusa em
         # vez de ler torto — a mesma regra do `madhava-bd`.
-        f.write(_struct.pack("<6I", MAGIC_CHUNKS, DIM,
+        #
+        # §177: o `MAGIC_CHUNKS` passou a "WNXD" porque entrou mais um campo
+        # (`n_paginas`) e mais um vetor (as páginas). O leitor antigo RECUSA
+        # o arquivo; ele não lê torto. O C parser (`anexos_cli.cpp`) aceita
+        # WNXC e WNXD — a compatibilidade é declarada, não silenciosa.
+        # ── A ORDEM DO CABEÇALHO É A DO LEITOR (§177.25) ────────────────
+        #
+        # O `n_paginas` vem ANTES do `n_shas`, e não depois. O leitor
+        # (`anexos_cli.cpp`) conta 5 contadores, lê `n_paginas` em 20..24 e a
+        # lista de shas em 28. Escrito com `n_paginas` no fim, o leitor lia o
+        # TAM do primeiro sha como `n_shas` — 64 — e o laço consumia o arquivo.
+        f.write(_struct.pack("<7I", MAGIC_CHUNKS, DIM,
                              int(np.asarray(vetor_consulta).size),
-                             len(chunks), len(arquivos), len(shas)))
+                             len(chunks), len(arquivos),
+                             int(paginas_vetor.size), len(shas)))
         for sha in shas:
-            b = sha.encode("ascii")
+            # UTF-8, NÃO ASCII (§177.43): o campo passou a levar NOME de
+            # documento, e um nome de arquivo em português tem acento —
+            # "Goiás.txt". `append("ascii")` estourava em
+            # `UnicodeEncodeError: 'ascii' codec can't encode character '\xe1'`,
+            # e a geração do corpus morria no primeiro artigo acentuado.
+            b = sha.encode("utf-8")
             f.write(_struct.pack("<I", len(b)))
             f.write(b)
         f.write(np.asarray(vetor_consulta, dtype=np.float32).tobytes())
@@ -1351,6 +1466,20 @@ def main() -> int:
             matriz = ajustada
         f.write(matriz.tobytes())
         f.write(dono_vetor.tobytes())
+        # ── A PÁGINA DE CADA CHUNK, NO FORMATO (§177: G1) ────────────────
+        #
+        # O vetor entra DEPOIS de `dono` e ANTES dos textos, e o cabeçalho
+        # ganhou um campo (`n_paginas`). A ordem é a mesma do leitor
+        # (`anexos_cli.cpp`), e ela é o que já errou duas vezes nesta árvore:
+        # subir o número de campos SEM trocar o magic fez o leitor ler o
+        # primeiro float da consulta como `n_shas` e errar o salto por
+        # gigabytes, produzindo texto torto sem estourar.
+        #
+        # Por isso o magic vai a "WNXD" (0x574E5844): um leitor desta versão lê
+        # `n_paginas`; um leitor antigo RECUSA o arquivo em vez de lê-lo torto.
+        # O C parser ainda lê o WNXC antigo (página desconhecida) — a
+        # compatibilidade é declarada, não silenciosa.
+        f.write(paginas_vetor.tobytes())
         for trecho in chunks:
             dados = str(trecho).encode("utf-8", "replace")
             f.write(_struct.pack("<I", len(dados)))
