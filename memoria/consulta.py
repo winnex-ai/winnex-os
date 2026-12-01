@@ -156,6 +156,25 @@ def grupos_da_conta(email: str) -> list[str]:
 #: para sempre. É o mesmo papel do `fingerprint` no cache do motor.
 _CACHE: dict[str, tuple[float, object]] = {}
 
+#: Os `AuditedSearcher` por grupo — um por `Store`, vivo enquanto ele viver.
+#:
+#: POR QUE UM POR GRUPO, E NÃO UM SÓ: o `ReceiptLedger` é um arquivo com uma
+#: cadeia SHA-256 encadeada, e `append` faz `_tail()` (lê a última linha) e
+#: depois escreve. Dois processos do gateway — o serviço sobe com `concurrency`
+#: > 1 — apontando para o MESMO arquivo leriam a mesma cauda e escreveriam dois
+#: recibos com o mesmo `seq` e o mesmo `prev_hash`. A cadeia passaria a ter um
+#: garfo, que é justamente o que ela existe para tornar impossível.
+#:
+#: Então a cadeia é POR GRUPO: `~/.winnex-memoria/grupos/<sha>/aar/`. O grupo
+#: já é o diretório do índice (`_abrir`), e o recibo passa a ficar ao lado do
+#: que ele audita — a mesma decisão do §5 do README do `memoria/`: "um grupo
+#: não vê o outro porque não há o que filtrar".
+#:
+#: CUSTO MEDIDO: nenhum além do `_tail` que o `append` já faz. O ledger é
+#: aberto no primeiro `append`, não no construtor (`ReceiptLedger.__init__` só
+#: cria o diretório).
+_AUDITADO: dict[str, object] = {}
+
 
 def _marca_do_indice(grupo: str) -> float:
     """A idade do manifesto do grupo, em segundos. 0 quando não existe."""
@@ -194,7 +213,148 @@ def _abrir(grupo: str):
 
     store = abrir_grupo(grupo)
     _CACHE[grupo] = (marca, store)
+    # O cache do índice mudou: os buscadores auditados que o envolvem também.
+    # A chave é (grupo, dono), então a limpeza varre o grupo inteiro — pop por
+    # grupo deixaria as contas antigas apontando para um `Store` já trocado.
+    for chave in [k for k in _AUDITADO if k[0] == grupo]:
+        _AUDITADO.pop(chave, None)
     return store
+
+
+def _buscador(grupo: str, store, dono: str = ""):
+    """O `AuditedSearcher` deste grupo — o mesmo `Store`, agora com recibo.
+
+    ── O QUE ESTAVA ROMPIDO (MEDIDO 2026-12-01) ────────────────────────────
+    Esta função não existia, e `buscar` chamava `store.search` direto. O
+    resultado, medido com `grep`:
+
+        AuditedSearcher em memoria/consulta.py      0 ocorrências
+        recibos AAR emitidos pelo turno do visitante 0
+        recibos AAR emitidos pela sessão do operador 207
+
+    O AAR provava que **a busca do agente de código foi completa**. Não provava
+    nada sobre a busca que o visitante recebe — que é a que o produto vende.
+
+    ── POR QUE `AgentAction` E NÃO O `search` DO MIDDLEWARE ───────────────
+    O `AuditedSearcher.search` embrulha a busca; aqui a busca já foi feita
+    logo acima, no mesmo `try` que trata a falha por grupo. Chamá-lo criaria
+    uma SEGUNDA busca por pergunta, e o §173.17 registra por que duas
+    implementações de "onde está o dado" divergem no primeiro caso de borda.
+
+    O que se usa é o `ledger` dele: a peça que garante a cadeia. A evidência é
+    montada por `retrieval_evidence`, a MESMA função que o MCP usa — assim as
+    duas rotas emitem recibos comparáveis em vez de dois formatos.
+
+    ── O RECIBO É OPCIONAL, E A BUSCA NÃO DEPENDE DELE ────────────────────
+    Um `ReceiptLedger` que falha (disco cheio, permissão, índice de outro
+    dono) não pode derrubar a memória do visitante. A exceção é engolida aqui
+    e o motivo vai para a `prova`, que sobe ao prompt: o modelo passa a saber
+    que aquele grupo não tem recibo, em vez de o sistema fingir que tem.
+    """
+    guardado = _AUDITADO.get((grupo, dono))
+    if guardado is not None:
+        return guardado
+    from winnex_claude_men.middleware import AuditedSearcher   # noqa: PLC0415
+
+    # A CADEIA É POR (GRUPO, CONTA). O índice é do grupo e é COMPARTILHADO:
+    # pendurar o ledger nele faria duas contas escreverem na mesma sequência,
+    # e a cadeia deixaria de significar "as buscas desta conta".
+    raiz = getattr(store, "dir", None)
+    ledger = None
+    if raiz is not None:
+        from winnex_claude_men.aar import ReceiptLedger        # noqa: PLC0415
+
+        ledger = ReceiptLedger(Path(raiz) / "aar" / f"{dono or 'sem-conta'}.jsonl")
+    # `enabled=False` porque o `search` do middleware é que o respeita; aqui o
+    # recibo é emitido explicitamente e o construtor só empresta o ledger.
+    buscador = AuditedSearcher(store, ledger=ledger, session=dono,
+                               enabled=False)
+    _AUDITADO[(grupo, dono)] = buscador
+    return buscador
+
+
+def _dono_da_conta(email: str) -> str:
+    """O digest curto da conta — nunca o e-mail em claro num caminho.
+
+    O grupo já é sha256 e não texto pelo motivo escrito no README do
+    `memoria/`: "o caminho aparece em `ls`, em log e em suporte". Um e-mail num
+    nome de arquivo é dado pessoal num lugar onde ninguém espera.
+    """
+    import hashlib
+
+    return hashlib.sha256(
+        (email or "").strip().lower().encode("utf-8")).hexdigest()[:16]
+
+
+def _recibo(store, grupo: str, pergunta: str, resultado: dict,
+             trechos: int, email: str = "") -> dict:
+    """O recibo de UMA busca de grupo. Devolve o que o painel mostra, não o log.
+
+    O `query` NÃO é gravado: o `AgentAction` guarda o digest e o comprimento.
+    É a mesma decisão do `middleware.py`: "um recibo é auditável, não um
+    keylogger".
+
+    ── DOIS DONOS, DUAS CADEIAS (MEDIDO 2026-12-01) ────────────────────────
+    A primeira versão usava `store.dir`, o diretório do ÍNDICE. Está errado:
+    o índice é por GRUPO e é COMPARTILHADO — `abrir_grupo` e o `_CACHE` de
+    `_abrir` devolvem o mesmo `Store` para o grupo inteiro. As contas que
+    recebem o grupo escrevem então na mesma cadeia, e um recibo da conta A
+    fica na mesma sequência de um recibo da conta B.
+
+    A cadeia do AAR não prova só "a busca foi completa" — ela prova **quem**
+    fez a busca, e é encadeada justamente para que um recibo não possa ser
+    trocado depois. Misturar dois donos numa cadeia apaga as duas
+    propriedades: a sequência deixa de significar "as buscas desta conta" e
+    quem lê o ledger não sabe de quem é a linha.
+
+    Então a cadeia é por (grupo, conta). A conta vai como digest — o mesmo
+    motivo pelo qual o grupo já é sha256 e não texto: o diretório aparece em
+    `ls` e em suporte, e um e-mail num caminho é dado pessoal em claro.
+    """
+    from winnex_claude_men.aar import AgentAction, sha256, retrieval_evidence
+
+    dono = _dono_da_conta(email)
+    buscador = _buscador(grupo, store, dono)
+    escopo = resultado.get("scope") or {}
+    commitment = None
+    if hasattr(store, "commitment"):
+        try:
+            commitment = store.commitment(pergunta, k=trechos)
+        except Exception:                                        # noqa: BLE001
+            commitment = None
+    evidence = retrieval_evidence(escopo, resultado.get("hits") or [],
+                                  commitment)
+    action = AgentAction(
+        agent_id="claude-code",
+        action="memory_search",
+        params={
+            "k": trechos,
+            "prove": True,
+            "redact": False,
+            "query_digest": sha256(pergunta),
+            "query_length": len(pergunta),
+            # O QUE DISTINGUE ESTE RECIBO DOS OUTROS: a rota. Um recibo de
+            # `turno` foi emitido pela pergunta de um visitante; um de `mcp`,
+            # pela sessão do operador. Sem este campo, os dois ficam iguais na
+            # cadeia e a pergunta "o visitante teve busca provada?" não tem
+            # resposta.
+            "rota": "turno",
+            "grupo": grupo,
+        },
+        session="",
+        purpose="the visitor's turn retrieved memory; the receipt says the "
+                "search was complete",
+    )
+    receipt = buscador.ledger.append(
+        action, evidence,
+        {"returned": len(resultado.get("hits") or []),
+         "answered": bool(resultado.get("hits"))})
+    return {
+        "receipt_id": receipt.receipt_id,
+        "seq": receipt.seq,
+        "chain_hash": receipt.chain_hash,
+        "ledger": str(buscador.ledger.path),
+    }
 
 
 def buscar(pergunta: str, email: str, *, trechos: int = TRECHOS,
@@ -266,6 +426,22 @@ def buscar(pergunta: str, email: str, *, trechos: int = TRECHOS,
             "topk_id_overlap": escopo.get("topk_id_overlap"),
             "claim": escopo.get("claim"),
         }
+        # ── O RECIBO DA BUSCA QUE O VISITANTE RECEBE (2026-12-01) ────────
+        #
+        # O AAR existia e cobria só a sessão do operador. A busca do TURNO —
+        # a que responde ao visitante — não deixava recibo nenhum, então
+        # "esta resposta veio de uma busca completa?" não tinha registro.
+        #
+        # Emitir aqui, e não no `gateway`, mantém a regra do §120.10: quem
+        # sabe o que foi buscado é esta função; o gateway só repassa.
+        try:
+            prova[grupo]["recibo"] = _recibo(store, grupo, pergunta,
+                                             resultado, trechos, email)
+        except Exception as exc:                                 # noqa: BLE001
+            # SEM RECIBO NÃO É SEM BUSCA. A memória continua entregue; o que
+            # se perde é a prova de que ela foi completa, e isso tem de
+            # aparecer — no painel e no prompt — em vez de sumir.
+            prova[grupo]["recibo_erro"] = f"{type(exc).__name__}: {str(exc)[:120]}"
         for hit in resultado.get("hits") or []:
             cosine = float(hit.get("cosine") or 0.0)
             if cosine < piso:
@@ -408,6 +584,36 @@ def bloco(pergunta: str, email: str, *, trechos: int = TRECHOS,
         linhas.append(
             "Atenção: a busca na memória falhou em pelo menos um conjunto. "
             "O que está acima pode não cobrir o material disponível.")
+        linhas.append("")
+
+    # ── A BUSCA FOI COMPLETA? O RECIBO DIZ (2026-12-01) ─────────────────
+    #
+    # O `topk_proven` acima responde "o top-K devolvido É o top-K global". O
+    # recibo responde uma pergunta diferente e complementar: "esta busca foi
+    # registrada, e é auditável depois?" — é o que o AAR assina, com a cadeia
+    # de hash que impede trocar o resultado após o fato.
+    #
+    # A frase vai ao modelo porque ela É O PRODUTO: um chat "com respaldo"
+    # que não sabe dizer se a busca foi completa está pedindo confiança, não
+    # entregando prova. E a ausência dela também vai — um grupo sem recibo é
+    # uma informação, não um silêncio.
+    _recibos = [v.get("recibo") for v in (resultado.get("prova") or {}).values()
+                if isinstance(v, dict) and v.get("recibo")]
+    _sem_recibo = [g for g, v in (resultado.get("prova") or {}).items()
+                   if isinstance(v, dict) and v.get("recibo_erro")]
+    if _recibos:
+        _ultimo = _recibos[0]
+        linhas.append(
+            f"A busca que trouxe estes trechos foi registrada e é auditável "
+            f"(recibo {_ultimo.get('receipt_id')}, cadeia "
+            f"{str(_ultimo.get('chain_hash') or '')[:16]}…).")
+        linhas.append("")
+    if _sem_recibo:
+        linhas.append(
+            "Atenção: a busca não pôde ser registrada em "
+            + ", ".join(_sem_recibo)
+            + " — o material acima existe, mas não há prova de que a busca "
+              "foi completa.")
         linhas.append("")
 
     for t in resultado["trechos"]:

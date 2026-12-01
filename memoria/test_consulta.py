@@ -30,6 +30,7 @@ BSL 1.1 | pay@winnex.ai
 """
 from __future__ import annotations
 
+import json
 import sys
 import tempfile
 import unittest
@@ -231,3 +232,90 @@ class TestAPaginaAtravessa(Base):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class TestARANoTurno(Base):
+    """O recibo da busca que o VISITANTE recebe.
+
+    ── O DEFEITO QUE ESTA CLASSE EXISTE PARA NÃO VOLTAR (medido 2026-12-01) ──
+        AuditedSearcher em memoria/consulta.py       0 ocorrências
+        recibos AAR emitidos pelo turno do visitante 0
+        recibos AAR emitidos pela sessão do operador 207
+
+    O AAR provava que a busca do AGENTE DE CÓDIGO foi completa. A busca que o
+    produto entrega — a do turno — não deixava recibo nenhum, então "esta
+    resposta veio de uma busca completa?" não tinha registro.
+
+    O teste tem de falhar se a linha voltar a ser `store.search` direto. Por
+    isso ele olha o EFEITO (o arquivo de recibos cresce) e não a chamada: uma
+    asserção sobre `store.search` passaria com o `AuditedSearcher` presente e
+    não usado.
+    """
+
+    def _recibos(self, grupo: str, email: str = "maria@cliente.com") -> Path:
+        """A cadeia POR CONTA. O índice é do grupo; a prova de QUEM buscou não.
+
+        Um ledger por grupo colocaria duas contas na mesma sequência — e a
+        cadeia deixaria de significar "as buscas desta conta". O nome é o
+        digest do e-mail, nunca o e-mail: caminho aparece em `ls` e em log.
+        """
+        import hashlib
+
+        dono = hashlib.sha256(email.strip().lower().encode()).hexdigest()[:16]
+        return registro.dir_do_grupo(grupo) / "aar" / f"{dono}.jsonl"
+
+    def test_a_busca_do_turno_emite_recibo(self) -> None:
+        self.subir("g", "contrato.md", CONTRATO, ["maria@cliente.com"])
+        caminho = self._recibos("g")
+        self.assertFalse(caminho.exists(), "recibo emitido antes de qualquer busca")
+
+        consulta.buscar("prazo de entrega", "maria@cliente.com")
+
+        self.assertTrue(caminho.exists(), "a busca do turno não deixou recibo")
+        linhas = [l for l in caminho.read_text(encoding="utf-8").splitlines() if l.strip()]
+        self.assertEqual(len(linhas), 1)
+        rec = json.loads(linhas[0])
+        self.assertEqual(rec["action"]["params"]["rota"], "turno",
+                         "o recibo não distingue a rota do MCP da rota do turno")
+        self.assertEqual(rec["action"]["params"]["grupo"], "g")
+        self.assertEqual(rec["evidence"]["engine"], "madhava")
+
+    def test_a_cadeia_verifica_e_cresce_encadeada(self) -> None:
+        self.subir("g", "contrato.md", CONTRATO, ["maria@cliente.com"])
+        consulta.buscar("prazo", "maria@cliente.com")
+        consulta.buscar("multa", "maria@cliente.com")
+
+        from winnex_claude_men.aar import ReceiptLedger
+
+        v = ReceiptLedger(self._recibos("g")).verify()
+        self.assertTrue(v["ok"], f"a cadeia não fecha: {v.get('problems')}")
+        self.assertEqual(v["receipts"], 2)
+        recs = [json.loads(l) for l in
+                self._recibos("g").read_text(encoding="utf-8").splitlines() if l.strip()]
+        self.assertEqual(recs[1]["prev_hash"], recs[0]["chain_hash"],
+                         "o segundo recibo não aponta para o primeiro")
+
+    def test_o_bloco_diz_que_a_busca_foi_registrada(self) -> None:
+        self.subir("g", "contrato.md", CONTRATO, ["maria@cliente.com"])
+        texto, meta = consulta.bloco("prazo de entrega", "maria@cliente.com",
+                                     piso=0.0)
+        self.assertIn("registrada e é auditável", texto,
+                      "o modelo não sabe que a busca foi registrada")
+        rec = meta["prova"]["g"]["recibo"]
+        self.assertIn(rec["receipt_id"], texto,
+                      "o bloco não cita o recibo que ele mesmo produziu")
+
+    def test_a_query_nao_e_gravada(self) -> None:
+        # Um recibo é auditável, não um keylogger: o texto que a pessoa
+        # digitou não pode aparecer no ledger.
+        segredo = "o comprador e a Maria Silva do CPF 123"
+        self.subir("g", "contrato.md", CONTRATO, ["maria@cliente.com"])
+        consulta.buscar(segredo, "maria@cliente.com")
+        bruto = self._recibos("g").read_text(encoding="utf-8")
+        self.assertNotIn("Maria Silva", bruto)
+        self.assertNotIn("123", bruto.split('"query_length"')[1].split(",")[0],
+                         "o comprimento vazou antes do digest")
+        rec = json.loads(bruto.splitlines()[0])
+        self.assertEqual(rec["action"]["params"]["query_length"], len(segredo))
+        self.assertNotIn("query", rec["action"]["params"],
+                         "o texto da pergunta foi gravado no recibo")
