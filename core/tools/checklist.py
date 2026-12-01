@@ -1457,8 +1457,282 @@ def main():
         if failures:
             print(f"{len(failures)} verificacao(oes) obrigatoria(s) falhando")
         else:
-            print("tudo funcionando" + (f" ({len(degraded)} aviso(s))" if degraded else ""))
+            # ── "TUDO FUNCIONANDO" NÃO PODE SER UMA FRASE SEM SUJEITO ────
+            #
+            # MEDIDO 2026-12-01: o OCR passou meses fora do build com as 14
+            # verificações verdes e esta linha dizendo "tudo funcionando". Um
+            # aviso contado e não nomeado é indistinguível de nenhum aviso na
+            # hora em que alguém lê.
+            if degraded:
+                print(f"nada obrigatorio falhando; {len(degraded)} aviso(s):")
+                for r in degraded:
+                    print(f"    AVISO  {r['check']}: {r['detail']}")
+            else:
+                print("tudo funcionando")
     return 0 if not failures else 1
+
+
+# =========================================================================
+# OS 14 MÓDULOS — cada um responde "estou inteiro?", e o que degradou
+# =========================================================================
+#
+# ── POR QUE UMA SEGUNDA CAMADA, E NÃO MAIS `@check` ────────────────────────
+#
+# Os 14 checks acima respondem sobre SERVIÇOS e CONTRATOS: a porta está
+# aberta, o binário tem a versão do código, o modelo existe no disco. Eles
+# dizem "a stack responde". Não dizem "o motor tem visão" — e um módulo pode
+# estar ausente do build com todos os 14 verdes.
+#
+# MEDIDO 2026-12-01, e foi assim que este arquivo foi escrito:
+#     grep -c ocr_nativo CMakeLists.txt          -> 0   (antes do §177.52)
+#     nm libsg_core.a | grep ocr_nativo          -> 0
+# e nenhuma das 14 verificações acusava nada.
+#
+# ── O QUE É "DEGRADAÇÃO" AQUI, E O QUE É "FALHA" ──────────────────────────
+#
+# A distinção é a do §108, e ela vale a pena ser dita porque o pedido é que
+# cada ação IDENTIFIQUE uma degradação:
+#
+#     ESTADO      SIGNIFICADO                            O QUE O USUÁRIO PERDE
+#     inteiro     o módulo compila, tem teste, responde  nada
+#     degradado   compila e responde, mas um elo seu      uma capacidade —
+#                 está desligado (OCR sem página, ASR      e o produto continua
+#                 com 1/9 palavras, AAR sem o turno)      servindo o resto
+#     ausente     não está no build, ou não tem teste     a capacidade, e o
+#                                                          sistema não sabe
+#
+# Um módulo AUSENTE não é falha obrigatória: o produto funciona sem TTS. O que
+# NÃO pode é ele estar ausente e o sistema reportar "tudo funcionando" — que é
+# exatamente o que acontecia, e por isso a linha final deste arquivo passou a
+# listar o que está degradado pelo NOME, não só a contagem.
+#
+# ── A FORMA DE CADA ENTRADA ───────────────────────────────────────────────
+#
+#   nome      o módulo, como o TREE o chama
+#   fonte     o arquivo que prova que ele existe no build
+#   teste     o arquivo de teste que prova que ele foi exercitado
+#   capacidade  o que o usuário perde quando ele degrada
+#   sonda     um callable que devolve (ok, detalhe); None = só estática
+#
+# A sonda é OPCIONAL de propósito: nem todo módulo tem uma verificação viva
+# barata, e inventar uma seria pior que declarar que ela não existe. O que a
+# entrada sempre tem é a prova estática — fonte no CMake e teste no CMake —,
+# porque essas duas são as que ficaram falsas em 01/12 sem ninguém ver.
+
+MODULOS = [
+    # nome              fonte                    teste
+    ("visao",           "src/ocr_nativo.cpp",     "tests/test_ocr_ops.cpp",
+     "ler uma página escaneada: sem ela, o PDF sem camada de texto entra vazio"),
+    ("embeddings",      "src/forward.cpp",        "tests/test_embedding.cpp",
+     "vetorizar: sem ele, o Madhava não ranqueia e o corpus não entra no prompt"),
+    ("audio_entrada",   "src/asr.cpp",            "tests/test_audio.cpp",
+     "transcrever voz: sem ele, o microfone do demo não produz texto"),
+    ("audio_saida",     "src/audio_encoder.cpp",  "tests/test_audio.cpp",
+     "sintetizar voz: sem ele, o botão 'ouvir' não fala"),
+    ("atencao",         "src/forward_gpu.cpp",    "tests/test_gpu_paridade.cpp",
+     "decodificar com a GPU: sem ele o forward cai na CPU, ~8x mais lento"),
+    ("bpe",             "src/bpe.cpp",            "tests/test_bpe_merge.cpp",
+     "tokenizar: sem ele não há prompt nem resposta"),
+    ("gguf",            "src/gguf.cpp",           "tests/test_gguf.cpp",
+     "ler pesos em GGUF: sem ele, só safetensors carrega"),
+    ("onnx",            "src/onnx.cpp",           "tests/test_onnx.cpp",
+     "executar o grafo ONNX: é o que faz o OCR e o ASR rodarem sem llama.cpp"),
+    ("wnxf",            "src/wnxf.cpp",           "tests/test_wnxf.cpp",
+     "o formato próprio de checkpoint: 2,6x mais lento, fora da produção"),
+    ("cache_sessao",    "src/serve.cpp",          "tests/test_cache_sessao.cpp",
+     "reaproveitar o prefixo entre turnos: sem ele, cada volta repaga o prefill"),
+    ("kv_residente",    "src/serve.cpp",          "tests/test_kv_residente.cpp",
+     "manter o KV na GPU entre turnos: sem ele, ~5 GB de host por turno"),
+    ("madhava",         "src/busca.cpp",         "tests/test_busca.cpp",
+     "buscar com prova: sem ele a busca é por nome, e a citação por corpo cai"),
+    ("agente",          "src/tools.cpp",          "tests/test_tools.cpp",
+     "executar ferramenta: sem ele, o modelo responde de cabeça"),
+    ("worm",            "src/worm.cpp",           "tests/test_worm.cpp",
+     "auditar o turno: sem ele, 'o que o agente fez' não tem registro"),
+]
+
+#: Onde o `check` procura. O CMake lista as fontes; o diretório de fontes diz
+#: qual delas EXISTE. As duas coisas juntas são a prova — uma sozinha mente:
+#: um arquivo no disco que não está no build não roda, e uma linha no build
+#: para um arquivo que não existe não compila.
+#: `ROOT` é a pasta `core/` (dois níveis acima deste arquivo). A árvore é a
+#: pasta acima dela — e é dela que `sg-core/` pende.
+ARVORE = os.path.dirname(ROOT)
+SG_CORE = os.path.join(ARVORE, "sg-core")
+CORE = ROOT
+
+
+def _ler(caminho):
+    try:
+        with open(caminho, encoding="utf-8", errors="replace") as fh:
+            return fh.read()
+    except OSError:
+        return ""
+
+
+def _estado_do_modulo(nome, fonte, teste):
+    """inteiro / degradado / ausente / sem-teste, com o motivo em uma frase."""
+    # Onde procurar: sg-core para o motor, core para o agente e a busca.
+    for raiz, cmake in ((SG_CORE, os.path.join(SG_CORE, "CMakeLists.txt")),
+                        (CORE, os.path.join(CORE, "CMakeLists.txt"))):
+        if os.path.isfile(os.path.join(raiz, fonte)):
+            build = _ler(cmake)
+            # A FONTE TAMBÉM PODE TER O PREFIXO OMITIDO. O CMakeLists do
+            # `core` usa `tests/test_busca.cpp` e o alvo avulso usa
+            # `src/anexos_cli.cpp`; o do `sg-core` lista `src/gguf.cpp`. Um
+            # `fonte in build` cru funciona em um e falha no outro.
+            _sem_prefixo = fonte.replace("src/", "")
+            no_build = (fonte in build) or (_sem_prefixo in build)
+            tem_teste = os.path.isfile(os.path.join(raiz, teste))
+            # O TESTE PODE ENTRAR DE TRÊS FORMAS, e o check tem de conhecer as
+            # três ou acusa cobertura que existe:
+            #
+            #   1. `add_test(NAME x COMMAND test_bpe_merge)`  -> o caminho do
+            #      arquivo aparece no CMake
+            #   2. `foreach(_suite anexo busca documento)`    -> só o NOME da
+            #      suíte aparece, sem `test_` e sem `.cpp`
+            #   3. `add_executable(test_x tests/test_x.cpp)`  -> o caminho
+            #
+            # MEDIDO 2026-12-01 (o próprio teste deste check pegou): um
+            # `teste in build` cru reprovava `bpe` e `madhava`, que ESTÃO
+            # registrados nas formas 1 e 2. Um verificador que acusa cobertura
+            # falsa é pior que um que não olha: ele ensina a ignorá-lo.
+            _caminho = teste.replace("tests/", "")
+            _suíte = _nome_base = _caminho.replace("test_", "").replace(".cpp", "")
+            teste_no_build = (
+                teste in build
+                or _caminho in build
+                or f" {_suíte} " in build
+                or f" {_suíte}\n" in build
+                or f" {_suíte})" in build
+            )
+            if not no_build:
+                return ("ausente",
+                        f"{fonte} existe em disco e NAO esta no CMakeLists — "
+                        f"nao roda, e nada acusa")
+            if not tem_teste:
+                return ("sem-teste",
+                        f"{fonte} compila e nao tem teste ({teste} ausente): "
+                        f"quebrar nele nao aparece em suite")
+            if not teste_no_build:
+                return ("sem-teste",
+                        f"{teste} existe e nao esta registrado no CMakeLists — "
+                        f"nunca roda em ctest")
+            return ("inteiro", f"{fonte} no build, {teste} registrado")
+    return ("ausente", f"{fonte} nao existe — a capacidade nao esta na arvore")
+
+
+@check("modulos.14", required=False)
+def modulos_14():
+    """Os 14 módulos: cada um inteiro, degradado ou ausente — e o nome dito.
+
+    REQUERIDO=FALSE PORQUE DEGRADAR NÃO É FALHAR. O produto serve sem TTS e sem
+    visão; o que ele não pode é servir E DIZER QUE ESTÁ COMPLETO. Por isso este
+    check nunca derruba a stack e sempre nomeia o que está fora.
+
+    Ele falha (como aviso) quando a fração de módulos inteiros CAI em relação à
+    linha de base escrita aqui — que é o que "degradou" quer dizer. Contar sem
+    comparar não identifica degradação: 10 de 14 é bom ou ruim dependendo de
+    quantos eram ontem.
+    """
+    #: A linha de base, medida em 2026-12-01. Um número escrito à mão mede
+    #: diligência; um número medido mede estado. Este é medido, e o teste
+    #: `test_checklist.py` o compara com a árvore real.
+    BASE_INTEIROS = 12
+
+    linhas, inteiros, degradados, ausentes = [], 0, [], []
+    for nome, fonte, teste, perda in MODULOS:
+        estado, detalhe = _estado_do_modulo(nome, fonte, teste)
+        if estado == "inteiro":
+            inteiros += 1
+        elif estado in ("degradado", "sem-teste"):
+            degradados.append(f"{nome} ({estado}: {perda})")
+        else:
+            ausentes.append(f"{nome} ({perda})")
+        linhas.append(f"{nome}={estado}")
+
+    total = len(MODULOS)
+    resumo = ", ".join(linhas)
+    if inteiros < BASE_INTEIROS:
+        return (False,
+                f"{inteiros}/{total} modulos inteiros (base {BASE_INTEIROS}) — "
+                f"DEGRADOU. {resumo}"
+                + (f" | sem teste: {'; '.join(degradados)}" if degradados else "")
+                + (f" | ausente: {'; '.join(ausentes)}" if ausentes else ""))
+    if degradados or ausentes:
+        return (True,
+                f"{inteiros}/{total} modulos inteiros. Declarado: "
+                + (f"sem teste: {'; '.join(degradados)}. " if degradados else "")
+                + (f"ausente: {'; '.join(ausentes)}." if ausentes else ""))
+    return (True, f"{inteiros}/{total} modulos inteiros: {resumo}")
+
+
+@check("gargalos.conhecidos", required=False)
+def gargalos_conhecidos():
+    """Os gargalos medidos, cada um com o número que o define HOJE.
+
+    Os números deste check vieram de `analises/O_QUE_ESTA_LIGADO_E_O_QUE_NAO_ESTA_20261201.md`
+    e são medidos contra os 809 turnos reais em
+    `~/.local/state/winnex-chat/admin/turnos.jsonl`. Não são meta: são o
+    lugar de onde se veio, para que a próxima medição possa dizer "caiu".
+
+    O que este check adiciona ao `modulos.14`: aquele diz se a PEÇA está no
+    build, este diz se a peça está NO CAMINHO. O `lido`, medido em 01/12, era
+    `false` em todo anexo com o módulo `worm` inteiro e testado — a peça
+    existia, o elo é que estava solto.
+    """
+    linhas, degradados = [], []
+
+    # 1. O turno deixa rastro? (era 0% em 01/12, com a trilha existindo)
+    trilha = os.path.expanduser("~/.winnex-agent/worm")
+    achou = False
+    for raiz, _, arquivos in os.walk(trilha):
+        if "records.jsonl" in arquivos:
+            achou = True
+            break
+    if not achou:
+        degradados.append("worm: nenhum records.jsonl em ~/.winnex-agent/worm — "
+                          "nenhum turno deixou rastro")
+    linhas.append(f"worm={'com trilha' if achou else 'sem trilha'}")
+
+    # 2. A memória do turno emite recibo? (era 0 em 01/12)
+    #
+    # A SONDA É NA FONTE, E NÃO NO DISCO. A primeira versão contava arquivos em
+    # `~/.winnex-memoria`, e isso mede uma instalação, não o código: numa
+    # máquina sem documento nenhum a contagem é 0 com o código correto, e o
+    # check acusaria degradação que não existe. O que se mede é "a chamada que
+    # emite o recibo está no caminho do turno" — e ela está no fonte.
+    fonte_consulta = _ler(os.path.join(ARVORE, "memoria", "consulta.py"))
+    emite = ('_recibo(' in fonte_consulta
+             and 'prova[grupo]["recibo"]' in fonte_consulta)
+    if not emite:
+        degradados.append("aar: a memoria do TURNO nao emite recibo "
+                          "(consulta.py nao chama _recibo)")
+    linhas.append(f"aar={'emite' if emite else 'nao emite'} por turno")
+
+    # 3. O OCR compilado no motor vivo? (era ausente do build antes do §177.52)
+    # `run` devolve (codigo, stdout, stderr) — o primeiro elemento é o código.
+    # `run` usa `shell=True`: passa-se UMA string, não uma lista. Com a lista,
+    # o `subprocess` a transforma em `"['bash', '-lc', ...]"` e o shell procura
+    # um programa com esse nome — devolve 0 com saída vazia, que foi lido como
+    # "nenhum símbolo" e acusou o OCR como ausente com ele no binário.
+    _codigo, saida, _erro = run(
+        "nm -C " + os.path.join(SG_CORE, "build", "sg-core")
+        + " 2>/dev/null | grep -c ocr_nativo", timeout=60)
+    n = (saida or "0").strip()
+    try:
+        n_int = int(n)
+    except ValueError:
+        n_int = 0
+    if n_int == 0:
+        degradados.append("visao: 0 simbolos de ocr_nativo no binario — "
+                          "o OCR nao esta no motor instalado")
+    linhas.append(f"visao={n_int} simbolo(s)")
+
+    if degradados:
+        return (True, "gargalos declarados: " + " | ".join(degradados))
+    return (True, "sem gargalo medido: " + ", ".join(linhas))
+
 
 
 if __name__ == "__main__":

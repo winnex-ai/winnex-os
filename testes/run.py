@@ -621,6 +621,35 @@ def suite_ausente(nome, caminho):
 MEMORIA_PY = os.path.expanduser("~/.venvs/winnex-men/bin/python")
 
 
+
+# -------------------------------------------------------------------------
+# 1e. O checklist — o verificador tem de ser verificável
+# -------------------------------------------------------------------------
+#
+# MEDIDO 2026-12-01: `core/tools/checklist.py` tinha 14 verificações, todas
+# verdes, e nenhuma sabia o que é um módulo. O OCR passou meses fora do build
+# com as 14 passando e a linha final dizendo "tudo funcionando".
+#
+# O que este caso cobre é a camada que ficou sem prova: `_estado_do_modulo`
+# (quem decide inteiro/degradado/ausente) e a tabela `MODULOS`. Se ela voltar a
+# aceitar o `teste in build` cru, o check reprova `bpe` e `madhava`, que ESTÃO
+# registrados por laço — e um verificador que acusa cobertura falsa ensina a
+# ser ignorado.
+def suite_checklist():
+    teste = os.path.join(RAIZ, "core", "tests", "test_checklist.py")
+    if not os.path.isfile(teste):
+        return {"suite": "checklist.unittest", "ok": False,
+                "detail": "test_checklist.py ausente"}
+    code, out, err, dur = rodar(f"{sys.executable} {teste}", timeout=120)
+    m = re.search(r"Ran (\d+) tests?", err + out)
+    casos = int(m.group(1)) if m else 0
+    ok = code == 0 and casos >= 10
+    return {"suite": "checklist.unittest", "ok": ok,
+            "detail": (f"{casos} casos, exit {code}" if ok else
+                       f"exit {code} com {casos} casos: {(err or out)[-200:]}"),
+            "segundos": round(dur, 1)}
+
+
 # -------------------------------------------------------------------------
 # 1d. men-nano — as funções puras de `sources.py`
 # -------------------------------------------------------------------------
@@ -795,6 +824,7 @@ def main():
                   suite_auditoria(), suite_conversas(), suite_turnos(),
                   suite_colapso(), suite_arraste(), suite_anexo_workspace(),
                   suite_vetores_chunks(),
+                  suite_checklist(),
                   suite_men_nano(), suite_men(), suite_demo()]
 
     if lento:
