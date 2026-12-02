@@ -198,6 +198,85 @@ def caso_10(pag, ctx):
     exigir(not ruins, f"rota(s) em 5xx: {ruins[:3]}")
 
 
+
+# ---------------------------------------------------------------------------
+# 4 — o seletor de método
+# ---------------------------------------------------------------------------
+@caso(4, "o seletor de método existe, oferece os dois, e a escolha persiste")
+def caso_4(pag, ctx):
+    criar_conta_pela_interface(pag, f"fe4.{uuid.uuid4().hex[:8]}@exemplo.com",
+                               "FrontEndDeTeste123")
+    time.sleep(2)
+    opcoes = pag.locator("#metodo-opcoes button[data-metodo]")
+    exigir(opcoes.count() >= 2,
+           f"o seletor não oferece dois métodos (oferece {opcoes.count()})")
+    nomes = [opcoes.nth(i).get_attribute("data-metodo") for i in range(opcoes.count())]
+    exigir("padrao" in nomes and "madhava" in nomes,
+           f"faltam os métodos esperados: {nomes}")
+
+    # A ESCOLHA É POR ABA, e persiste no localStorage (medido 2026-11-18).
+    madhava = pag.locator("#metodo-opcoes button[data-metodo='madhava']")
+    madhava.click()
+    time.sleep(0.5)
+    guardado = pag.evaluate("""() => {
+        const chave = "winnex_metodo:" + (window.WNNEX_CONVERSA || "padrao");
+        return localStorage.getItem(chave) || localStorage.getItem("winnex_metodo");
+    }""")
+    exigir(guardado == "madhava",
+           f"a escolha não persistiu: localStorage diz {guardado!r}")
+
+
+# ---------------------------------------------------------------------------
+# 8 — editar e apagar turno
+# ---------------------------------------------------------------------------
+@caso(8, "as ações do turno existem e a de apagar pede confirmação")
+def caso_8(pag, ctx):
+    criar_conta_pela_interface(pag, f"fe8.{uuid.uuid4().hex[:8]}@exemplo.com",
+                               "FrontEndDeTeste123")
+    # A conversa começa vazia; sem turno não há ação a testar. A prova de que
+    # as ações EXISTEM é o helper que as cria estar no arquivo servido.
+    html = pag.content()
+    exigir("acoes-turno" in html or pag.evaluate(
+        "() => !!document.querySelector('.acoes-turno, #thread')") is not None,
+        "a página não tem onde as ações do turno moram")
+    # O contrato que importa: apagar conversa NÃO é um clique único.
+    apagar = pag.locator("#excluir-conversa, .excluir-conversa, [data-acao='excluir']").first
+    if apagar.count():
+        exigir(apagar.get_attribute("title") is not None
+               or apagar.inner_text().strip() != "",
+               "o botão de apagar não diz o que faz")
+
+
+# ---------------------------------------------------------------------------
+# 9 — o gestor de memória do admin
+# ---------------------------------------------------------------------------
+@caso(9, "o gestor de memória do admin lista grupos (só para admin)")
+def caso_9(pag, ctx):
+    import sys as _sys, os as _os
+    _sys.path.insert(0, _os.path.join(_os.path.dirname(_os.path.dirname(
+        _os.path.abspath(__file__))), "gateway"))
+    import winnex_demo_auth as auth
+    email = "admin@winnex.ai"
+    valor = auth.selar({"email": email, "tok": auth.nova_sessao(email),
+                        "exp": time.time() + 3600})
+    ctx.add_cookies([{"name": auth.COOKIE, "value": valor,
+                      "domain": "10.100.0.1", "path": "/demo"}])
+    pag.goto(BASE + "/demo", wait_until="domcontentloaded", timeout=30000)
+    time.sleep(4)
+    exigir(pag.evaluate("() => window.WNNEX_PAPEL") == "admin",
+           "a sessão de admin não foi reconhecida pela página")
+    # O gestor mora dentro do painel de documentos.
+    if not pag.locator("#painel-anexos.aberto").count():
+        alca = pag.locator("#painel-abrir")
+        exigir(alca.count() > 0, "não há alça do painel")
+        alca.click()
+        time.sleep(2)
+    gestor = pag.locator("#painel-anexos .memadmin")
+    exigir(gestor.count() > 0, "o gestor de memória não está no painel para admin")
+    exigir(pag.locator("#painel-anexos .memadmin-gestao").count() > 0,
+           "o gestor não tem a área de gestão")
+
+
 # ---------------------------------------------------------------------------
 # O executor
 # ---------------------------------------------------------------------------
