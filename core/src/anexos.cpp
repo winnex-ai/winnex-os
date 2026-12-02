@@ -2062,7 +2062,25 @@ std::string RegistroAnexos::bloco_para_prompt_dos_trechos(
     // único, onde a sequência carrega sentido; entre trechos de assuntos
     // diferentes, a ordem é a da pergunta.
     std::string bloco;
-    bloco += "\n\n# Trechos dos anexos que respondem à pergunta\n\n";
+    // ── A FONTE VAI NO CABEÇALHO (2026-12-02) ────────────────────────────
+    //
+    // Era `# Trechos dos anexos que respondem à pergunta`, sempre — e o
+    // modelo copiava a palavra. MEDIDO no demo público: "qual seu
+    // conhecimento", sem nenhum anexo do visitante, foi respondida com
+    // *"Com base nos trechos dos anexos fornecidos…"* sobre Goiás, que veio
+    // do CORPUS.
+    //
+    // Um chat "com respaldo" que nomeia a fonte errada é pior que um que não
+    // nomeia: ensina o visitante a não conferir. `eh_corpus` já existia e
+    // decide o resto desta função; faltava chegar ao cabeçalho.
+    if (eh_corpus) {
+        bloco += "\n\n# Trechos da BASE PÚBLICA (corpus) que respondem à pergunta\n\n";
+        bloco += "Estes trechos vêm de `core/corpus.wnxc`, a base pública deste "
+                 "demo. NÃO são anexos do visitante. Ao citá-los, diga que "
+                 "vieram da base, não de um anexo.\n\n";
+    } else {
+        bloco += "\n\n# Trechos dos anexos que respondem à pergunta\n\n";
+    }
     // ── O BLOCO DIZ QUE O CONTEÚDO JÁ ESTÁ AQUI ─────────────────────────
     //
     // MEDIDO 2026-11-26: o prompt levava os trechos e o modelo respondia
@@ -2159,7 +2177,24 @@ std::string RegistroAnexos::bloco_para_prompt_dos_trechos(
             k < paginas.size() ? paginas[k] : 0u;
         const std::string rotulo =
             pagina > 0 ? nome + ", pagina " + std::to_string(pagina) : nome;
-        std::string pedaco = "## " + rotulo + " (trecho)\n" + textos[k] + "\n\n";
+        // ── O CORPUS NÃO É ANEXO, E O RÓTULO DIZIA QUE ERA (2026-12-02) ──
+        //
+        // MEDIDO no demo público: a pergunta "qual seu conhecimento" foi
+        // respondida com "Com base nos trechos dos ANEXOS fornecidos, posso
+        // resumir o conhecimento sobre Goiás e seus rios". O visitante não
+        // anexou nada — o texto veio do CORPUS (`core/corpus.wnxc`, 552
+        // trechos da Wikipédia de Goiás, injetado em todo turno).
+        //
+        // O modelo não errou: o bloco entrega `## Goiás.txt (trecho)` sem
+        // dizer de onde vem, e `anexo` é a palavra que o resto do prompt usa.
+        // Um modelo que cita a fonte errada é pior que um que não cita —
+        // ele ensina o visitante a não conferir.
+        //
+        // `eh_corpus` já existia e decidia o `nome_do_documento`; faltava
+        // chegar ao rótulo.
+        const char* origem = eh_corpus ? "corpus" : "anexo";
+        std::string pedaco = std::string("## ") + rotulo + " (" + origem +
+                             ")\n" + textos[k] + "\n\n";
         if (incluidos >= static_cast<int>(kMaxTrechos)) break;
         if (usado + pedaco.size() > orcamento_chars && incluidos > 0) break;
         bloco += pedaco;

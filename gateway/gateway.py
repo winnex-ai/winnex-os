@@ -3369,12 +3369,33 @@ async def demo_admin_memoria_do_arquivo(request: Request):
     relativo = str(corpo.get("caminho") or "").strip()
     grupo = str(corpo.get("grupo") or "").strip()
     para = [str(x).strip().lower() for x in (corpo.get("para") or []) if str(x).strip()]
+    # ── A ORIGEM DO ARQUIVO: EXPLORADOR OU ANEXO (2026-12-02) ───────────
+    #
+    # O pedido do dono da árvore: *"os arquivos que estão em explorar devem
+    # poder ser inseridos e removidos da memória permanente, assim como os
+    # arquivos em anexo"*.
+    #
+    # As duas origens têm raízes DIFERENTES — o explorador da conta e o
+    # diretório de uploads — e a mesma ingestão. Uma rota nova para o anexo
+    # duplicaria o `_memoria_cli` e o `create_task`, que é a segunda
+    # implementação que o §32 proíbe.
+    #
+    # A RAIZ É ESCOLHIDA AQUI, e a checagem de contenção continua sendo a
+    # mesma função. `origem` não é um caminho vindo do cliente: é um dos dois
+    # nomes, e qualquer outro valor é recusado.
+    origem = str(corpo.get("origem") or "explorador").strip().lower()
+    if origem == "explorador":
+        raiz = _raiz_do_explorador(request)
+    elif origem == "anexos":
+        raiz = WINNEX_ANEXOS_DIR
+    else:
+        raise HTTPException(status_code=400,
+                            detail=f"origem deve ser 'explorador' ou 'anexos', nao {origem!r}")
     if not relativo:
         raise HTTPException(status_code=400, detail="Falta o caminho")
     if not grupo:
         raise HTTPException(status_code=400, detail="Falta o grupo")
 
-    raiz = _raiz_do_explorador(request)
     alvo = _dentro_da_raiz_de(raiz, relativo)
     if alvo is None or not alvo.is_file():
         raise HTTPException(status_code=404, detail="Arquivo não encontrado")
@@ -6360,6 +6381,69 @@ STREAM_JS = r"""
         topo.appendChild(nome);
         topo.appendChild(tipo);
         card.appendChild(topo);
+
+        // ── GUARDAR O ANEXO NA MEMÓRIA PERMANENTE (2026-12-02) ───────────
+        //
+        // Pedido do dono da árvore: *"os arquivos que estão em explorar devem
+        // poder ser inseridos e removidos da memória permanente, assim como os
+        // arquivos em anexo"*.
+        //
+        // O explorador já tinha o caminho (`/demo/admin/memoria/do-arquivo`
+        // com `origem: "explorador"`); o ANEXO não tinha botão nenhum. O
+        // arquivo já está no disco do servidor, com sha256 e registro — mandá-lo
+        // de volta pelo navegador para gravar os mesmos bytes seria o mesmo
+        // trabalho três vezes, e é o motivo pelo qual a rota é de caminho.
+        //
+        // SÓ ADMIN: a rota responde 404 para conta comum, e o §"um botão que
+        // sempre falha é pior que um botão ausente" vale aqui.
+        if (window.WNNEX_PAPEL === "admin" && a.caminho) {
+          var guardar = document.createElement("button");
+          guardar.type = "button";
+          guardar.className = "anexo-memoria";
+          guardar.textContent = "guardar na memória";
+          guardar.title = "vetoriza este documento no grupo escolhido no "
+                        + "gestor de memória";
+          guardar.onclick = async function () {
+            // O GRUPO VEM DO DOM, NÃO DE UMA FUNÇÃO DE OUTRO ESCOPO.
+            //
+            // `blocoDoCartao()` já existe e faz esta leitura, mas mora num
+            // IIFE IRMÃO (o do gestor de memória) e não é alcançável daqui —
+            // medido: `pintarAnexos` está no IIFE de profundidade 3 e
+            // `blocoDoCartao` no de profundidade 4. Chamá-la por nome
+            // lançaria `ReferenceError` e o guarda `typeof` o transformaria
+            // num "escolha um grupo" que nunca se resolve.
+            //
+            // O DOM é global e é a MESMA fonte que `blocoDoCartao` lê: o
+            // `dataset.grupo` que o gestor grava. Uma leitura, dois leitores.
+            var blocoMem = document.querySelector("#painel-anexos .memadmin");
+            var grupo = (blocoMem && blocoMem.dataset) ? (blocoMem.dataset.grupo || "") : "";
+            if (!grupo) {
+              if (window.WNNEX_AVISO) window.WNNEX_AVISO(
+                "escolha um grupo no gestor de memória antes de guardar");
+              return;
+            }
+            guardar.disabled = true;
+            guardar.textContent = "enviando…";
+            try {
+              var r = await original_fetch("/demo/admin/memoria/do-arquivo", {
+                method: "POST",
+                credentials: "same-origin",
+                headers: {"content-type": "application/json"},
+                body: JSON.stringify({caminho: a.caminho, origem: "anexos",
+                                      grupo: grupo}),
+              });
+              var d = r.ok ? await r.json() : {};
+              guardar.textContent = r.ok ? "na fila de vetorização" : "falhou";
+              if (!r.ok && window.WNNEX_AVISO) {
+                window.WNNEX_AVISO((d && d.detail) || ("HTTP " + r.status));
+              }
+            } catch (e) {
+              guardar.textContent = "falhou";
+              guardar.disabled = false;
+            }
+          };
+          card.appendChild(guardar);
+        }
 
         function barra(classe, rotulo, fracao, medidas, maximo) {
           var linha = document.createElement("div");
