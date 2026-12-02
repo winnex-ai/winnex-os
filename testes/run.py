@@ -639,6 +639,18 @@ MEMORIA_PY = os.path.expanduser("~/.venvs/winnex-men/bin/python")
 # CUSTO: ~1 minuto (um turno real, com o motor). Por isso ele NÃO entra na
 # rodada padrão — `--slow` decide, como as outras suítes caras.
 def suite_playwright():
+    """O FRONTEND INTEIRO, no navegador real (2026-12-02).
+
+    MEDIDO: o gateway tem 41 rotas `/demo` e a página chama 30. Onze existem,
+    respondem, e nenhum caminho da interface as alcança. E o que a página
+    CHAMA não tinha teste: só o turno com anexo era exercitado.
+
+    `playwright_frontend.py` cobre entrada, carga sem erro de JS, abas,
+    memória da conta, painel, histórico e 5xx. Roda em ~90 s; por isso fica
+    no ramo `--slow`, junto do `playwright_anexo`.
+    """
+
+def _suite_frontend():
     script = os.path.join(RAIZ, "testes", "playwright_anexo.py")
     if not os.path.isfile(script):
         return {"suite": "playwright.anexo", "ok": False,
@@ -863,6 +875,7 @@ def main():
 
     if lento:
         resultados.append(suite_playwright())
+        resultados.append(_suite_frontend_impl())
         lento_py = os.path.join(AQUI, "gateway", "test_endpoints_lentos.py")
         if os.path.exists(lento_py):
             # ── `--com-motor` É O QUE TORNA ESTA SUÍTE ÚTIL ─────────────
@@ -908,6 +921,24 @@ def main():
         print()
         print(f"{len(resultados) - len(falhas)}/{len(resultados)} suites passam")
     return 0 if not falhas else 1
+
+
+def _suite_frontend_impl():
+    script = os.path.join(RAIZ, "testes", "playwright_frontend.py")
+    if not os.path.isfile(script):
+        return {"suite": "playwright.frontend", "ok": False,
+                "detail": "playwright_frontend.py ausente"}
+    code, out, err, dur = rodar(f"{sys.executable} -u {script}", cwd=RAIZ,
+                                timeout=400)
+    m = re.search(r"(\d+) de (\d+) casos passam", out)
+    if m and code == 0:
+        return {"suite": "playwright.frontend", "ok": True,
+                "detail": f"{m.group(1)} de {m.group(2)} casos no navegador",
+                "segundos": round(dur, 1)}
+    ultima = [l for l in out.splitlines() if l.strip().startswith("FALHA")]
+    return {"suite": "playwright.frontend", "ok": False,
+            "detail": (ultima[0][:200] if ultima else f"exit {code}"),
+            "segundos": round(dur, 1)}
 
 
 if __name__ == "__main__":

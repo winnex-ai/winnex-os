@@ -4512,10 +4512,15 @@ STREAM_JS = r"""
     background:var(--perigo, #c0392b); color:#fff; border-color:transparent;
   }
   #painel-anexos{
+    /* O CONTEÚDO COMEÇA ABAIXO DAS ABAS (2026-12-02).
+     * Com as abas em z-index 45, o título do painel (que ficava em y=16..43)
+     * seria coberto pela barra de 38px. O `padding-top` devolve o espaço, e
+     * o `top:0` fica — é o mesmo desenho de gaveta, só sem esconder a
+     * navegação. */
     position:fixed; top:0; right:0; width:330px; height:100vh;
     background:var(--bg-elev); border-left:1px solid var(--line);
     box-shadow:-8px 0 24px #0006;
-    padding:16px 15px 24px; overflow-y:auto; z-index:40;
+    padding:46px 15px 24px; overflow-y:auto; z-index:40;
     font-size:12px;
     transform:translateX(100%);
     visibility:hidden;
@@ -5079,7 +5084,19 @@ STREAM_JS = r"""
     flex:0 0 auto;
     background:var(--bg);
     border-bottom:1px solid var(--line-soft);
-    position:relative; z-index:2;
+    /* ── A NAVEGAÇÃO FICA ACIMA DA GAVETA (2026-12-02) ──────────────────
+     *
+     * MEDIDO no navegador: `#abrir-historico` está em x=1333, e o painel de
+     * documentos ocupa os 330px da direita com `z-index:40` — a barra de abas
+     * tinha `z-index:2`. O botão EXISTIA, era visível pelo rect, e o clique
+     * expirava: `document.elementFromPoint` no centro dele devolvia
+     * `mm-conta`, um pedaço do painel.
+     *
+     * É a mesma classe do §179.5 (a gaveta cobrindo o botão de enviar), e a
+     * correção é a mesma em espírito: navegação não se esconde atrás de
+     * conteúdo. O 45 é o 40 do painel + 5.
+     */
+    position:relative; z-index:45;
     /* ── A BARRA PRECISA DE ALTURA PARA O MENU, E ISSO É O PREÇO DO RECORTE ─
      *
      * MEDIDO 2026-11-24, pelo relato do visitante: "o novo menu da aba de

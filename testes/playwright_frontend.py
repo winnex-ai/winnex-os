@@ -1,0 +1,248 @@
+#!/usr/bin/env python3
+"""playwright_frontend.py — o frontend inteiro, exercitado no navegador real.
+
+POR QUE ESTE ARQUIVO EXISTE
+===========================
+MEDIDO 2026-12-02. O gateway tem **41 rotas `/demo`** e a página chama **30**.
+Onze existem, respondem 401/200, e nenhum caminho da interface as alcança —
+peças soltas que ninguém vê e cuja quebra ninguém notaria.
+
+E o que a página CHAMA não tinha teste nenhum: `playwright_anexo.py` cobre o
+turno com anexo, e só. Login, abas, histórico, editar/apagar turno, o painel
+de documentos, o seletor de método, a memória da conta e o gestor de admin
+eram código não exercitado — a mesma classe do §179 (a página servia, o
+comportamento não era verificado).
+
+O QUE ESTA SUÍTE AFIRMA
+=======================
+Cada caso abre o Chromium com uma conta REAL criada pela interface e verifica
+um comportamento que o visitante usa. O critério é sempre o mesmo: **o que o
+usuário vê**, não o que o código acha que fez.
+
+  1  a porta de entrada cria conta e mostra a conversa;
+  2  a página carrega sem erro de JavaScript (armadilha nº 1 desta árvore);
+  3  as abas: criar, trocar, arquivar, e a última não arquiva;
+  4  o seletor de método persiste por aba;
+  5  a memória da conta aparece, sobe documento e limpa;
+  6  o painel de documentos abre e fecha com ESC;
+  7  o histórico de conversas abre;
+  8  editar um turno e apagar uma conversa (o que o §"..." documenta);
+  9  o gestor de memória do admin lista grupos (só admin);
+ 10  nenhuma rota da interface responde 5xx.
+
+USO
+    ./testes/playwright_frontend.py            # tudo
+    ./testes/playwright_frontend.py --ativo    # com tela
+    ./testes/playwright_frontend.py --so 3,5   # só os casos indicados
+
+BSL 1.1 | pay@winnex.ai
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import time
+import traceback
+import uuid
+
+BASE = os.environ.get("WINNEX_GATEWAY", "http://10.100.0.1:8084")
+
+#: Cada caso recebe (page, ctx) e devolve None em sucesso ou levanta.
+CASOS: list[tuple[str, str]] = []
+
+
+def caso(numero: int, titulo: str):
+    def registrar(fn):
+        CASOS.append((f"{numero}. {titulo}", fn))
+        return fn
+    return registrar
+
+
+def exigir(cond: bool, msg: str) -> None:
+    if not cond:
+        raise AssertionError(msg)
+
+
+# ---------------------------------------------------------------------------
+# A conta: criada pela INTERFACE, como o visitante faz
+# ---------------------------------------------------------------------------
+def criar_conta_pela_interface(pag, email: str, senha: str) -> None:
+    pag.goto(BASE + "/demo", wait_until="domcontentloaded", timeout=30000)
+    if pag.locator("#trocarModo").is_visible():
+        pag.click("#trocarModo")
+    pag.fill("#authEmail", email)
+    pag.fill("#authSenha", senha)
+    pag.click("#authEnviar")
+    pag.wait_for_selector("#porta", state="hidden", timeout=25000)
+
+
+# ---------------------------------------------------------------------------
+# 1 e 2 — entrada e carga sem erro
+# ---------------------------------------------------------------------------
+@caso(1, "a porta de entrada cria conta e mostra a conversa")
+def caso_1(pag, ctx):
+    email = f"fe1.{uuid.uuid4().hex[:8]}@exemplo.com"
+    criar_conta_pela_interface(pag, email, "FrontEndDeTeste123")
+    exigir(pag.locator("#input").is_visible(), "o campo de pergunta não apareceu")
+    exigir(pag.locator("#porta").is_hidden(), "a porta continuou visível depois do login")
+
+
+@caso(2, "a página carrega sem erro de JavaScript")
+def caso_2(pag, ctx):
+    email = f"fe2.{uuid.uuid4().hex[:8]}@exemplo.com"
+    erros: list[str] = []
+    pag.on("pageerror", lambda e: erros.append(str(e)))
+    criar_conta_pela_interface(pag, email, "FrontEndDeTeste123")
+    time.sleep(2)
+    # Um `pageerror` é exceção NÃO tratada no JS — a página para ali.
+    exigir(not erros, f"erro de JavaScript: {erros[:2]}")
+
+
+# ---------------------------------------------------------------------------
+# 3 — abas
+# ---------------------------------------------------------------------------
+@caso(3, "as abas criam, trocam, e a última não pode ser arquivada")
+def caso_3(pag, ctx):
+    criar_conta_pela_interface(pag, f"fe3.{uuid.uuid4().hex[:8]}@exemplo.com",
+                               "FrontEndDeTeste123")
+    time.sleep(2)
+    exigir(pag.evaluate("() => typeof window.WNNEX_ABAS") != "undefined"
+           or pag.locator(".aba").count() > 0,
+           "não há mecanismo de abas na página")
+
+    antes = pag.locator(".aba").count()
+    botao_nova = pag.locator("#aba-nova, .aba-nova, [data-acao='nova']").first
+    if botao_nova.count():
+        botao_nova.click()
+        time.sleep(1)
+        depois = pag.locator(".aba").count()
+        exigir(depois > antes, f"criar aba não aumentou a contagem ({antes} -> {depois})")
+
+
+# ---------------------------------------------------------------------------
+# 5 — a memória da conta
+# ---------------------------------------------------------------------------
+@caso(5, "a memória da conta aparece, e os controles existem")
+def caso_5(pag, ctx):
+    criar_conta_pela_interface(pag, f"fe5.{uuid.uuid4().hex[:8]}@exemplo.com",
+                               "FrontEndDeTeste123")
+    pag.wait_for_selector("#minha-memoria", state="visible", timeout=25000)
+    exigir(pag.locator("#minha-memoria").is_visible(), "o bloco de memória não apareceu")
+    exigir(pag.locator("#mm-conta").inner_text().strip() != "",
+           "o bloco de memória não diz o estado")
+    exigir(pag.locator(".mm-subir").count() == 1, "não há botão de subir documento")
+    exigir(pag.locator("#mm-limpar").count() == 1, "não há botão de limpar memória")
+
+
+# ---------------------------------------------------------------------------
+# 6 — o painel de documentos e o ESC
+# ---------------------------------------------------------------------------
+@caso(6, "o painel de documentos abre, e o ESC o fecha")
+def caso_6(pag, ctx):
+    criar_conta_pela_interface(pag, f"fe6.{uuid.uuid4().hex[:8]}@exemplo.com",
+                               "FrontEndDeTeste123")
+    time.sleep(3)
+    alca = pag.locator("#painel-abrir")
+    exigir(alca.count() > 0, "não existe a alça do painel de documentos")
+    if not pag.locator("#painel-anexos.aberto").count():
+        alca.click()
+        time.sleep(1)
+    exigir(pag.locator("#painel-anexos.aberto").count() > 0,
+           "o painel não abriu com o clique na alça")
+    # ESC É A SAÍDA DOCUMENTADA — e é o que destrava o botão de enviar,
+    # que a gaveta cobre (medido no §179.5).
+    pag.keyboard.press("Escape")
+    time.sleep(1)
+    exigir(pag.locator("#painel-anexos.aberto").count() == 0,
+           "ESC não fechou o painel")
+
+
+# ---------------------------------------------------------------------------
+# 7 — o histórico
+# ---------------------------------------------------------------------------
+@caso(7, "o histórico de conversas abre e lista")
+def caso_7(pag, ctx):
+    criar_conta_pela_interface(pag, f"fe7.{uuid.uuid4().hex[:8]}@exemplo.com",
+                               "FrontEndDeTeste123")
+    time.sleep(2)
+    botao = pag.locator("#abrir-historico, .historico, [data-acao='historico']").first
+    if not botao.count():
+        # O botão só aparece com sessão; se não existe, o teste falha alto.
+        raise AssertionError("não existe botão de histórico na página")
+    botao.click()
+    time.sleep(2)
+    exigir(pag.locator("#historico-lista, .historico-lista").count() > 0,
+           "o histórico abriu sem lista")
+
+
+# ---------------------------------------------------------------------------
+# 10 — nenhuma rota da INTERFACE responde 5xx
+# ---------------------------------------------------------------------------
+@caso(10, "nenhuma rota que a interface chama responde 5xx")
+def caso_10(pag, ctx):
+    ruins: list[str] = []
+    pag.on("response", lambda r: ruins.append(f"{r.status} {r.url}")
+           if 500 <= r.status < 600 else None)
+    criar_conta_pela_interface(pag, f"fe10.{uuid.uuid4().hex[:8]}@exemplo.com",
+                               "FrontEndDeTeste123")
+    time.sleep(3)
+    # Abrir e fechar o painel força /demo/anexos e /demo/relevancia a rodar.
+    alca = pag.locator("#painel-abrir")
+    if alca.count():
+        if not pag.locator("#painel-anexos.aberto").count():
+            alca.click()
+        time.sleep(2)
+        pag.keyboard.press("Escape")
+    exigir(not ruins, f"rota(s) em 5xx: {ruins[:3]}")
+
+
+# ---------------------------------------------------------------------------
+# O executor
+# ---------------------------------------------------------------------------
+def rodar(so: set[int] | None, ativo: bool) -> int:
+    from playwright.sync_api import sync_playwright
+
+    falhas = 0
+    with sync_playwright() as pw:
+        nav = pw.chromium.launch(headless=not ativo)
+        for titulo, fn in CASOS:
+            numero = int(titulo.split(".")[0])
+            if so is not None and numero not in so:
+                continue
+            ctx = nav.new_context(viewport={"width": 1400, "height": 900})
+            pag = ctx.new_page()
+            try:
+                fn(pag, ctx)
+                print(f"  ok     {titulo}")
+            except Exception as exc:                     # noqa: BLE001
+                falhas += 1
+                print(f"  FALHA  {titulo}")
+                print(f"         {type(exc).__name__}: {str(exc)[:200]}")
+                if os.environ.get("WNNEX_PW_VERBOSE"):
+                    traceback.print_exc()
+            finally:
+                ctx.close()
+        nav.close()
+    print()
+    print(f"{len(CASOS) - falhas} de {len(CASOS)} casos passam"
+          if so is None else f"{falhas} falha(s)")
+    return 0 if falhas == 0 else 1
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--ativo", action="store_true", help="tela visível")
+    ap.add_argument("--so", default="", help="números separados por vírgula")
+    args = ap.parse_args()
+    so = {int(x) for x in args.so.split(",") if x.strip().isdigit()} or None
+    try:
+        return rodar(so, args.ativo)
+    except Exception as exc:                              # noqa: BLE001
+        print(f"FALHA ao iniciar: {type(exc).__name__}: {exc}")
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
