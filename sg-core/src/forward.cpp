@@ -1056,14 +1056,16 @@ void ForwardEngine::run_layer(int layer, std::vector<float>& h, int seq_len,
     const int hd = cfg_.head_dim;
 
     // 1. Input layernorm (RMSNorm).
-    std::vector<float> hn(H * seq_len);
+    std::vector<float>& hn = scratch(m_hn_, (std::size_t)H * seq_len);
     { ScopedTimer _t(g_phase, g_phase.rms, g_phase.on && seq_len == 1);
       ScopedTimer _dn(g_phase, g_phase.d_norm, g_phase.on && seq_len == 1);
       ScopedTimer _p(g_phase, g_phase.p_norm, g_phase.on && seq_len > 1);
       rms_norm(hn.data(), h.data(), w.in_norm.data(), seq_len, H, cfg_.rms_norm_eps); }
 
     // 2. QKV projections (dense f32) — batched as (seq*H).
-    std::vector<float> q(seq_len * w.q_out), k(seq_len * w.kv_out), v(seq_len * w.kv_out);
+    std::vector<float>& q = scratch(m_q_, (std::size_t)seq_len * w.q_out);
+    std::vector<float>& k = scratch(m_k_, (std::size_t)seq_len * w.kv_out);
+    std::vector<float>& v = scratch(m_v_, (std::size_t)seq_len * w.kv_out);
     { ScopedTimer _p(g_phase, g_phase.p_proj, g_phase.on && seq_len > 1);
       // `d_qkv`, E NÃO `d_proj`: o `d_proj` somava esta projeção e a de saída,
       // e as duas juntas não respondem "qual das duas pesa".
@@ -1247,7 +1249,7 @@ void ForwardEngine::run_layer(int layer, std::vector<float>& h, int seq_len,
     int ctx_len = cache_pos + seq_len;
 
     // 5. Attention output: for each query head, attend to all cached keys.
-    std::vector<float> attn_out(seq_len * w.q_out, 0.0f);
+    std::vector<float>& attn_out = scratch(m_attn_, (std::size_t)seq_len * w.q_out);
 
     // ── ATENÇÃO NA GPU ───────────────────────────────────────────────────
     //
@@ -1636,7 +1638,7 @@ void ForwardEngine::run_layer(int layer, std::vector<float>& h, int seq_len,
     }  // ScopedTimer(attn)
 
     // 6. Output projection + residual.
-    std::vector<float> proj(seq_len * H);
+    std::vector<float>& proj = scratch(m_proj_, (std::size_t)seq_len * H);
     { ScopedTimer _po(g_phase, g_phase.p_oproj, g_phase.on && seq_len > 1);
       // A PROJEÇÃO O NÃO TINHA CRONÔMETRO NO DECODE. Era ela (com o resto do
       // `d_layer` não coberto) que fazia o `NAO_MEDIDO` de 14,39 ms da §30.
@@ -1665,10 +1667,11 @@ void ForwardEngine::run_layer(int layer, std::vector<float>& h, int seq_len,
       for (int i = 0; i < seq_len * H; ++i) h[i] += proj[i]; }
 
     // 7. Post attention norm + MLP (gate*up -> down, SiLU gating).
-    std::vector<float> hn2(H * seq_len);
+    std::vector<float>& hn2 = scratch(m_hn2_, (std::size_t)H * seq_len);
     rms_norm(hn2.data(), h.data(), w.post_norm.data(), seq_len, H, cfg_.rms_norm_eps);
-    std::vector<float> mlp_out(seq_len * H);
-    std::vector<float> gate(seq_len * w.inter), up(seq_len * w.inter);
+    std::vector<float>& mlp_out = scratch(m_mlp_, (std::size_t)seq_len * H);
+    std::vector<float>& gate = scratch(m_gate_, (std::size_t)seq_len * w.inter);
+    std::vector<float>& up = scratch(m_up_, (std::size_t)seq_len * w.inter);
     { ScopedTimer _pm(g_phase, g_phase.p_mlp, g_phase.on && seq_len > 1);
       ScopedTimer _dm(g_phase, g_phase.d_mlp, g_phase.on && seq_len == 1);
       // GATE+UP SEPARADOS DO DOWN. O `d_mlp` cobria os três, e gate+up têm o
@@ -1690,7 +1693,7 @@ void ForwardEngine::run_layer(int layer, std::vector<float>& h, int seq_len,
         // in one pass. Gain is ~2% of the forward (one call out of 7 per layer)
         // — real, small, and it belongs behind the big items, not in front.
         if (device_weights_ && gpu_->has_weight(("L" + std::to_string(layer) + ".gate_up_proj").c_str())) {
-            std::vector<float> gu((size_t)seq_len * 2 * w.inter);
+            std::vector<float>& gu = scratch(m_gu_, (size_t)seq_len * 2 * w.inter);
             gpu_->matmul_device(("L" + std::to_string(layer) + ".gate_up_proj").c_str(),
                                 hn2.data(), seq_len, 2 * w.inter, H, nullptr, gu.data());
             for (int t = 0; t < seq_len; ++t) {

@@ -505,6 +505,37 @@ private:
     std::vector<std::vector<float>> hidden_k_, hidden_v_;
     int hidden_seq_cap_ = 0;
 
+    // ── OS SCRATCH DO `run_layer`, REUSADOS ENTRE CAMADAS E ENTRE TEXTOS ──
+    //
+    // MEDIDO 2026-12-02 com `sg_bench_encoder`: metade do tempo da vetorização
+    // NÃO está no device — 689,6 ms de 1.376 ms. O que sobra é host, e boa
+    // parte dele é alocação: cada chamada de `run_layer` cria hn, q, k, v,
+    // attn_out, proj, hn2, mlp_out, gate, up e gu.
+    //
+    // Com seq=130, H=1024 e inter=2816 isso é ~6,6 MB POR CAMADA POR TEXTO:
+    // 28 camadas × 512 chunks = **95 GB de alocar e zerar** por documento.
+    // `std::vector<float>(n)` ZERA, e cada um desses buffers é sobrescrito
+    // logo em seguida pelo matmul.
+    //
+    // Os buffers vivem enquanto o motor viver e só CRESCEM. Cada um é
+    // consumido dentro da própria camada (q/k/v vão para a atenção, proj para
+    // o residual), então reusar entre camadas é seguro por construção.
+    //
+    // Nenhuma linha de matemática muda: os consumidores indexam por
+    // `seq_len`, e o excedente do buffer nunca é lido.
+    std::vector<float> m_hn_, m_q_, m_k_, m_v_, m_attn_, m_proj_,
+                       m_hn2_, m_mlp_, m_gate_, m_up_, m_gu_;
+
+    /// Devolve `v` dimensionado para `n`, crescendo só quando precisa.
+    ///
+    /// `resize` para baixo não acontece de propósito: encolher a cada texto
+    /// curto faria a alocação voltar na próxima camada, que é exatamente o
+    /// desperdício que este cache existe para evitar.
+    static std::vector<float>& scratch(std::vector<float>& v, std::size_t n) {
+        if (v.size() < n) v.resize(n);
+        return v;
+    }
+
     // Lazy-loaded weight views (kept for the duration of a forward).
     struct LayerWeights;
 
