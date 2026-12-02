@@ -12475,7 +12475,8 @@ def _turnos(pedido: Optional[int]) -> int:
 def _argv_motor(entrada: str, turnos: int, anexos: list | None = None,
                 vetores_path=None, busca: str | None = None,
                 navegaveis: list[str] | None = None,
-                system_extra: str = "") -> list[str]:
+                system_extra: str = "",
+                sem_corpus: bool = False) -> list[str]:
     argv = [WINNEX_ENGINE, "--output-format", "stream-json"]
     if WINNEX_PERMISSION_MODE:
         argv += ["--permission-mode", WINNEX_PERMISSION_MODE]
@@ -12606,7 +12607,22 @@ def _argv_motor(entrada: str, turnos: int, anexos: list | None = None,
     # cabem no mesmo `--vetores` — o motor já concatena (`_combinar_wnxc`) e
     # separa por `dono`. E `--busca` já está abaixo, no mesmo `if`: uma
     # mudança de condição, não uma segunda passagem.
-    if metodo.lower() == "madhava":
+    # ── A CONTA QUE TEM MEMÓRIA PRÓPRIA NÃO RECEBE O CORPUS (2026-12-02) ──
+    #
+    # MEDIDO no turno de um advogado com uma lei na memória: a resposta foi
+    # "os trechos tratam da geografia e hidrografia de Goiás" — o CORPUS
+    # ocupou o contexto que era dos livros dele. A §183.7 registrou isso como
+    # o que a entrega NÃO resolvia, e é a degradação que o dono da árvore
+    # relata: "não lê os anexos, apresenta contexto de outra seção".
+    #
+    # A regra: quem tem base própria não recebe a base pública. Ela não é
+    # "mais uma fonte" para quem trouxe a sua — é ruído com volume (§182.3-bis
+    # mediu o corpus vencendo o anexo por 552 trechos contra 1).
+    #
+    # O corpus continua sendo o padrão de quem NÃO tem memória: é ele que
+    # responde as perguntas do visitante sem documentos, e apagá-lo para todos
+    # deixaria o demo sem base nenhuma.
+    if metodo.lower() == "madhava" and not sem_corpus:
         candidatos_corpus = []
         if os.getenv("WINNEX_CORPUS_VETORES"):
             candidatos_corpus.append(Path(os.environ["WINNEX_CORPUS_VETORES"]))
@@ -16990,7 +17006,11 @@ async def gerar_eventos_motor(entrada: str, turnos_req: int, ip: str,
         processo = await asyncio.create_subprocess_exec(
             *_argv_motor(entrada, turnos_req, caminhos_do_motor, vetores_path,
                          busca or WINNEX_BUSCA, navegaveis,
-                         system_extra=system_extra),
+                         system_extra=system_extra,
+                         # `system_extra` carrega o BLOCO DE MEMÓRIA da conta:
+                         # se ele existe, a conta tem base própria e o corpus
+                         # público sai do caminho. Ver a nota em `_argv_motor`.
+                         sem_corpus=bool((system_extra or "").strip())),
             # O DIRETÓRIO É O DA CONTA, E NÃO HÁ FALLBACK.
             #
             # Era `WINNEX_WORKSPACE` fixo: o visitante via o repositório
