@@ -15032,6 +15032,36 @@ async def demo_ask(request: Request):
     # cache de resposta é por pergunta e histórico, e incluir a memória nele
     # faria dois visitantes com o mesmo histórico verem a resposta do outro.
     bloco_memoria, meta_memoria = await _memoria_viva.bloco(texto, email)
+
+    # ── A RESPOSTA DO VISITANTE NÃO É UMA TAREFA DE AGENTE (2026-12-02) ────
+    #
+    # MEDIDO no demo público: "qual seu conhecimento" devolveu 1.447 chars e
+    # terminou no meio de uma palavra ("- *"), e "explique o direito
+    # previdenciário" terminou em "nesses p". O `sg-core` registrou `saida=415
+    # tok` — muito abaixo do teto de 8.192, então NÃO era limite de tokens.
+    #
+    # A causa é o system prompt. O gateway nunca passa `--system-prompt`, e
+    # `main.cpp:560` aplica o padrão, que é um prompt de AGENTE:
+    #
+    #     "# Context is your scarcest resource
+    #      One good search beats ten reads. If a result is long, say what you
+    #      learned and move on rather than reading more of the same."
+    #
+    # Essa instrução é correta para o laço de ferramentas e vaza para o estilo
+    # da resposta: o modelo aprendeu "diga o que aprendeu e siga em frente".
+    # O visitante recebe uma resposta de agente, não de chat.
+    #
+    # A correção NÃO é remover o prompt do agente — ele usa ferramentas de
+    # verdade (Read com página, Grep). É dizer ao modelo onde a economia vale:
+    # nas ferramentas, não na resposta.
+    _DIRETIVA_RESPOSTA = (
+        "\n\n# Como responder ao visitante\n\n"
+        "A economia de contexto acima vale para as FERRAMENTAS, não para a "
+        "resposta. O visitante fez uma pergunta e espera uma resposta "
+        "COMPLETA: desenvolva, use parágrafos e listas quando ajudar, e "
+        "termine a frase e o raciocínio. Não resuma por economia de tokens e "
+        "não pare no meio de uma ideia. Se a base cobre o assunto, responda "
+        "tudo o que ela sustenta.\n")
     if meta_memoria.get("grupos"):
         log.info("memoria: %d trecho(s) de %s",
                  len(meta_memoria.get("trechos") or []),
@@ -15772,7 +15802,7 @@ async def demo_ask(request: Request):
                 # O motor já sabe somar ao system prompt (`main.cpp:527`), e o
                 # `winnex_foundation.json` continua sendo a persona; a memória
                 # entra DEPOIS dele, como contexto, não como instrução.
-                system_extra=bloco_memoria)
+                system_extra=bloco_memoria + _DIRETIVA_RESPOSTA)
 
         try:
             # `anext` numa tarefa: o `async for` não permite esperar a fila do
