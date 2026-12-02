@@ -3198,24 +3198,71 @@ std::vector<float> ForwardEngine::prefill_hidden(const std::vector<float>& h0,
         const double pref_deste = g_phase.p_pref - p_pref_anterior;
         p_pref_anterior = g_phase.p_pref;
         const double tot = pref_deste > 0 ? pref_deste : 1;
+        // ── AS FASES TAMBÉM SÃO DESTE PREFILL, E NÃO ERAM (§181) ─────────
+        //
+        // MEDIDO 2026-12-02, no journal com 487 prefills: o `p_pref` foi
+        // corrigido acima em 2026-11-28 e as DEZ fases que o relatório soma
+        // ficaram cruas. O resultado é pior que um número errado — é um
+        // número que parece medido:
+        //
+        //   [prefill]   19 tokens em 662,2 ms (28,7 tok/s)
+        //     soma=6.017.288 de 662  NAO_MEDIDO=-6.016.626 (-908.588%)
+        //   [prefill] 1.873 tokens em 15.818,7 ms (118,4 tok/s)
+        //     soma=6.032.176 de 15.819 NAO_MEDIDO=-6.016.357 (-38.033%)
+        //
+        // O `soma` de 6 milhões de "ms" num prefill de 662: é o acumulado
+        // desde o `start` do processo, comparado com o tempo de UMA chamada.
+        // Os dois relatórios mostram quase o mesmo `proj` (500.577 e 500.577)
+        // porque quase nada foi somado entre eles.
+        //
+        // A correção é a mesma que o `p_pref` já usa: guardar a marca e
+        // relatar a diferença. Sem isto, `NAO_MEDIDO` não mede código sem
+        // cronômetro — mede a diferença entre dois denominadores, e a
+        // pergunta que a coluna existe para responder fica sem resposta.
+        //
+        // O defeito é o do §123.4 outra vez, e agora na metade que ficou:
+        // "o valor de by_tag é acumulado e eu dividia por um N fixo".
+        struct MarcasDoPrefill {
+            double proj = 0, attn = 0, oproj = 0, mlp = 0, norm = 0, rope = 0,
+                   kv = 0, load = 0, kvmem = 0, cpy = 0, lmh = 0;
+        };
+        static MarcasDoPrefill marca;
+        const MarcasDoPrefill agora_m {
+            g_phase.p_proj, g_phase.p_attn, g_phase.p_oproj, g_phase.p_mlp,
+            g_phase.p_norm, g_phase.p_rope, g_phase.p_kv, g_phase.p_load,
+            g_phase.p_kvmem, g_phase.p_cpy, g_phase.lmh};
+        // A primeira chamada depois de ligar o timer relata o acumulado desde
+        // o `start` — não há marca anterior. Nesse caso o delta é o próprio
+        // valor, e isso é honesto: é o que se tem.
+        const auto delta = [](double atual, double antes) {
+            return atual >= antes ? atual - antes : atual;
+        };
+        const MarcasDoPrefill d_m{
+            delta(agora_m.proj, marca.proj), delta(agora_m.attn, marca.attn),
+            delta(agora_m.oproj, marca.oproj), delta(agora_m.mlp, marca.mlp),
+            delta(agora_m.norm, marca.norm), delta(agora_m.rope, marca.rope),
+            delta(agora_m.kv, marca.kv), delta(agora_m.load, marca.load),
+            delta(agora_m.kvmem, marca.kvmem), delta(agora_m.cpy, marca.cpy),
+            delta(agora_m.lmh, marca.lmh)};
+        marca = agora_m;
         // SOMA EXPLICITA: se as fases nao fecham com o total, o que falta
         // esta' em codigo sem cronometro — e e' isso que se quer saber.
-        const double soma = g_phase.p_proj + g_phase.p_attn + g_phase.p_oproj +
-                            g_phase.p_mlp + g_phase.p_norm + g_phase.p_rope +
-                            g_phase.p_kv + g_phase.p_load + g_phase.p_kvmem +
-                            g_phase.p_cpy + g_phase.p_oproj;
+        const double soma = d_m.proj + d_m.attn + d_m.oproj +
+                            d_m.mlp + d_m.norm + d_m.rope +
+                            d_m.kv + d_m.load + d_m.kvmem +
+                            d_m.cpy + d_m.oproj;
         std::fprintf(stderr,
             "[prefill] %d tokens em %.1f ms (%.1f tok/s)\n"
             "  proj=%.0f attn=%.0f oproj=%.0f mlp=%.0f norm=%.0f rope=%.0f "
             "kv=%.0f load=%.0f kvmem=%.0f cpy=%.0f\n"
             "  soma=%.0f de %.0f  NAO_MEDIDO=%.0f (%.0f%%)  lm_head=%.0f\n",
             n, pref_deste, n * 1000.0 / tot,
-            g_phase.p_proj, g_phase.p_attn, g_phase.p_oproj, g_phase.p_mlp,
-            g_phase.p_norm, g_phase.p_rope, g_phase.p_kv, g_phase.p_load,
-            g_phase.p_kvmem, g_phase.p_cpy,
-            soma, tot, tot - soma, (tot - soma) * 100.0 / tot, g_phase.lmh);
+            d_m.proj, d_m.attn, d_m.oproj, d_m.mlp,
+            d_m.norm, d_m.rope, d_m.kv, d_m.load,
+            d_m.kvmem, d_m.cpy,
+            soma, tot, tot - soma, (tot - soma) * 100.0 / tot, d_m.lmh);
         std::fprintf(stderr, "  fora das camadas: embed=%.0f  lm_head=%.0f\n",
-                     g_phase.p_embed, g_phase.lmh);
+                     g_phase.p_embed, d_m.lmh);
         std::fflush(stderr);
     }
     return logits;
