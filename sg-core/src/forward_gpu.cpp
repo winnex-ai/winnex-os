@@ -1848,6 +1848,30 @@ bool ForwardGpu::prepare_kv(int ctx_max, int nkv, int hd, int n_layers) {
 
 void ForwardGpu::release_kv() {
     if (!impl_) return;
+    // ── ESPERAR A FILA ANTES DE LIBERAR (2026-12-02) ─────────────────────
+    //
+    // MEDIDO: com `WINNEX_KV_RESIDENT=1` o turno aborta com
+    // `double free or corruption (out)` — o mesmo defeito de 2026-11-30, que
+    // `serve.cpp:461` e 961 registram como "intacto".
+    //
+    // A causa está aqui, e o próprio código já a nomeia em
+    // `forward.cpp:3013`: "rebaixar libera `cl_mem` com comandos ainda na
+    // fila do OpenCL". O caminho residente enfileira as escritas de K/V como
+    // `CL_FALSE` — não-bloqueantes, em voo — e `prepare_kv` chama
+    // `release_kv()` quando a capacidade precisa crescer. Liberar um
+    // `cl_mem` com transferências pendentes deixa o driver escrevendo num
+    // objeto que o host já devolveu; o sintoma aparece como corrupção do
+    // heap do host, não como erro do OpenCL (um comando sobre objeto morto
+    // devolveria -38 `CL_INVALID_MEM_OBJECT`, não mataria o processo).
+    //
+    // `clFinish` antes de soltar é a barreira que faltava: transforma "pode
+    // haver comando em voo" em "não há". Custa uma sincronização por
+    // crescimento de KV — que acontece algumas vezes por turno, não por
+    // camada.
+    //
+    // SEM `clFinish` quando a fila é nula: `release_kv` também é chamado no
+    // destrutor, possivelmente depois de a fila ser destruída.
+    if (impl_->q != nullptr && g_api && g_api->clFinish) g_api->clFinish(impl_->q);
     // DESCONTA ANTES DE LIBERAR. Sem isto o contador só sobe, e o painel
     // mostraria VRAM que já não existe — um número que só cresce é pior que
     // nenhum, porque parece um vazamento.
