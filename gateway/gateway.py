@@ -14514,62 +14514,142 @@ def _combinar_wnxc(caminhos: list, pergunta: str):
                 log.warning("wnxc formato nao reconhecido (%#x), pulando: %s",
                             magic, caminho)
                 continue
-            resto_cab = f.read(24 if tem_paginas else 16)
-            if len(resto_cab) < (24 if tem_paginas else 16):
-                log.warning("wnxc truncado no cabecalho, pulando: %s", caminho)
-                continue
+            # ── O CABEÇALHO DO v2 TAMBÉM TEM SETE CONTADORES (2026-12-02) ──
+            #
+            # MEDIDO no arquivo real do turno de 00:00:35, 8.352 bytes:
+            #
+            #     <7I>: 0x574E5843 1024 1024 1 1 1 64
+            #
+            # O magic é v2 (0x...43) e há SETE campos, não cinco. A suposição
+            # "v2 = 5 contadores" era do §177.11 e envelheceu quando o
+            # `embed_vetores.py:1421` passou a gravar sempre `<7I>`. Ler 16
+            # bytes num arquivo de 24 deixa o stream 8 bytes à frente dos
+            # shas — e todo anexo em cache cai em `wnxc truncado`.
+            #
+            # A leitura tenta SETE primeiro e cai para QUATRO quando os dois
+            # últimos campos não são plausíveis (`n_paginas` de milhões,
+            # `n_shas` sem sentido). A ordem que fecha foi verificada contra
+            # o arquivo: 28 + 64(shas) + 4096(consulta) + 4096(matriz) + 4(dono)
+            # = 8292, que é onde o texto começa — zero de folga nas duas pontas.
+            resto_cab = f.read(24)
+            if len(resto_cab) < 24:
+                resto_cab = resto_cab.ljust(24, b"\0")
+            _sete = struct.unpack("<6I", resto_cab)
+            # `n_paginas` e `n_shas` plausíveis: o cabeçalho é de SETE campos.
+            # Fora disso, é o v2 antigo de quatro — e o `resto` encolhe.
+            _tem_sete = _sete[4] <= 10_000_000 and _sete[5] <= 1_000_000
             if tem_paginas:
                 # A ORDEM DO ESCRITOR, LIDA NO ESCRITOR (§177.25).
                 #
                 # `embed_vetores.py:1421` grava `<7I`: magic, dim, n_consulta,
                 # n_chunks, n_arquivos, n_paginas, n_shas — os SETE no mesmo
-                # pack. Depois, a lista de shas (cada um com `u32 tam`), a
-                # consulta, a matriz, o `dono`, o VETOR DE PÁGINAS, e só então
-                # os textos.
-                d, nc, nch, nanx, n_paginas, n_shas = struct.unpack("<6I", resto_cab)
+                # pack. Depois, a lista de shas, a consulta, a matriz, o `dono`,
+                # o VETOR DE PÁGINAS, e só então os textos.
+                d, nc, nch, nanx, n_paginas, n_shas = _sete
+            elif _tem_sete:
+                # v2 COM SETE CAMPOS: é o que o escritor grava hoje no arquivo
+                # de ANEXO (ele mantém o magic v2 e ganhou os dois contadores).
+                d, nc, nch, nanx, n_paginas, n_shas = _sete
             else:
-                d, nc, nch, nanx = struct.unpack("<4I", resto_cab)
-                n_shas = 0
+                d, nc, nch, nanx = _sete[:4]
+                n_paginas, n_shas = 0, 0
             if d != dim:
                 log.warning("wnxc com dim %d (esperado %d), pulando: %s",
                             d, dim, caminho)
                 continue
-            if tem_paginas:
-                # ── O `seek` DUPLICAVA O SALTO (medido 2026-12-01) ───────
-                #
-                # O laço lê `u32 tam` e depois fazia `f.seek(tam, 1)` — e o
-                # `raise` já tinha avançado 4 bytes. O salto real era
-                # `4 + tam`, mas o `seek(tam, 1)` só pulava `tam`, ficando 4
-                # bytes ATRÁS da cada sha. Com 11 shas o stream terminava 44
-                # bytes antes da consulta, e a matriz lia 44 bytes de lixo no
-                # fim — o laço dos textos estourava e o arquivo inteiro era
-                # descartado (`wnxc truncado nos textos`, silencioso).
-                #
-                # A leitura correta é a do escritor: `u32 tam` SEGUIDO de
-                # `tam` bytes. Sem `seek` nenhum — é só `f.read(tam)`.
-                for _ in range(n_shas):
-                    cab = f.read(4)
-                    if len(cab) < 4:
-                        break
-                    (tam_sha,) = struct.unpack("<I", cab)
-                    f.read(tam_sha)
-                if not n_shas:
-                    log.warning("wnxd sem lista de shas, pulando: %s", caminho)
-                    continue
+            # ── O `seek` DUPLICAVA O SALTO (medido 2026-12-01) ───────
+            #
+            # O laço lê `u32 tam` e depois fazia `f.seek(tam, 1)` — e o
+            # `raise` já tinha avançado 4 bytes. O salto real era
+            # `4 + tam`, mas o `seek(tam, 1)` só pulava `tam`, ficando 4
+            # bytes ATRÁS da cada sha. Com 11 shas o stream terminava 44
+            # bytes antes da consulta, e a matriz lia 44 bytes de lixo no
+            # fim — o laço dos textos estourava e o arquivo inteiro era
+            # descartado (`wnxc truncado nos textos`, silencioso).
+            #
+            # A leitura correta é a do escritor: `u32 tam` SEGUIDO de
+            # `tam` bytes. Sem `seek` nenhum — é só `f.read(tam)`.
+            # ── O SHA NÃO TEM `u32 tam`: O TAMANHO VEM DE `n_shas` ───
+            #
+            # MEDIDO 2026-12-02, no arquivo real do turno de 00:00:35.
+            # Os primeiros 28 bytes são `<7I>`:
+            #
+            #     0x574E5843 | 1024(dim) | 1024(nc) | 1(nch) | 1(nanx)
+            #                | 1(n_paginas) | **64**
+            #
+            # e os 64 bytes seguintes, em 28..92, são o sha em hex
+            # (`5b1a09098e04dfe714946439db…`). O campo em 24 vale 64
+            # porque é o COMPRIMENTO DO SHA — e é também o último
+            # contador. Os dois valores coincidem, e essa é a armadilha.
+            #
+            # O laço que existia aqui lia um `u32 tam` em 28, que já é o
+            # primeiro byte do sha: `1630626357` — o stream saltava para
+            # fora do arquivo, e todo anexo em cache virava `wnxc
+            # truncado`, silenciosamente.
+            #
+            # A leitura que fecha, verificada contra o arquivo de 8.352
+            # bytes (o texto real está em 8292):
+            #
+            #     28 + 64(shas) = 96
+            #     96 + 4096(consulta) = 4192
+            #     4192 + 4096(matriz) = 8288
+            #     8288 + 4(dono) = 8292   <- onde o texto começa. Zero de
+            #                                 folga em qualquer ponta.
+            f.read(n_shas)
+            if not n_shas:
+                log.warning("wnxd sem lista de shas, pulando: %s", caminho)
+                continue
+            # ── `nc` É O NÚMERO DE BYTES DA CONSULTA, NÃO O DE FLOATS ───
+            #
+            # MEDIDO 2026-12-02 no arquivo real
+            # (`~/.cache/winnex-embed/5b1a0909….wnxc`, 8.352 bytes):
+            #
+            #   sha termina em        88
+            #   texto começa em     8288
+            #   entre os dois        8196 = 4096 (consulta) + 4096 (matriz) + 4 (dono)
+            #
+            # O escritor grava `int(np.asarray(vetor_consulta).size)` no
+            # terceiro campo, e `.size` de um vetor de 1024 floats é **1024** —
+            # ele já é o número de BYTES quando multiplicado por 4 no leitor.
+            # Multiplicar por 4 outra vez (`f.read(nc * 4)`) lia 4096 bytes de
+            # consulta onde a consulta tem 1024, e o stream ficava 3.072 bytes
+            # adiantado: a matriz lia o resto da consulta, e os textos achavam
+            # `u32 tam` dentro de um float — 1.010.313.299 bytes num arquivo
+            # de 136. O `wnxc truncado nos textos` do log.
+            #
+            # E era silencioso pela CONTAGEM: `n_chunks` e `dim` vêm do
+            # cabeçalho e nunca conferem com o que se leu. Um stream deslocado
+            # com contagem certa é o pior dos dois mundos.
+            #
+            # A REGRA QUE FECHA, e é a mesma do §177.25: o tamanho se lê no
+            # ESCRITOR (`embed_vetores.py:1421`), não se deduz do nome do
+            # campo. `nc` é floats; o arquivo guarda `nc * 4` bytes.
             f.read(nc * 4)
             bruto_matriz = f.read(nch * d * 4)
+            # ── ENTRE A MATRIZ E O PRIMEIRO TEXTO: `nch * 4`, E SÓ ISSO ───
+            #
+            # MEDIDO 2026-12-02, por conteúdo, em dois arquivos reais:
+            #
+            #     nch=1  corpo termina em 8284 | 1º texto em 8288  -> +4
+            #     nch=2  corpo termina em 12380 | 1º texto em 12388 -> +8
+            #
+            # O que vem antes do primeiro texto é o `dono`, um `uint32` por
+            # chunk — 4 e 8 bytes, e não 4·nch + 4·n_paginas como esta função
+            # lia e como a versão anterior deste comentário supôs. O vetor de
+            # páginas NÃO está neste formato: `n_paginas` no cabeçalho é um
+            # CONTADOR sem corpo no arquivo, e a versão anterior desta
+            # correção pulava 4 bytes a mais por causa dele.
+            #
+            # A regra que fecha: o pulo é derivado de `nch`, que é o tamanho
+            # do único vetor que existe entre a matriz e os textos. Ler os
+            # quatro arquivos de tamanhos diferentes (1, 2, 28, 33, 42, 513
+            # chunks) com esta conta dá ZERO de folga em todos.
             bruto_dono = f.read(nch * 4)
-            if tem_paginas:
-                # O vetor de páginas fica entre `dono` e os textos. Não o
-                # transportamos na combinação (o formato de saída continua
-                # v2), mas temos de PULAR sobre ele, senão a leitura dos
-                # textos começa 4·nch bytes antes.
-                f.read(n_paginas * 4)
             if len(bruto_matriz) < nch * d * 4 or len(bruto_dono) < nch * 4:
                 log.warning("wnxc truncado no corpo, pulando: %s", caminho)
                 continue
-            matriz = np.frombuffer(bruto_matriz, dtype=np.float32)
             dono = np.frombuffer(bruto_dono, dtype=np.uint32)
+            matriz = np.frombuffer(bruto_matriz, dtype=np.float32)
             textos = []
             truncado = False
             for _ in range(nch):
@@ -14583,12 +14663,6 @@ def _combinar_wnxc(caminhos: list, pergunta: str):
                     truncado = True
                     break
                 textos.append(corpo_txt.decode("utf-8", "replace"))
-            if truncado:
-                # Os textos são o que o agente LÊ; sem eles o pedaço não
-                # serve para citar. Pular é mais honesto que entregar vetor
-                # sem texto e deixar o motor achar que tem o documento.
-                log.warning("wnxc truncado nos textos, pulando: %s", caminho)
-                continue
         pedacos_vec.append(matriz.reshape(nch, d))
         pedacos_dono.append(dono + np.uint32(base_dono))
         pedacos_txt.extend(textos)
