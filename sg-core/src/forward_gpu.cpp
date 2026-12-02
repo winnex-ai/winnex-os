@@ -1947,7 +1947,22 @@ bool ForwardGpu::attention_resident(int layer, const float* Q,
     grow(impl_->r_q_buf, impl_->r_q_cap, q_bytes, CL_MEM_READ_ONLY);
     grow(impl_->r_o_buf, impl_->r_o_cap, q_bytes, CL_MEM_WRITE_ONLY);
 
-    g_api->clEnqueueWriteBuffer(impl_->q, impl_->r_q_buf, CL_TRUE, 0, q_bytes, Q,
+    // ── A ESCRITA DE Q NÃO PRECISA BLOQUEAR (2026-12-02) ────────────────
+    //
+    // Era `CL_TRUE`. A fila deste motor é IN-ORDER (criada sem
+    // `CL_QUEUE_OUT_OF_ORDER_EXEC_MODE_ENABLE`, ver `clCreateCommandQueue` em
+    // 1579), então um `CL_FALSE` aqui é ordenado antes do kernel que o usa —
+    // o contrato que o próprio comentário abaixo já usa para K e V ("in-order
+    // queue orders them before the kernel below").
+    //
+    // Com `CL_TRUE`, cada camada pagava um round-trip de GPU inteiro para
+    // escrever 16 KB de Q; 36 camadas por token são 36 paradas que não
+    // existem. O `CL_TRUE` sobreviveu porque parecia necessário — a fila é
+    // in-order, e é justamente isso que o torna dispensável.
+    //
+    // O `attention()` não-residente não é tocado: este é o caminho que a
+    // produção usa (WINNEX_KV_RESIDENT), e é o medido.
+    g_api->clEnqueueWriteBuffer(impl_->q, impl_->r_q_buf, CL_FALSE, 0, q_bytes, Q,
                                 0, nullptr, nullptr);
     // ONLY the new rows cross the bus. Non-blocking: in-order queue orders them
     // before the kernel below.
@@ -2017,8 +2032,19 @@ bool ForwardGpu::attention_resident(int layer, const float* Q,
         // do servico.
         return false;
     }
+    // ── O `clFinish` DEPOIS DE UMA LEITURA `CL_TRUE` É REDUNDANTE ───────
+    //
+    // A leitura bloqueante já devolveu quando `O` está na memória do host —
+    // é o que o `CL_TRUE` significa. O `clFinish` seguinte não espera nada e
+    // custa uma chamada de driver por camada (36 por token).
+    //
+    // A mesma observação já estava escrita em `forward_gpu.cpp:2293` para o
+    // caminho `matmul` ("The read above is already CL_TRUE, so C is in host
+    // memory when this line"), e ali o `clFinish` foi removido. Aqui ficou.
+    //
+    // Não há perda de ordem: a fila é in-order e a única coisa depois desta
+    // linha é a leitura do bloco `if (prof)`, que é host-side.
     g_api->clEnqueueReadBuffer(impl_->q, ob, CL_TRUE, 0, q_bytes, O, 0, nullptr, nullptr);
-    g_api->clFinish(impl_->q);
     if (prof) {
         cl_ulong t0 = 0, t1 = 0;
         g_api->clGetEventProfilingInfo(ev, CL_PROFILING_COMMAND_START, sizeof(t0), &t0, nullptr);
