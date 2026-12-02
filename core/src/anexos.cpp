@@ -1999,8 +1999,60 @@ std::string RegistroAnexos::bloco_para_prompt_dos_trechos(
     }
     if (docs.empty()) return "";
 
+    auto origem_do_documento = [&](std::size_t d) {
+        // A MESMA REGRA DO `nome_do_documento`, num lugar só: o `shas` do WNXD
+        // carrega o sha256 (anexo) ou o nome do arquivo (corpus), e 64
+        // caracteres hexadecimais são um sha256.
+        if (d >= shas.size() || shas[d].empty()) return 0;   // desconhecida
+        const std::string& v = shas[d];
+        const bool eh_sha = v.size() == 64 &&
+            std::all_of(v.begin(), v.end(),
+                        [](unsigned char c) { return std::isxdigit(c) != 0; });
+        return eh_sha ? 1 : 2;   // 1 = anexo, 2 = corpus
+    };
     const auto r = buscar_madhava(docs, pergunta, vetores.front(),
                                   static_cast<int>(docs.size()));
+    // ── O ANEXO É RANQUEADO NO PRÓPRIO CONJUNTO (2026-12-02) ─────────────
+    //
+    // MEDIDO: `buscar_madhava` sobre o arquivo MISTO devolve NO MÁXIMO 10
+    // resultados, porque o motor do Madhava tem `k2_min = 10` — com N=41
+    // chunks, `k2 = max(10, N*0,01) = 10`. Numa disputa de 1 anexo contra 40
+    // trechos de corpus, o anexo fica em 11º e NÃO ESTÁ na resposta: o laço
+    // do bloco nunca o vê, e nenhuma cota posterior pode recuperá-lo.
+    //
+    // Medido no teste `test_quota_trechos`: com o anexo alinhado a 1,00 (1º
+    // lugar) ele aparece; a 0,60 (11º) ele desaparece. A cota não era o
+    // problema — o insumo dela era.
+    //
+    // A correção é dar ao anexo um ranking próprio: ele é pontuado contra os
+    // OUTROS TRECHOS DELE, não contra a base inteira. O corpus mantém o
+    // ranking que já tinha. Depois os dois são intercalados, e é aí que a
+    // cota de `kQuotaAnexo` passa a valer.
+    //
+    // O compromisso (`prova`) continua sendo o do ranking misto: a prova
+    // responde "nenhum documento fora do top-K alcança o corte", e ela é
+    // sobre o CONJUNTO, não sobre a origem do trecho.
+    auto resultados = r.resultados;
+    if (!r.erro.empty()) {
+        // (o ramo de erro continua abaixo, com o `r` original)
+    } else {
+        std::vector<DocumentoBusca> so_anexo;
+        for (const auto& d : docs) {
+            const std::size_t idx = static_cast<std::size_t>(d.indice);
+            if (idx >= dono.size()) continue;
+            if (origem_do_documento(dono[idx]) == 1) so_anexo.push_back(d);
+        }
+        if (!so_anexo.empty() && so_anexo.size() < docs.size()) {
+            const auto ra = buscar_madhava(so_anexo, pergunta, vetores.front(),
+                                           static_cast<int>(so_anexo.size()));
+            if (ra.erro.empty() && !ra.resultados.empty()) {
+                decltype(resultados) intercalado = ra.resultados;
+                intercalado.insert(intercalado.end(), resultados.begin(),
+                                   resultados.end());
+                resultados = std::move(intercalado);
+            }
+        }
+    }
     if (!r.erro.empty()) {
         // O MADHAVA FALHOU: o padrão é o plano B, e ele é declarado. Um
         // bloco vazio faria o anexo sumir do prompt sem aviso.
@@ -2037,13 +2089,13 @@ std::string RegistroAnexos::bloco_para_prompt_dos_trechos(
     // No modo rápido (`--busca padrao`) isto não se aplica: o rápido ranqueia
     // por sobreposição e não promete cobertura. Ele continua respondendo, e é
     // a comparação que a UI oferece.
-    if (!r.resultados.empty() &&
-        r.resultados.front().pontuacao < winnex::kPisoDeAssunto) {
+    if (!resultados.empty() &&
+        resultados.front().pontuacao < winnex::kPisoDeAssunto) {
         std::string aviso;
         aviso += "\n\n# A base de dados não cobre esta pergunta\n\n";
         aviso += "O melhor dos " + std::to_string(textos.size()) +
                  " trechos indexados alcança " +
-                 std::to_string(r.resultados.front().pontuacao).substr(0, 5) +
+                 std::to_string(resultados.front().pontuacao).substr(0, 5) +
                  " de similaridade, abaixo do piso de assunto desta base. ";
         aviso += "Nenhum trecho foi incluído porque nenhum responde à pergunta.\n\n";
         aviso += "Responda UMA frase dizendo que o material disponível não "
@@ -2120,13 +2172,53 @@ std::string RegistroAnexos::bloco_para_prompt_dos_trechos(
     // Acima disso o ganho marginal é nulo: os trechos 25..149 são os que o
     // Madhava ranqueou mais baixo, e estão ali só porque CABIAM.
     constexpr std::size_t kMaxTrechos = 24;
+    // ── O ANEXO DO VISITANTE TEM LUGAR GARANTIDO (2026-12-02) ────────────
+    //
+    // MEDIDO no demo público: um PDF de 15 MB anexado pelo visitante e a BASE
+    // PÚBLICA com 552 trechos de Goiás entram no MESMO arquivo combinado e são
+    // ranqueados juntos, sem cota por fonte. O ranking do Madhava escolhe os
+    // 24 melhores — e o anexo, com poucos trechos e vocabulário próprio,
+    // disputa contra 552 trechos de outro assunto.
+    //
+    // O sintoma que o dono da árvore relatou — *"ele tem memória permanente de
+    // seção e não lê os anexos"* — é este: o corpus não foi projetado para
+    // vencer, mas ele TEM volume.
+    //
+    // A cota é de METADE, e não "o anexo primeiro": se o anexo tem 3 trechos
+    // relevantes e o corpus tem 20 melhores para a pergunta, metade é o que
+    // deixa o visitante ver o próprio documento SEM apagar a base que o
+    // produto promete consultar.
+    //
+    // SÓ SE APLICA QUANDO HÁ OS DOIS. Um turno só de corpus (o caso comum do
+    // demo) ou só de anexo mantém exatamente o comportamento anterior — a
+    // cota não pode virar um teto de 12 para quem só tem 24.
+    constexpr std::size_t kQuotaAnexo = kMaxTrechos / 2;
+    bool tem_anexo = false, tem_corpus = false;
+    for (std::size_t i = 0; i < shas.size(); ++i) {
+        const int o = origem_do_documento(i);
+        if (o == 1) tem_anexo = true;
+        if (o == 2) tem_corpus = true;
+    }
+    const bool misto = tem_anexo && tem_corpus;
+
     int incluidos = 0;
-    for (const auto& linha : r.resultados) {
+    // DUAS PASSADAS quando o arquivo mistura as duas fontes: a primeira leva o
+    // ANEXO até a cota, a segunda completa com o que o ranking já ordenou.
+    // Com uma fonte só, `passadas = 1` e o laço é o de antes.
+    const int passadas = misto ? 2 : 1;
+    for (int passada = 0; passada < passadas; ++passada) {
+    for (const auto& linha : resultados) {
         if (linha.indice < 0 || static_cast<std::size_t>(linha.indice) >= textos.size()) {
             continue;
         }
         const std::size_t k = static_cast<std::size_t>(linha.indice);
         const std::uint32_t d = dono[k];
+        if (misto) {
+            const bool eh_do_anexo = origem_do_documento(d) == 1;
+            if (passada == 0 && !eh_do_anexo) continue;
+            if (passada == 1 && eh_do_anexo) continue;   // já contado
+            if (passada == 0 && incluidos >= static_cast<int>(kQuotaAnexo)) break;
+        }
         const std::size_t alvo = mapa_dono.empty()
             ? static_cast<std::size_t>(d)
             : (d < mapa_dono.size() ? mapa_dono[d] : anexos_.size());
@@ -2192,7 +2284,22 @@ std::string RegistroAnexos::bloco_para_prompt_dos_trechos(
         //
         // `eh_corpus` já existia e decidia o `nome_do_documento`; faltava
         // chegar ao rótulo.
-        const char* origem = eh_corpus ? "corpus" : "anexo";
+        //
+        // ── O RÓTULO É POR CHUNK, NÃO DO ARQUIVO (2026-12-02) ────────────
+        //
+        // A primeira versão usava `eh_corpus`, que é do ARQUIVO. Num turno que
+        // combina anexo e corpus — o caso do demo, onde o `_combinar_wnxc`
+        // junta os dois num arquivo só — `eh_corpus` é verdadeiro e TODO
+        // trecho saía como "(corpus)", inclusive os do anexo do visitante.
+        //
+        // O teste pegou: `test_quota_trechos`, caso "só anexo", via
+        // `corpus=10 anexo=0` num arquivo que não tinha corpus nenhum.
+        //
+        // `origem_do_documento` responde por DOCUMENTO (o sha256 é do anexo, o
+        // nome é do corpus), e é a mesma classificação que a cota usa — uma
+        // resposta só para "de onde veio este trecho".
+        const int o = origem_do_documento(d);
+        const char* origem = (o == 2) ? "corpus" : "anexo";
         std::string pedaco = std::string("## ") + rotulo + " (" + origem +
                              ")\n" + textos[k] + "\n\n";
         if (incluidos >= static_cast<int>(kMaxTrechos)) break;
@@ -2201,6 +2308,7 @@ std::string RegistroAnexos::bloco_para_prompt_dos_trechos(
         usado += pedaco.size();
         ++incluidos;
     }
+    }   // fecha a passada (2 quando o arquivo mistura anexo e corpus)
     if (incluidos == 0) return bloco_para_prompt(pergunta, turno_atual, 8);
     return bloco;
 }

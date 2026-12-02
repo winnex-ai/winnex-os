@@ -753,7 +753,7 @@ endif()
 # MEDIDO 2026-11-26: o teste existir em `tests/` e nao estar registrado e' o
 # defeito que este laco existe para evitar — `ctest` reporta verde sem rodar.
 # Uma suite a mais aqui e' uma linha; uma suite fora daqui e' cobertura falsa.
-foreach(_suite anexo busca documento http_request madhava_bd roteador)
+foreach(_suite anexo busca documento http_request madhava_bd roteador quota_trechos)
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_${_suite}.cpp")
     add_executable(test_${_suite} tests/test_${_suite}.cpp)
     target_link_libraries(test_${_suite} PRIVATE winnex_code_cpp_core)
