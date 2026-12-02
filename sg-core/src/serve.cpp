@@ -1680,6 +1680,21 @@ void atender(int fd, Motor* motor, const std::string& nome_modelo) {
             std::chrono::duration<double>(std::chrono::steady_clock::now() - inicio).count();
         std::fprintf(stderr, "[sg-core] %.1fs  prompt=%zu tok  saida=%zu tok (sse)\n",
                      segundos_sse, ids.size(), motor->bpe->encode(texto).size());
+        // ── KERNEL × ESPERA, SEPARADOS (2026-12-02) ──────────────────────
+        //
+        // `profiling_attn_ms` é a soma dos eventos de profiling dos kernels de
+        // atenção — o tempo DENTRO do device. O `[decode]` relata `attn=` por
+        // camada, que inclui as esperas em volta e não distingue as duas
+        // coisas. A diferença entre os dois números é o que se pode atacar com
+        // fila; o número do device é o que exige kernel.
+        if (motor->forward && motor->forward->profiling_attn_calls() > 0) {
+            const int n = motor->forward->profiling_attn_calls();
+            std::fprintf(stderr,
+                "[sg-core] atencao no device: %.1f ms em %d chamadas "
+                "(%.3f ms por camada); o resto do `attn=` e' espera\n",
+                motor->forward->profiling_attn_ms(), n,
+                motor->forward->profiling_attn_ms() / n);
+        }
         motor->forward->relatar_fallback();
         std::fflush(stderr);
         return;
@@ -2594,6 +2609,26 @@ int main(int argc, char** argv) {
     if (usar_gpu) {
         try {
             motor->forward->enable_gpu();
+            // ── O PROFILER DA GPU EXISTIA E NUNCA ERA LIGADO (2026-12-02) ──
+            //
+            // `ForwardEngine::profiling_enable` e `profiling_attn_ms` estão
+            // declarados e implementados desde que o evento de profiling foi
+            // criado, e `grep` mostra que NENHUM chamador os usa: o evento é
+            // alocado em `attention_resident`, medido com
+            // `clGetEventProfilingInfo`, somado em `g_prof.attn_ns` — e
+            // ninguém lê o resultado.
+            //
+            // A consequência, medida hoje: o `[decode]` diz
+            // `attn=5,00 ms` por camada, e a atenção é 60% do token. O que
+            // esse número NÃO diz é quanto é kernel e quanto é espera — e sem
+            // essa separação a próxima correção da atenção é chute. É a mesma
+            // situação do instrumento do prefill antes do §180.5: um número
+            // que parece medido e não responde a pergunta para a qual existe.
+            //
+            // Ligado com `WINNEX_PHASE_TIMERS=1`, que é o que a produção já
+            // usa — assim o custo do evento não aparece onde não é pedido.
+            if (std::getenv("WINNEX_PHASE_TIMERS") != nullptr)
+                motor->forward->profiling_enable(true);
         } catch (const std::exception& e) {
             std::fprintf(stderr, "[sg-core] opencl indisponivel: %s\n", e.what());
         }

@@ -1725,7 +1725,25 @@ void ForwardGpu::attention(const float* Q, const float* K, const float* V, float
     grow(impl_->v_buf, impl_->v_cap, kv_bytes, CL_MEM_READ_ONLY);
     grow(impl_->o_buf, impl_->o_cap, o_bytes, CL_MEM_WRITE_ONLY);
 
-    const cl_bool blocking = CL_TRUE;
+    // ── ESTE É O CAMINHO QUE A PRODUÇÃO USA, E ELE BLOQUEIA 3x POR CAMADA ─
+    //
+    // MEDIDO 2026-12-02: com `WINNEX_KV_RESIDENT=0` (o valor da unit), o
+    // `attn_res` é falso e o decode cai AQUI. O comentário logo abaixo já
+    // dizia "este é o caminho que o decode usa de fato" — e as três escritas
+    // eram `CL_TRUE`, cada uma um round-trip de GPU inteiro.
+    //
+    // A fila é IN-ORDER (sem `CL_QUEUE_OUT_OF_ORDER_EXEC_MODE_ENABLE`), então
+    // `CL_FALSE` é ordenado antes do kernel que lê os buffers: a leitura
+    // bloqueante de `O` no fim já espera tudo. Não há perda de correção, e
+    // somem dois bloqueios por camada (72 por token).
+    //
+    // O QUE ISTO **NÃO** RESOLVE, e é o gargalo de verdade: este caminho
+    // reenvia o cache K/V INTEIRO a cada camada, porque não há buffer
+    // persistente no device. Com ctx=3506 são ~28,7 MB por camada, ~1 GB por
+    // token. O caminho residente existe justamente para isso e está DESLIGADO
+    // porque aborta com `double free or corruption (out)` (reproduzido hoje;
+    // o defeito é de 2026-11-30 e continua aberto — ver §181).
+    const cl_bool blocking = CL_FALSE;
     g_api->clEnqueueWriteBuffer(impl_->q, impl_->q_buf, blocking, 0, q_bytes, Q, 0, nullptr, nullptr);
     g_api->clEnqueueWriteBuffer(impl_->q, impl_->k_buf, blocking, 0, kv_bytes, K, 0, nullptr, nullptr);
     g_api->clEnqueueWriteBuffer(impl_->q, impl_->v_buf, blocking, 0, kv_bytes, V, 0, nullptr, nullptr);
@@ -1777,8 +1795,10 @@ void ForwardGpu::attention(const float* Q, const float* K, const float* V, float
     if (err != CL_SUCCESS)
         throw std::runtime_error("ForwardGpu::attention: enqueue failed (" +
                                  std::to_string(err) + ")");
+    // A leitura bloqueante já devolveu; o `clFinish` seguinte não espera nada
+    // e custa uma chamada de driver por camada. Ver a mesma nota no caminho
+    // residente (`attention_resident`) e em `matmul`.
     g_api->clEnqueueReadBuffer(impl_->q, ob, CL_TRUE, 0, o_bytes, O, 0, nullptr, nullptr);
-    g_api->clFinish(impl_->q);
     if (prof) {
         cl_ulong t0 = 0, t1 = 0;
         g_api->clGetEventProfilingInfo(ev, CL_PROFILING_COMMAND_START, sizeof(t0), &t0, nullptr);
