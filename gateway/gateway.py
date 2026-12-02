@@ -3433,6 +3433,195 @@ async def demo_admin_memoria_grupo(request: Request, grupo: str = ""):
 
 
 # ---------------------------------------------------------------------------
+# A MEMÓRIA DE CADA CONTA — o advogado, o engenheiro, o professor
+# ---------------------------------------------------------------------------
+# O QUE ESTAVA ROMPIDO (MEDIDO 2026-12-02)
+#
+# Todo o caminho de memória era `/demo/admin/memoria/*` e `_exigir_admin`
+# devolvia 404 para conta comum. O efeito: um advogado não podia subir os
+# próprios livros e leis, um engenheiro não podia subir as normas da obra, e a
+# página não mostrava nada para eles — o painel pedia, levava 404, e ficava
+# escondido. A memória existia para UMA pessoa (o dono da árvore) numa
+# instalação feita para muitos.
+#
+# A INFRAESTRUTURA JÁ EXISTIA E NÃO PRECISOU DE NADA NOVO:
+#
+#   `registro.pode_receber(grupo, email)` lê a lista `para` do diário, e
+#   `consulta.grupos_da_conta(email)` devolve os grupos daquela conta. O turno
+#   do visitante consulta exatamente esses. Ou seja: bastava um documento com
+#   `para: [email]` existir para o turno do advogado passar a consultá-lo.
+#
+# O QUE ESTAS ROTAS FAZEM é dar a uma conta comum o direito de escrever no
+# PRÓPRIO grupo — nunca no de outra. O escopo não é um parâmetro: é derivado do
+# e-mail autenticado, e não há caminho para pedir outro.
+#
+# ── O NOME DO GRUPO É HASH, E NÃO O E-MAIL ────────────────────────────────
+#
+# Mesma regra do `memoria/README.md`: "o caminho aparece em `ls`, em log e em
+# suporte, e `contratos-2026` num nome de diretório é informação em texto
+# claro". Um e-mail no caminho de um índice é dado pessoal onde ninguém espera.
+def _grupo_da_conta(email: str) -> str:
+    """O grupo PRIVADO desta conta. Um por e-mail, derivado e não escolhido."""
+    import hashlib
+    return "conta-" + hashlib.sha256(
+        (email or "").strip().lower().encode("utf-8")).hexdigest()[:16]
+
+
+def _exigir_conta(request: Request) -> str:
+    """O e-mail autenticado, ou 401. Diferente de `_exigir_admin`: aqui a conta
+    comum é o público-alvo, e a única coisa exigida é ter sessão."""
+    email = _email_da_requisicao(request)
+    if not email:
+        raise HTTPException(status_code=401, detail="Sessão do demo inválida")
+    return email
+
+
+@app.get("/demo/memoria")
+async def demo_memoria(request: Request):
+    """O que está na memória DESTA conta: documentos, estado e progresso.
+
+    O advogado vê os livros que subiu; o engenheiro, as normas; o professor, o
+    material de aula. Devolve `{}` quando não há nada — e um painel que mostra
+    "nenhum documento" é mais honesto que um painel vazio.
+    """
+    email = _exigir_conta(request)
+    grupo = _grupo_da_conta(email)
+    progresso = await _memoria_cli("-c",
+        "import json,sys; sys.path.insert(0,'.'); import registro;"
+        "print(json.dumps(registro.progresso(sys.argv[1]), ensure_ascii=False))",
+        grupo)
+    return {"grupo": grupo, "email": email, **(progresso or {})}
+
+
+@app.post("/demo/memoria/anexar")
+async def demo_memoria_anexar(request: Request):
+    """Sobe um documento para a memória PRIVADA desta conta.
+
+    Aceita o arquivo pelo mesmo `_receber_uploads` do chat (multipart), e usa a
+    mesma ingestão da rota de admin — o que muda é o DESTINO: o grupo é
+    derivado do e-mail e a lista `para` é `[email]`. Um documento que ninguém
+    mais recebe.
+
+    O ARQUIVO NÃO É APAGADO: a fonte de verdade de um livro na memória é o que
+    foi subido, e trocar o encoder exige o original.
+    """
+    email = _exigir_conta(request)
+    grupo = _grupo_da_conta(email)
+
+    # ── DOIS CAMINHOS, E O SEGUNDO É O QUE A PÁGINA USA (2026-12-02) ──────
+    #
+    # (a) multipart: o visitante escolhe um arquivo novo e sobe.
+    # (b) JSON `{conversa, sha256}`: o documento JÁ está no servidor como
+    #     ANEXO de uma conversa desta conta. Mandá-lo de volta pelo navegador
+    #     para regravar os mesmos bytes seria o mesmo trabalho três vezes (ler,
+    #     subir, gravar), e num PDF de 100 MB é o caminho que trava.
+    #
+    # A AUTORIZAÇÃO DO (b) É A MESMA DO DOWNLOAD: o par (conversa, sha256)
+    # resolve pelo REGISTRO da sessão, e a sessão é derivada do e-mail
+    # autenticado. Não há caminho vindo do cliente que possa apontar para o
+    # anexo de outra conta — é a `_sessao_da_conversa` que decide, e ela nunca
+    # vê o e-mail de outra pessoa.
+    if (request.headers.get("content-type") or "").startswith("application/json"):
+        corpo = await request.json()
+        conversa = str(corpo.get("conversa") or "").strip() or None
+        sha = str(corpo.get("sha256") or "").strip().lower()
+        if len(sha) != 64 or any(c not in "0123456789abcdef" for c in sha):
+            raise HTTPException(status_code=400, detail="sha256 inválido")
+        sessao = _sessao_da_conversa(request, conversa)
+        if sessao is None:
+            raise HTTPException(status_code=400, detail="Conversa inválida")
+        entrada = await asyncio.to_thread(_entrada_do_registro, sessao, sha)
+        if entrada is None:
+            raise HTTPException(
+                status_code=404, detail="Anexo não encontrado nesta conversa")
+        origem = await asyncio.to_thread(_caminho_do_anexo, sessao, sha, entrada)
+        if origem is None:
+            raise HTTPException(
+                status_code=404, detail="Arquivo do anexo não está mais em disco")
+        comando = [_memoria_python(), "ingestao.py", str(origem),
+                   "--grupo", grupo, "--de", email, "--para", email]
+        tarefa = asyncio.create_task(
+            _memoria_cli(*comando, espera=3600.0), name="ingestao:conta:anexo")
+        _INGESTOES_FORTES.add(tarefa)
+        tarefa.add_done_callback(lambda t: _INGESTOES_FORTES.discard(t))
+        log.info("memoria da conta: anexo %s -> %s", sha[:12],
+                 email.split("@")[0])
+        return {"grupo": grupo,
+                "arquivos": [{"nome": entrada.get("nome") or origem.name,
+                              "estado": "enviado para vetorização"}]}
+
+    formulario = await request.form()
+    arquivos = [f for f in formulario.getlist("arquivos")
+                if getattr(f, "filename", "")]
+    if not arquivos:
+        raise HTTPException(status_code=400, detail="Nenhum arquivo")
+
+    raiz = _memoria_raiz() / "entrada"
+    raiz.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(raiz, 0o700)
+
+    lancados: list[dict] = []
+    for arquivo in arquivos:
+        dados = await arquivo.read()
+        if not dados:
+            lancados.append({"nome": arquivo.filename, "erro": "arquivo vazio"})
+            continue
+        if len(dados) > WINNEX_ANEXO_MAX:
+            lancados.append({"nome": arquivo.filename,
+                             "erro": f"passa de {WINNEX_ANEXO_MAX >> 20} MB"})
+            continue
+        digest = hashlib.sha256(dados).hexdigest()
+        destino = raiz / digest
+        destino.mkdir(parents=True, exist_ok=True, mode=0o700)
+        nome = "".join(c for c in (arquivo.filename or "arquivo")
+                       if c.isalnum() or c in "._-")[:120] or "arquivo"
+        alvo = destino / nome
+        alvo.write_bytes(dados)
+        os.chmod(alvo, 0o600)
+        comando = [_memoria_python(), "ingestao.py", str(alvo),
+                   "--grupo", grupo, "--de", email, "--para", email]
+        tarefa = asyncio.create_task(
+            _memoria_cli(*comando, espera=3600.0), name=f"ingestao:conta")
+        _INGESTOES_FORTES.add(tarefa)
+        tarefa.add_done_callback(lambda t: _INGESTOES_FORTES.discard(t))
+        lancados.append({"nome": nome, "estado": "enviado para vetorização"})
+    log.info("memoria da conta: %d arquivo(s) para %s",
+             len(lancados), email.split("@")[0])
+    return {"grupo": grupo, "arquivos": lancados}
+
+
+@app.post("/demo/memoria/limpar")
+async def demo_memoria_limpar(request: Request):
+    """Apaga a memória DESTA conta. Só a dela.
+
+    `registro.zerar` remove o escopo inteiro; `compactar` reconstrói o índice
+    sem os documentos removidos — as duas etapas são necessárias, e a segunda é
+    a que o índice deixa de entregar.
+
+    EXIGE `confirmar: true`, como a rota de admin e pelo mesmo motivo: não há
+    desfazer, e um clique acidental num botão de apagar não pode ser a
+    diferença entre ter e não ter os livros de trabalho.
+    """
+    email = _exigir_conta(request)
+    corpo = await request.json()
+    if corpo.get("confirmar") is not True:
+        raise HTTPException(status_code=400,
+            detail='limpar exige {"confirmar": true} — não há desfazer')
+    grupo = _grupo_da_conta(email)
+    zerado = await _memoria_cli("-c",
+        "import json,sys; sys.path.insert(0,'.'); import registro;"
+        "print(json.dumps(registro.zerar(de=sys.argv[1], grupo=sys.argv[2]),"
+        " ensure_ascii=False))",
+        email, grupo)
+    compactado = await _memoria_cli("-c",
+        "import json,sys; sys.path.insert(0,'.'); import ingestao;"
+        "print(json.dumps(ingestao.compactar(sys.argv[1]), ensure_ascii=False))",
+        grupo)
+    log.info("memoria da conta limpa: %s", email.split("@")[0])
+    return {"grupo": grupo, "zerado": zerado, "indice": compactado}
+
+
+# ---------------------------------------------------------------------------
 # VOZ — o microfone e o alto-falante da página
 # ---------------------------------------------------------------------------
 # Os dois serviços estão no ar e foram medidos em 2026-11-22
@@ -4289,6 +4478,39 @@ STREAM_JS = r"""
      `visibility` acompanha a transição para o painel fechado não receber
      clique nem foco quando está fora da tela — `transform` sozinho deixa o
      elemento focável. */
+  /* MINHA MEMÓRIA — o bloco onde a conta vê e gerencia o próprio material.
+     Discreto por desenho: ele é informação de operação, não o produto. */
+  .minha-memoria{
+    margin:10px 0 6px; padding:10px 10px 8px; border-radius:10px;
+    background:var(--bg-sunk); border:1px solid var(--line-soft);
+    font-size:12px;
+  }
+  .minha-memoria .mm-topo{
+    display:flex; justify-content:space-between; align-items:baseline;
+    gap:8px; margin-bottom:6px;
+  }
+  .minha-memoria .mm-titulo{font-weight:600; color:var(--text)}
+  .minha-memoria .mm-conta{color:var(--text-mute); font-size:11px; text-align:right}
+  .minha-memoria .mm-lista{margin:2px 0 8px}
+  .minha-memoria .mm-doc{
+    color:var(--text-dim); padding:2px 0; white-space:nowrap;
+    overflow:hidden; text-overflow:ellipsis;
+  }
+  .minha-memoria .mm-mais{color:var(--text-mute)}
+  .minha-memoria .mm-acoes{display:flex; gap:8px; align-items:center}
+  .minha-memoria .mm-subir{
+    cursor:pointer; color:var(--accent); border:1px solid var(--line-soft);
+    border-radius:8px; padding:3px 8px; font-size:11.5px;
+  }
+  .minha-memoria .mm-subir input{display:none}
+  .minha-memoria .mm-limpar{
+    cursor:pointer; background:none; border:1px solid var(--line-soft);
+    border-radius:8px; padding:3px 8px; font-size:11.5px;
+    color:var(--perigo, #c0392b);
+  }
+  .minha-memoria .mm-limpar[data-confirmando="1"]{
+    background:var(--perigo, #c0392b); color:#fff; border-color:transparent;
+  }
   #painel-anexos{
     position:fixed; top:0; right:0; width:330px; height:100vh;
     background:var(--bg-elev); border-left:1px solid var(--line);
@@ -6396,46 +6618,71 @@ STREAM_JS = r"""
         //
         // SÓ ADMIN: a rota responde 404 para conta comum, e o §"um botão que
         // sempre falha é pior que um botão ausente" vale aqui.
-        if (window.WNNEX_PAPEL === "admin" && a.caminho) {
+        // ── GUARDAR NA MEMÓRIA: PARA QUALQUER CONTA (2026-12-02) ────────
+        //
+        // Antes era `WNNEX_PAPEL === "admin"` e chamava a rota de admin. O
+        // efeito para o público-alvo do produto — advogado, engenheiro,
+        // professor, empresa — era não ter memória nenhuma: o botão não
+        // existia, e a rota respondia 404.
+        //
+        // Agora cada conta tem a SUA memória (`/demo/memoria/*`, escopo
+        // derivado do e-mail), e o botão aparece para quem tem sessão:
+        //
+        //   conta comum  ->  {conversa, sha256}  (o anexo já está no servidor)
+        //   admin        ->  {caminho, origem}   (o grupo é escolhido no gestor)
+        //
+        // Os dois caminhos terminam na MESMA ingestão; o que muda é o destino,
+        // e o destino de uma conta comum não é parâmetro.
+        if (a.sha256) {
           var guardar = document.createElement("button");
           guardar.type = "button";
           guardar.className = "anexo-memoria";
-          guardar.textContent = "guardar na memória";
-          guardar.title = "vetoriza este documento no grupo escolhido no "
-                        + "gestor de memória";
+          var ehAdmin = (window.WNNEX_PAPEL === "admin");
+          guardar.textContent = ehAdmin ? "guardar na memória"
+                                        : "guardar na minha memória";
+          guardar.title = ehAdmin
+            ? "vetoriza este documento no grupo escolhido no gestor de memória"
+            : "vetoriza este documento na sua memória privada, para o assistente "
+              + "consultar em qualquer conversa";
           guardar.onclick = async function () {
-            // O GRUPO VEM DO DOM, NÃO DE UMA FUNÇÃO DE OUTRO ESCOPO.
-            //
-            // `blocoDoCartao()` já existe e faz esta leitura, mas mora num
-            // IIFE IRMÃO (o do gestor de memória) e não é alcançável daqui —
-            // medido: `pintarAnexos` está no IIFE de profundidade 3 e
-            // `blocoDoCartao` no de profundidade 4. Chamá-la por nome
-            // lançaria `ReferenceError` e o guarda `typeof` o transformaria
-            // num "escolha um grupo" que nunca se resolve.
-            //
-            // O DOM é global e é a MESMA fonte que `blocoDoCartao` lê: o
-            // `dataset.grupo` que o gestor grava. Uma leitura, dois leitores.
-            var blocoMem = document.querySelector("#painel-anexos .memadmin");
-            var grupo = (blocoMem && blocoMem.dataset) ? (blocoMem.dataset.grupo || "") : "";
-            if (!grupo) {
-              if (window.WNNEX_AVISO) window.WNNEX_AVISO(
-                "escolha um grupo no gestor de memória antes de guardar");
-              return;
-            }
             guardar.disabled = true;
             guardar.textContent = "enviando…";
             try {
-              var r = await original_fetch("/demo/admin/memoria/do-arquivo", {
+              var url, corpo;
+              if (ehAdmin) {
+                // O GRUPO VEM DO DOM: `blocoDoCartao()` mora num IIFE irmão e
+                // não é alcançável daqui (medido: `pintarAnexos` está no IIFE
+                // de profundidade 3, `blocoDoCartao` no de profundidade 4).
+                var blocoMem = document.querySelector("#painel-anexos .memadmin");
+                var grupo = (blocoMem && blocoMem.dataset)
+                          ? (blocoMem.dataset.grupo || "") : "";
+                if (!grupo) {
+                  if (window.WNNEX_AVISO) window.WNNEX_AVISO(
+                    "escolha um grupo no gestor de memória antes de guardar");
+                  guardar.disabled = false;
+                  guardar.textContent = "guardar na memória";
+                  return;
+                }
+                url = "/demo/admin/memoria/do-arquivo";
+                corpo = {caminho: a.caminho, origem: "anexos", grupo: grupo};
+              } else {
+                url = "/demo/memoria/anexar";
+                corpo = {conversa: window.WNNEX_CONVERSA || "",
+                         sha256: a.sha256};
+              }
+              var r = await original_fetch(url, {
                 method: "POST",
                 credentials: "same-origin",
                 headers: {"content-type": "application/json"},
-                body: JSON.stringify({caminho: a.caminho, origem: "anexos",
-                                      grupo: grupo}),
+                body: JSON.stringify(corpo),
               });
               var d = r.ok ? await r.json() : {};
-              guardar.textContent = r.ok ? "na fila de vetorização" : "falhou";
-              if (!r.ok && window.WNNEX_AVISO) {
-                window.WNNEX_AVISO((d && d.detail) || ("HTTP " + r.status));
+              guardar.textContent = r.ok ? "na memória" : "falhou";
+              if (!r.ok) {
+                guardar.disabled = false;
+                if (window.WNNEX_AVISO) {
+                  window.WNNEX_AVISO((d && d.detail) || ("HTTP " + r.status));
+                }
               }
             } catch (e) {
               guardar.textContent = "falhou";
@@ -7870,6 +8117,156 @@ STREAM_JS = r"""
       // da aba anterior até o polling de 5 s passar.
       window.WNNEX_ATUALIZAR_ANEXOS = atualizarAnexos;
 
+      // ── A MEMÓRIA DA CONTA: LER, SUBIR, LIMPAR (2026-12-02) ───────────
+      //
+      // A pergunta do advogado é "o que o assistente já sabe sobre o meu
+      // trabalho?". Ela é respondida por `/demo/memoria`, que devolve o
+      // progresso do grupo PRIVADO daquela conta — o grupo é derivado do
+      // e-mail no servidor, e o navegador não escolhe qual.
+      //
+      // As três ações usam o mesmo endpoint que a rota de admin usa por
+      // dentro (`ingestao.py`); o que muda é o destino, e o destino de uma
+      // conta comum nunca é parâmetro.
+      window.WNNEX_MEMORIA_MINHA = async function (tentativa) {
+        // ── A FUNÇÃO NÃO DEPENDE DA ORDEM DO ARRANQUE (2026-12-02) ───────
+        //
+        // MEDIDO no navegador: o bloco existia e ficava `hidden`. Duas causas
+        // se somavam — `instalarPainel` chama esta função quando o DOM acabou
+        // de nascer, mas a identidade (`WNNEX_PAPEL`) ainda não chegou; e
+        // `iniciarComIdentidade` chama logo que a identidade chega, quando o
+        // painel pode ainda não existir.
+        //
+        // A saída não é escolher uma das duas ordens: é a função não depender
+        // de nenhuma. (a) ela não olha o papel — quem responde "tem sessão?" é
+        // o `/demo/memoria`, que devolve 401; (b) se o bloco ainda não existe,
+        // ela tenta de novo por até 3 s.
+        var bloco = document.getElementById("minha-memoria");
+        if (!bloco) {
+          var n = (tentativa || 0) + 1;
+          if (n <= 10) setTimeout(function () {
+            window.WNNEX_MEMORIA_MINHA(n);
+          }, 300);
+          return;
+        }
+        bloco.hidden = false;
+        if (window.WNNEX_LIGAR_MINHA_MEMORIA) window.WNNEX_LIGAR_MINHA_MEMORIA();
+        var lista = document.getElementById("mm-lista");
+        var conta = document.getElementById("mm-conta");
+        try {
+          var r = await original_fetch("/demo/memoria", {credentials: "same-origin"});
+          // 404/401 é o caso NORMAL de quem não tem memória — o bloco some em
+          // vez de mostrar um erro que o visitante não pode resolver.
+          if (!r.ok) { bloco.hidden = true; return; }
+          var d = await r.json();
+          var docs = d.documentos || [];
+          var vet = d.vetorizados || 0, tot = d.total || 0;
+          if (conta) {
+            conta.textContent = tot
+              ? (vet + " de " + tot + " documento" + (tot === 1 ? "" : "s")
+                 + " na memória (" + (d.percentual || 0) + "%)")
+              : "nenhum documento ainda";
+          }
+          if (lista) {
+            lista.innerHTML = "";
+            docs.slice(0, 6).forEach(function (doc) {
+              var l = document.createElement("div");
+              l.className = "mm-doc";
+              var nome = (doc.nome || doc.doc || "").toString();
+              l.textContent = nome.length > 46 ? nome.slice(0, 46) + "…" : nome;
+              l.title = nome + " — " + (doc.estado || "");
+              lista.appendChild(l);
+            });
+            if (docs.length > 6) {
+              var mais = document.createElement("div");
+              mais.className = "mm-doc mm-mais";
+              mais.textContent = "+" + (docs.length - 6) + " outro(s)";
+              lista.appendChild(mais);
+            }
+          }
+        } catch (e) {
+          bloco.hidden = true;
+        }
+      };
+
+      window.WNNEX_LIGAR_MINHA_MEMORIA = function () {
+        // ── LIGAR OS HANDLERS QUANDO O DOM EXISTE (2026-12-02) ─────────
+        //
+        // MEDIDO no navegador: `set_input_files` não produzia requisição
+        // nenhuma. A causa é a mesma do bloco `hidden` — este IIFE roda
+        // quando o SCRIPT é avaliado, e nesse instante `#mm-arquivo` ainda
+        // não existe (o painel é montado depois). O `if (campo)` era falso e
+        // os dois `onclick`/`onchange` nunca eram ligados.
+        //
+        // Agora quem liga é `WNNEX_MEMORIA_MINHA`, que já espera o bloco
+        // aparecer. O `data-ligado` impede ligar duas vezes no mesmo
+        // elemento — dois `onchange` no mesmo input fariam dois uploads.
+        if (window.__mmLigado) return;
+        var campo = document.getElementById("mm-arquivo");
+        if (campo) {
+          window.__mmLigado = true;
+          campo.onchange = async function () {
+            if (!campo.files || !campo.files.length) return;
+            var fd = new FormData();
+            for (var i = 0; i < campo.files.length; i++) {
+              fd.append("arquivos", campo.files[i]);
+            }
+            var rotulo = campo.parentNode.querySelector("span");
+            var antes = rotulo ? rotulo.textContent : "";
+            if (rotulo) rotulo.textContent = "enviando…";
+            try {
+              var r = await original_fetch("/demo/memoria/anexar", {
+                method: "POST", credentials: "same-origin", body: fd,
+              });
+              var d = r.ok ? await r.json() : {};
+              if (r.ok) {
+                if (window.WNNEX_AVISO) window.WNNEX_AVISO(
+                  "documento na fila de vetorização — ele fica consultável "
+                  + "assim que o índice terminar");
+                setTimeout(window.WNNEX_MEMORIA_MINHA, 8000);
+              } else if (window.WNNEX_AVISO) {
+                window.WNNEX_AVISO((d && d.detail) || ("HTTP " + r.status));
+              }
+            } catch (e) {
+              if (window.WNNEX_AVISO) window.WNNEX_AVISO("falhou o envio");
+            }
+            if (rotulo) rotulo.textContent = antes;
+            campo.value = "";
+          };
+        }
+        var limpar = document.getElementById("mm-limpar");
+        if (limpar) {
+          limpar.onclick = async function () {
+            // CONFIRMAÇÃO EM DUAS ETAPAS, no próprio botão: um `confirm()` do
+            // navegador bloqueia a conversa, e um botão que apaga sem
+            // perguntar perde os livros de trabalho de alguém.
+            if (limpar.dataset.confirmando !== "1") {
+              limpar.dataset.confirmando = "1";
+              limpar.textContent = "confirmar? apaga tudo";
+              setTimeout(function () {
+                limpar.dataset.confirmando = "0";
+                limpar.textContent = "limpar memória";
+              }, 6000);
+              return;
+            }
+            limpar.disabled = true;
+            try {
+              var r = await original_fetch("/demo/memoria/limpar", {
+                method: "POST", credentials: "same-origin",
+                headers: {"content-type": "application/json"},
+                body: JSON.stringify({confirmar: true}),
+              });
+              if (r.ok) {
+                if (window.WNNEX_AVISO) window.WNNEX_AVISO("memória limpa");
+                window.WNNEX_MEMORIA_MINHA();
+              }
+            } catch (e) { /* a próxima leitura mostra o estado real */ }
+            limpar.disabled = false;
+            limpar.dataset.confirmando = "0";
+            limpar.textContent = "limpar memória";
+          };
+        }
+      };
+
       if (document.getElementById("painel-anexos")) return;
 
       var painel = document.createElement("aside");
@@ -7899,6 +8296,33 @@ STREAM_JS = r"""
         // este documento vai fazer" respondível num só lugar — antes a fila
         // ficava acima do campo de texto e o painel nunca a mostrava.
         + "<div class='fila-anexos' id='fila-anexos'></div>"
+        // ── A MEMÓRIA DA CONTA, AQUI E NÃO NUM PAINEL À PARTE ────────────
+        //
+        // O público do produto — advogado, engenheiro, professor, empresa —
+        // precisa subir o próprio material e VER o que já subiu. Um painel
+        // separado esconderia a única pergunta que ele faz ("o que o
+        // assistente já sabe sobre o meu trabalho?") atrás de outro clique.
+        //
+        // O bloco é preenchido por `WNNEX_MEMORIA_MINHA()`, que lê
+        // `/demo/memoria`. Para conta sem memória ele mostra "nenhum
+        // documento" — que é informação, não erro.
+        + "<div class='minha-memoria' id='minha-memoria' hidden>"
+        +   "<div class='mm-topo'>"
+        +     "<span class='mm-titulo'>Minha memória</span>"
+        +     "<span class='mm-conta' id='mm-conta'></span>"
+        +   "</div>"
+        +   "<div class='mm-lista' id='mm-lista'></div>"
+        +   "<div class='mm-acoes'>"
+        +     "<label class='mm-subir' title='vetoriza um livro, uma lei ou uma "
+        +       "biblioteca na sua memória privada'>"
+        +       "<input type='file' multiple id='mm-arquivo'>"
+        +       "<span>subir documento</span>"
+        +     "</label>"
+        +     "<button class='mm-limpar' type='button' id='mm-limpar' "
+        +       "title='apaga TODA a sua memória — não há desfazer'>"
+        +       "limpar memória</button>"
+        +   "</div>"
+        + "</div>"
         // OS ARQUIVOS VÊM PRIMEIRO — e o resto fica guardado.
         //
         // MEDIDO 2026-11-17, pelo relato do usuário: "a barra de documentos era
@@ -8131,6 +8555,18 @@ STREAM_JS = r"""
       instalarArrasto(painel);
       instalarArrastoDeArquivos(painel);
       restaurarPosicao();
+      // ── A MEMÓRIA DA CONTA, DEPOIS DO PAINEL EXISTIR (2026-12-02) ───────
+      //
+      // MEDIDO no navegador: `iniciarComIdentidade` chamava
+      // `WNNEX_MEMORIA_MINHA()` quando a identidade chegava, e o painel ainda
+      // não tinha sido criado — o bloco `#minha-memoria` não existia, a função
+      // saía pelo `if (!bloco) return`, e o visitante via os botões de subir e
+      // limpar? Não: via NADA, porque o bloco inteiro ficava `hidden`.
+      //
+      // A chamada aqui é a que garante a ordem: o DOM do painel acabou de ser
+      // criado duas linhas acima. A de `iniciarComIdentidade` continua, para o
+      // caso em que o painel já exista e a identidade chegue depois.
+      if (window.WNNEX_MEMORIA_MINHA) window.WNNEX_MEMORIA_MINHA();
       // A FILA PODE TER SIDO PREENCHIDA ANTES DESTE PAINEL EXISTIR.
       //
       // `instalarCompositor` roda no carregamento e o visitante pode anexar
@@ -10202,6 +10638,22 @@ STREAM_JS = r"""
       carregarIdentidade().then(function () {
         instalarAbas();
         if (window.WNNEX_RECUPERAR_CONVERSA) window.WNNEX_RECUPERAR_CONVERSA();
+        // ── A MEMÓRIA DA CONTA, COM TENTATIVAS (2026-12-02) ─────────────
+        //
+        // MEDIDO no navegador: uma chamada só não basta. O painel de anexos é
+        // montado por mais de um caminho, e `instalarPainel` RETORNA CEDO
+        // quando `#painel-anexos` já existe — de modo que a chamada que eu
+        // pus no fim dele não roda nesse caminho. Depender de "qual função
+        // montou o painel primeiro" é o mesmo defeito em outra forma.
+        //
+        // Três tentativas espaçadas custam nada (a função sai por `return`
+        // quando já desenhou) e não dependem da ordem: o bloco aparece em
+        // qualquer um dos caminhos.
+        [0, 800, 2500].forEach(function (ms) {
+          setTimeout(function () {
+            if (window.WNNEX_MEMORIA_MINHA) window.WNNEX_MEMORIA_MINHA();
+          }, ms);
+        });
       }, function () {
         instalarAbas();
         if (window.WNNEX_RECUPERAR_CONVERSA) window.WNNEX_RECUPERAR_CONVERSA();
