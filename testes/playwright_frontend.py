@@ -304,6 +304,125 @@ def caso_11(pag, ctx):
     exigir(r["leitura"], "a página não lê `meta.prova` em lugar nenhum")
 
 
+
+# ---------------------------------------------------------------------------
+# 12 — os painéis começam ABAIXO da navegação
+# ---------------------------------------------------------------------------
+@caso(12, "nenhum painel lateral cobre a navegação")
+def caso_12(pag, ctx):
+    criar_conta_pela_interface(pag, f"fe12.{uuid.uuid4().hex[:8]}@exemplo.com",
+                               "FrontEndDeTeste123")
+    time.sleep(3)
+    r = pag.evaluate("""() => {
+        const abas = document.getElementById('abas');
+        if (!abas) return {erro: 'sem #abas'};
+        const fundo = abas.getBoundingClientRect().bottom;
+        const paineis = ['painel-anexos','explorador','painel-historico',
+                         'painel-auditoria'];
+        const maus = [];
+        for (const id of paineis) {
+            const e = document.getElementById(id);
+            if (!e) continue;
+            const topo = e.getBoundingClientRect().top;
+            // O painel pode estar fechado (fora da tela); só interessa o que
+            // está ABERTO e começa acima do fundo da navegação.
+            if (topo < fundo - 1) maus.push(id + ' topo=' + Math.round(topo));
+        }
+        return {fundo: Math.round(fundo), maus};
+    }""")
+    exigir("erro" not in r, r.get("erro", ""))
+    exigir(not r["maus"],
+           f"painel(is) começando sob a navegação (fundo={r['fundo']}): {r['maus']}")
+
+
+# ---------------------------------------------------------------------------
+# 13 — apagar conversa limpa TUDO
+# ---------------------------------------------------------------------------
+@caso(13, "apagar a conversa apaga os quatro arquivos, inclusive ultima_pergunta")
+def caso_13(pag, ctx):
+    import hashlib
+    from pathlib import Path
+    email = f"fe13.{uuid.uuid4().hex[:8]}@exemplo.com"
+    criar_conta_pela_interface(pag, email, "FrontEndDeTeste123")
+    time.sleep(2)
+    # O servidor deriva o diretório de (email, conversa). Criar os arquivos
+    # aqui é montar o estado que um turno real deixaria.
+    conv = "conv-do-teste-13"
+    chave = hashlib.sha256((email + "\x00" + conv).encode()).hexdigest()[:16]
+    d = Path.home() / ".winnex-agent" / "sessions" / ("conv-" + chave)
+    d.mkdir(parents=True, exist_ok=True)
+    for nome, conteudo in (("historico.jsonl", '{"p":"oi","r":"ola"}\n'),
+                           ("anexos.jsonl", '{"sha":"x"}\n'),
+                           ("metodo.txt", "madhava"),
+                           ("ultima_pergunta.txt", "oi")):
+        (d / nome).write_text(conteudo, encoding="utf-8")
+
+    r = pag.evaluate("""async (args) => {
+        const resp = await fetch('/demo/conversa?conversa=' + encodeURIComponent(args.conv),
+                                 {method: 'DELETE', credentials: 'same-origin'});
+        let corpo = {};
+        try { corpo = await resp.json(); } catch (e) {}
+        return {status: resp.status, apagados: corpo.apagados || []};
+    }""", {"conv": conv})
+    exigir(r["status"] == 200, f"DELETE respondeu {r['status']}")
+    restantes = sorted(p.name for p in d.iterdir()) if d.exists() else []
+    exigir(not restantes,
+           f"arquivo(s) sobreviveram ao DELETE: {restantes}")
+
+
+# ---------------------------------------------------------------------------
+# 14 — o explorador abre, alinha e lista
+# ---------------------------------------------------------------------------
+@caso(14, "o explorador abre alinhado e mostra a árvore")
+def caso_14(pag, ctx):
+    criar_conta_pela_interface(pag, f"fe14.{uuid.uuid4().hex[:8]}@exemplo.com",
+                               "FrontEndDeTeste123")
+    time.sleep(2)
+    alca = pag.locator("#explorador-abrir")
+    exigir(alca.count() > 0, "não existe a alça do explorador")
+    alca.click()
+    time.sleep(2)
+    r = pag.evaluate("""() => {
+        const e = document.getElementById('explorador');
+        if (!e) return {erro: 'sem explorador'};
+        const q = e.getBoundingClientRect();
+        const abas = document.getElementById('abas');
+        const fundo = abas ? abas.getBoundingClientRect().bottom : 0;
+        const topo = e.querySelector('.topo');
+        return {aberto: q.left > -1, topo: Math.round(q.top),
+                fundoNav: Math.round(fundo),
+                topoDoTopo: topo ? Math.round(topo.getBoundingClientRect().top) : null,
+                texto: (e.querySelector('.arvore') || {}).innerText || ''};
+    }""")
+    exigir("erro" not in r, r.get("erro", ""))
+    exigir(r["aberto"], "o explorador não abriu com o clique na alça")
+    exigir(r["topo"] >= r["fundoNav"] - 1,
+           f"o explorador começa em {r['topo']}, sob a navegação (fundo {r['fundoNav']})")
+    exigir(r["texto"].strip() != "", "a árvore do explorador está vazia")
+
+
+# ---------------------------------------------------------------------------
+# 15 — a lista de histórico reflete o servidor
+# ---------------------------------------------------------------------------
+@caso(15, "a lista de histórico lê o servidor, não só o navegador")
+def caso_15(pag, ctx):
+    criar_conta_pela_interface(pag, f"fe15.{uuid.uuid4().hex[:8]}@exemplo.com",
+                               "FrontEndDeTeste123")
+    time.sleep(2)
+    # O endpoint que a lista consome tem de responder 200 e um objeto com
+    # `turnos` — é o contrato que a página usa.
+    r = pag.evaluate("""async () => {
+        const resp = await fetch('/demo/historico?conversa=conv-x', {credentials:'same-origin'});
+        let corpo = {};
+        try { corpo = await resp.json(); } catch (e) {}
+        return {status: resp.status, temTurnos: Array.isArray(corpo.turnos),
+                total: corpo.total};
+    }""")
+    exigir(r["status"] == 200, f"/demo/historico respondeu {r['status']}")
+    exigir(r["temTurnos"], "a resposta não tem `turnos` como lista")
+    exigir(r["total"] is not None, "a resposta não diz o total")
+
+
 # ---------------------------------------------------------------------------
 # O executor
 # ---------------------------------------------------------------------------

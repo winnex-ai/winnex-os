@@ -2631,7 +2631,21 @@ async def demo_historico(request: Request):
 #: `anexos.jsonl` é o registro de anexos, que também é da conversa. O METODO
 #: (`metodo.txt`) sai junto: deixá-lo faria a aba "renascida" com o selo de
 #: busca de uma conversa que não existe mais.
-_APAGAVEIS_DA_CONVERSA = ("historico.jsonl", "anexos.jsonl", "metodo.txt")
+#: O que `DELETE /demo/conversa` apaga.
+#:
+#: ── `ultima_pergunta.txt` FALTAVA, E ISSO DEIXAVA A CONVERSA "MEIO VIVA"
+#:    (MEDIDO 2026-12-02) ─────────────────────────────────────────────────
+#:
+#: O visitante apagava a conversa, a lista de histórico esvaziava, e o
+#: `ultima_pergunta.txt` continuava no disco. Ele é lido por
+#: `ler_ultima_pergunta` (gateway.py:1672), que alimenta `--escada` e o
+#: painel de medição — então uma conversa "apagada" continuava com pergunta,
+#: e o próximo turno daquela aba herdava a pergunta de antes.
+#:
+#: É a §"apagar metade é pior que não apagar" que o próprio docstring da
+#: rota invoca: o visitante acredita que apagou.
+_APAGAVEIS_DA_CONVERSA = ("historico.jsonl", "anexos.jsonl", "metodo.txt",
+                          "ultima_pergunta.txt")
 
 
 @app.post("/demo/conversa/turno/apagar")
@@ -4517,10 +4531,22 @@ STREAM_JS = r"""
      * seria coberto pela barra de 38px. O `padding-top` devolve o espaço, e
      * o `top:0` fica — é o mesmo desenho de gaveta, só sem esconder a
      * navegação. */
-    position:fixed; top:0; right:0; width:330px; height:100vh;
+    /* ABAIXO DA NAVEGAÇÃO, E NÃO SOB ELA (2026-12-02, 2ª tentativa).
+     *
+     * A primeira correção pôs `padding-top:46px` e manteve `top:0`. MEDIDO no
+     * navegador: `#abas` começa em **top=55** (há um header de 55px acima), e
+     * o título do painel em 46..73 caía exatamente na faixa das abas
+     * (55..93) — com `z-index:45` nelas o título sumia.
+     *
+     * Agora o painel começa no FUNDO da navegação, e a altura é o que resta.
+     * `--nav-altura` é medida em JS (`ajustarAlturaDaNavegacao`), porque em
+     * tela estreita a barra quebra em duas linhas e um 93 fixo voltaria a
+     * errar. O 93 é só o padrão antes do JS rodar. */
+    position:fixed; top:var(--nav-altura, 93px); right:0; width:330px;
+    height:calc(100vh - var(--nav-altura, 93px));
     background:var(--bg-elev); border-left:1px solid var(--line);
     box-shadow:-8px 0 24px #0006;
-    padding:46px 15px 24px; overflow-y:auto; z-index:40;
+    padding:16px 15px 24px; overflow-y:auto; z-index:40;
     font-size:12px;
     transform:translateX(100%);
     visibility:hidden;
@@ -4709,7 +4735,8 @@ STREAM_JS = r"""
   }
   #explorador-abrir:hover{color:var(--accent); border-color:var(--accent)}
   #explorador-abrir.aberto{left:300px}
-  #explorador{position:fixed; top:0; left:0; bottom:0; width:300px; z-index:40;
+  #explorador{position:fixed; top:var(--nav-altura, 93px); left:0; bottom:0;
+    width:300px; z-index:40;
     background:var(--bg-elev); border-right:1px solid var(--line);
     transform:translateX(-100%); transition:transform .28s cubic-bezier(.4,0,.2,1);
     display:flex; flex-direction:column; box-shadow:3px 0 16px #0006}
@@ -5288,7 +5315,8 @@ STREAM_JS = r"""
      alça) — mas do lado esquerdo, porque as duas não devem se sobrepor: quem
      abre o histórico e os anexos ao mesmo tempo veria uma cobrir a outra. */
   #painel-historico{
-    position:fixed; top:0; left:0; width:330px; height:100vh;
+    position:fixed; top:var(--nav-altura, 93px); left:0; width:330px;
+    height:calc(100vh - var(--nav-altura, 93px));
     background:var(--bg-elev); border-right:1px solid var(--line);
     box-shadow:8px 0 24px #0006;
     padding:16px 15px 24px; overflow-y:auto; z-index:40;
@@ -5352,7 +5380,8 @@ STREAM_JS = r"""
    * mudança, e a segunda é sempre a que fica para trás.
    */
   #painel-auditoria{
-    position:fixed; top:0; left:0; width:330px; height:100vh;
+    position:fixed; top:var(--nav-altura, 93px); left:0; width:330px;
+    height:calc(100vh - var(--nav-altura, 93px));
     background:var(--bg-elev); border-right:1px solid var(--line);
     box-shadow:8px 0 24px #0006;
     padding:16px 15px 24px; overflow-y:auto; z-index:41;
@@ -10648,12 +10677,37 @@ STREAM_JS = r"""
       }).observe(area, { attributes: true, attributeFilter: ["hidden"] });
     })();
 
+    // ── A ALTURA DA NAVEGAÇÃO, MEDIDA E NÃO SUPOSTA (2026-12-02) ────────
+    //
+    // Os quatro painéis laterais são `position:fixed`, e a navegação está no
+    // fluxo normal (header de 55px + barra de 38px). Um `top:0` põe o painel
+    // POR CIMA do header e das abas; um `top:93px` fixo acerta no desktop e
+    // erra quando a barra quebra em duas linhas.
+    //
+    // Aqui o valor é medido do próprio layout e publicado como `--nav-altura`,
+    // que os painéis consomem. Uma fonte, quatro consumidores.
+    function ajustarAlturaDaNavegacao() {
+      var abas = document.getElementById("abas");
+      if (!abas) return;
+      var fundo = Math.round(abas.getBoundingClientRect().bottom);
+      if (fundo > 0) {
+        document.documentElement.style.setProperty("--nav-altura", fundo + "px");
+      }
+    }
+    window.WNNEX_AJUSTAR_NAV = ajustarAlturaDaNavegacao;
+    if (window.ResizeObserver && document.getElementById("abas")) {
+      new ResizeObserver(ajustarAlturaDaNavegacao)
+        .observe(document.getElementById("abas"));
+    }
+    window.addEventListener("resize", ajustarAlturaDaNavegacao);
+
     function iniciarComIdentidade() {
       // Ordem: identidade (define papel/modo), abas (define WNNEX_CONVERSA),
       // e só então a conversa — que precisa do id da aba para saber o que
       // recuperar. Recarregar a página reabre a última aba e a conversa dela.
       carregarIdentidade().then(function () {
         instalarAbas();
+        ajustarAlturaDaNavegacao();
         if (window.WNNEX_RECUPERAR_CONVERSA) window.WNNEX_RECUPERAR_CONVERSA();
         // ── A MEMÓRIA DA CONTA, COM TENTATIVAS (2026-12-02) ─────────────
         //
