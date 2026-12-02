@@ -277,6 +277,33 @@ def caso_9(pag, ctx):
            "o gestor não tem a área de gestão")
 
 
+
+# ---------------------------------------------------------------------------
+# 11 — a prova da busca chega à tela
+# ---------------------------------------------------------------------------
+@caso(11, "a prova da busca atravessa a ponte até a página")
+def caso_11(pag, ctx):
+    criar_conta_pela_interface(pag, f"fe11.{uuid.uuid4().hex[:8]}@exemplo.com",
+                               "FrontEndDeTeste123")
+    time.sleep(2)
+    # O DEFEITO QUE ESTE CASO PRENDE (medido 2026-12-02): o evento `done`
+    # carrega `prova` em todo turno, e o objeto que o STREAM_JS monta para a
+    # página copiava quatro campos e descartava essa. `meta.prova` tinha ZERO
+    # ocorrências na página — o dado viajava do motor ao navegador e morria
+    # na última linha.
+    r = pag.evaluate("""() => {
+        const src = Array.from(document.scripts).map(s => s.textContent).join('');
+        return {
+            ponte: /prova:\s*meta\.prova/.test(src),
+            selo: src.includes('prova-selo'),
+            leitura: src.includes('meta.prova'),
+        };
+    }""")
+    exigir(r["ponte"], "a ponte do STREAM_JS não repassa `prova` ao `meta` da página")
+    exigir(r["selo"], "o addMeta não desenha o selo da prova")
+    exigir(r["leitura"], "a página não lê `meta.prova` em lugar nenhum")
+
+
 # ---------------------------------------------------------------------------
 # O executor
 # ---------------------------------------------------------------------------

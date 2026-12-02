@@ -225,6 +225,13 @@ main{flex:1 1 auto; overflow-y:auto; scroll-behavior:smooth}
   letter-spacing:.02em;
 }
 .meta b{color:var(--text-dim); font-weight:500}
+/* O SELO DA PROVA — discreto, e a cor diz o estado sem escrever duas vezes.
+   Verde quando a busca foi provada; neutro quando não fechou. A ausência do
+   selo é o turno sem busca, e é diferente dos dois. */
+.meta .prova-selo{
+  cursor:help; border-bottom:1px dotted var(--line-soft); padding-bottom:1px;
+}
+.meta .prova-selo.provada{ color:var(--accent) }
 .meta .tool{
   border:1px solid var(--line-soft); border-radius:999px;
   padding:1px 8px; color:var(--text-dim);
@@ -1690,6 +1697,34 @@ function addMeta(turn, meta) {
     const t = el("span");
     t.append("turnos ", el("b", "", String(meta.turnos)));
     box.appendChild(t);
+  }
+  // ── A PROVA DA BUSCA, QUE NUNCA ERA DESENHADA (2026-12-02) ─────────────
+  //
+  // MEDIDO: `/demo/prova` responde a frase do §17 — "recall é garantia
+  // provável por consulta, não média de benchmark" —, o evento `done` a
+  // carrega em todo turno, e nenhuma tela a mostrava. Era a rota solta mais
+  // cara do §186.1: o diferencial do produto invisível na interface.
+  //
+  // Três estados, e os três são DIFERENTES — é a regra do §4 do memoria/:
+  //   pode_provar === true   a busca foi provada completa: "provada"
+  //   pode_provar === false  a prova não fecha, e o MOTIVO é dito
+  //   ausente                o turno não teve busca: nada é escrito
+  //
+  // Escrever "provada" quando o campo é `undefined` seria a mentira que o
+  // produto existe para não ter.
+  if (meta.prova && typeof meta.prova === "object") {
+    const p = meta.prova;
+    const t = el("span", "prova-selo");
+    if (p.pode_provar === true) {
+      t.textContent = "· busca provada";
+      t.title = (p.garantia || "o top-K devolvido é o top-K global")
+              + (p.escopo ? " — " + p.escopo : "");
+      t.classList.add("provada");
+    } else if (p.pode_provar === false) {
+      t.textContent = "· busca não provada";
+      t.title = p.motivo || "a prova não pôde ser calculada";
+    }
+    if (t.textContent) box.appendChild(t);
   }
   if (meta.textoParaFalar) {
     const falar = document.createElement("button");

@@ -11340,10 +11340,25 @@ STREAM_JS = r"""
       //
       // Os passos vão pelo acordeão (`window.__passosDaRodada`), que é onde
       // eles são legíveis.
+      // ── A PROVA DE EXCLUSÃO ATRAVESSA A PONTE (2026-12-02) ────────────
+      //
+      // MEDIDO: o evento `done` carrega `prova` (pode_provar, motivo,
+      // garantia, escopo) — o servidor a calcula em TODO turno — e este
+      // objeto copiava QUATRO campos: a prova era descartada aqui, e
+      // `meta.prova` tinha ZERO ocorrências na página. O dado viajava do
+      // motor até o navegador e morria na última linha.
+      //
+      // É a §32 na interface: a peça existe, o dado chega, o destino não.
+      // `/demo/prova` responde a pergunta do §17 — "recall é garantia
+      // provável por consulta" — e era a rota solta mais cara do §186.1.
       resultadosSse[identificador] = {
         ok: true, estado: "pronto", texto: texto,
         meta: { ms: meta.duration_ms, turnos: meta.num_turns,
-                ferramentas: [], custo_usd: meta.cost_usd }
+                ferramentas: [], custo_usd: meta.cost_usd,
+                // `undefined` quando o turno não teve prova: a página
+                // distingue "não sei" de "provado", e um campo ausente é
+                // mais honesto que um `false` inventado.
+                prova: meta.prova }
       };
       return new Response(JSON.stringify({ ok: true, id: identificador, estado: "na_fila" }),
         { status: 200, headers: { "content-type": "application/json" } });
