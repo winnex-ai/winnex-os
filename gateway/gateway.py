@@ -8613,6 +8613,11 @@ STREAM_JS = r"""
       // criado duas linhas acima. A de `iniciarComIdentidade` continua, para o
       // caso em que o painel já exista e a identidade chegue depois.
       if (window.WNNEX_MEMORIA_MINHA) window.WNNEX_MEMORIA_MINHA();
+      // A ALTURA DA NAVEGAÇÃO TAMBÉM AQUI: MEDIDO, o `carregarIdentidade()
+      // .then` não basta — `--nav-altura` ficava vazia e só o fallback de
+      // 93px valia, o que erra quando a barra de abas quebra em duas linhas.
+      // Neste ponto o `#abas` já existe com certeza.
+      if (window.WNNEX_AJUSTAR_NAV) window.WNNEX_AJUSTAR_NAV();
       // A FILA PODE TER SIDO PREENCHIDA ANTES DESTE PAINEL EXISTIR.
       //
       // `instalarCompositor` roda no carregamento e o visitante pode anexar
@@ -10553,7 +10558,15 @@ STREAM_JS = r"""
     }
 
     function instalarAbas() {
-      if (document.getElementById("abas")) { abasSincronizar(); return; }
+      if (document.getElementById("abas")) {
+        abasSincronizar();
+        // O CAMINHO DE RETORNO TAMBÉM MEDE (2026-12-02). Quando `#abas` já
+        // existe (outra chamada a criou), a função sai por aqui — e era este
+        // `return` que deixava `--nav-altura` vazia em tela estreita, onde a
+        // barra ocupa 110px e o painel ficava em 93 cobrindo 17px dela.
+        if (window.WNNEX_AJUSTAR_NAV) window.WNNEX_AJUSTAR_NAV();
+        return;
+      }
       var barra = document.createElement("nav");
       barra.id = "abas";
       // FORA do `main`, e por isso FIXA.
@@ -10578,6 +10591,16 @@ STREAM_JS = r"""
       }
       abasPintar();
       abasSincronizar();
+      // A NAVEGAÇÃO ACABOU DE NASCER — MEDIR AGORA (2026-12-02).
+      //
+      // As chamadas em `load` e no `setTimeout(300)` rodam ANTES do login,
+      // quando `#abas` ainda não existe: a função sai por `if (!abas) return`
+      // e `--nav-altura` fica vazia. O efeito é que só o fallback de 93px
+      // valia, e ele erra quando a barra de abas quebra em duas linhas numa
+      // tela estreita — os painéis voltariam a cobrir a navegação.
+      //
+      // Aqui é o único ponto em que a barra existe com certeza.
+      if (window.WNNEX_AJUSTAR_NAV) window.WNNEX_AJUSTAR_NAV();
       // O painel do histórico precisa da barra EXISTINDO (ele põe o botão
       // "histórico" nela), então vem depois de `abasPintar`/`abasSincronizar`.
       if (window.WNNEX_INSTALAR_HISTORICO) window.WNNEX_INSTALAR_HISTORICO();
@@ -10695,11 +10718,34 @@ STREAM_JS = r"""
       }
     }
     window.WNNEX_AJUSTAR_NAV = ajustarAlturaDaNavegacao;
-    if (window.ResizeObserver && document.getElementById("abas")) {
-      new ResizeObserver(ajustarAlturaDaNavegacao)
-        .observe(document.getElementById("abas"));
+    // O OBSERVADOR ESPERA O `#abas` NASCER (2026-12-02).
+    //
+    // A versão anterior só observava se `#abas` já existisse no instante do
+    // parse — e ele é criado no LOGIN, então o observador nunca era instalado.
+    // Aqui o MutationObserver do `body` instala o do `#abas` quando ele
+    // aparece, e se desliga depois. É o que faz a barra que quebra em duas
+    // linhas (tela estreita) ajustar o painel em vez de deixá-lo sob ela.
+    if (window.ResizeObserver && window.MutationObserver) {
+      var vigiaAbas = function () {
+        var abas = document.getElementById("abas");
+        if (!abas) return false;
+        new ResizeObserver(ajustarAlturaDaNavegacao).observe(abas);
+        ajustarAlturaDaNavegacao();
+        return true;
+      };
+      if (!vigiaAbas()) {
+        var obs = new MutationObserver(function () {
+          if (vigiaAbas()) obs.disconnect();
+        });
+        obs.observe(document.body, { childList: true, subtree: true });
+      }
     }
     window.addEventListener("resize", ajustarAlturaDaNavegacao);
+    // Duas chamadas independentes do caminho de identidade: `load` e um tique
+    // depois. Uma delas sempre roda, e a função é barata (um
+    // `getBoundingClientRect` e um `setProperty`).
+    window.addEventListener("load", ajustarAlturaDaNavegacao);
+    setTimeout(ajustarAlturaDaNavegacao, 300);
 
     function iniciarComIdentidade() {
       // Ordem: identidade (define papel/modo), abas (define WNNEX_CONVERSA),

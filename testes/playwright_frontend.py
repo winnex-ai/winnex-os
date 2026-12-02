@@ -423,6 +423,38 @@ def caso_15(pag, ctx):
     exigir(r["total"] is not None, "a resposta não diz o total")
 
 
+
+# ---------------------------------------------------------------------------
+# 16 — em tela ESTREITA, onde a barra de abas quebra em duas linhas
+# ---------------------------------------------------------------------------
+@caso(16, "em tela estreita o painel acompanha a altura real da navegação")
+def caso_16(pag, ctx):
+    # MEDIDO 2026-12-02: a 390px a barra de abas ocupa 110px (quebra em duas
+    # linhas) e o painel ficava em 93 — o `--nav-altura` nunca era medido
+    # porque o observador só se instalava se `#abas` já existisse no parse, e
+    # ele nasce no LOGIN. Resultado: 17px de navegação cobertos, e é a
+    # degradação que o visitante vê ao estreitar a janela.
+    pag.set_viewport_size({"width": 390, "height": 844})
+    criar_conta_pela_interface(pag, f"fe16.{uuid.uuid4().hex[:8]}@exemplo.com",
+                               "FrontEndDeTeste123")
+    time.sleep(3)
+    r = pag.evaluate("""() => {
+        const abas = document.getElementById('abas');
+        const painel = document.getElementById('painel-anexos');
+        if (!abas || !painel) return {erro: 'faltam elementos'};
+        const fundo = Math.round(abas.getBoundingClientRect().bottom);
+        const topo = Math.round(painel.getBoundingClientRect().top);
+        return {navVar: getComputedStyle(document.documentElement)
+                  .getPropertyValue('--nav-altura').trim(),
+                fundo, topo, cobre: fundo - topo};
+    }""")
+    exigir("erro" not in r, r.get("erro", ""))
+    exigir(r["navVar"] != "",
+           "--nav-altura não foi medida em tela estreita")
+    exigir(r["cobre"] <= 0,
+           f"o painel cobre {r['cobre']}px da navegação (fundo={r['fundo']}, topo={r['topo']})")
+
+
 # ---------------------------------------------------------------------------
 # O executor
 # ---------------------------------------------------------------------------
