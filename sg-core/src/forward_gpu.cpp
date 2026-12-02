@@ -1983,7 +1983,22 @@ bool ForwardGpu::attention_resident(int layer, const float* Q,
     // lugares lembrar do mesmo fato é a que falha.
     auto grow = [&](cl_mem& buf, size_t& cap, size_t need, cl_mem_flags f) {
         if (cap >= need && buf) return;
-        if (buf) g_api->clReleaseMemObject(buf);
+        // ── ESPERAR A FILA ANTES DE SOLTAR (2026-12-02) ─────────────────
+        //
+        // Mesma classe do `release_kv`: `clReleaseMemObject` num buffer que
+        // ainda é alvo de comando enfileirado é comportamento indefinido. O
+        // driver mantém estruturas internas no heap DO PROCESSO, e o sintoma
+        // aparece como `double free or corruption (out)` do glibc — não como
+        // erro do OpenCL.
+        //
+        // O `r_o_buf` é alvo do kernel de atenção; o `r_q_buf` é origem de
+        // uma escrita que agora é `CL_FALSE`. Nenhum dos dois pode ser
+        // liberado com a fila suja.
+        if (buf) {
+            if (impl_->q != nullptr && g_api && g_api->clFinish)
+                g_api->clFinish(impl_->q);
+            g_api->clReleaseMemObject(buf);
+        }
         buf = g_api->clCreateBuffer(impl_->ctx, f, need, nullptr, &err);
         if (err != CL_SUCCESS) throw std::runtime_error("ForwardGpu::attention_resident: buffer");
         cap = need;
