@@ -504,6 +504,15 @@ endif()
 # Depois de o `lm_head` voltar ao dispositivo, `attn` virou 50% da camada
 # (2,00 de 4,00 ms) e o token custa 138,8 ms. Este banco mede o kernel como
 # ele esta, e a banda efetiva, para a decisao de reescrever ser por numero.
+# O BANCO DO ENCODER (§185): responde "onde vao os 6,81 s de 24 textos".
+# O encoder nao passa por `prefill()`, entao o relatorio de fases que o
+# `[prefill]` imprime nunca o cobriu — este banco chama `forward_hidden`
+# direto e mede o que a rota `/v1/embeddings` faz por dentro.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_encoder.cpp")
+  add_executable(sg_bench_encoder tests/bench_encoder.cpp)
+  target_link_libraries(sg_bench_encoder PRIVATE sg_core ${CMAKE_DL_LIBS})
+endif()
+
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_attn.cpp")
   add_executable(sg_bench_attn tests/bench_attn.cpp)
   # O loader do OpenCL e' dependencia DIRETA deste banco: ele chama a API crua,

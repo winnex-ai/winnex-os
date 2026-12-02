@@ -1838,14 +1838,46 @@ std::vector<float> ForwardEngine::forward_hidden(const std::vector<int>& ids,
     // O MESMO laço de camadas do `forward`, com KV próprio desta chamada. Um
     // embedding não compartilha cache: cada sequência é independente, e herdar
     // o KV de outra pergunta produziria atenção sobre tokens que não estão ali.
+    //
+    // ── O KV É PROPRIO DESTA CHAMADA; O BUFFER NÃO PRECISA SER (2026-12-02) ──
+    //
+    // MEDIDO com este modelo (28 camadas, nkv=8, hd=128 -> kv_out=1024):
+    //
+    //     seq=132  ->  28 × 2 × 132 × 1024 × 4 = 30,3 MB por texto
+    //     documento de 512 chunks              = 15,5 GB alocados e ZERADOS
+    //
+    // `std::vector<float>(n)` zera; a atenção sobrescreve cada posição logo
+    // depois. São 15,5 GB de escrita que ninguém lê, mais 15,5 GB de
+    // alocação/liberação no alocador.
+    //
+    // O buffer agora vive enquanto o encoder viver e cresce até o maior `seq`
+    // já visto. O CONTEÚDO continua descartado a cada chamada — a atenção só
+    // lê até `lim`, e `lim` nunca passa de `seq` desta chamada. Nenhuma linha
+    // de matemática muda.
     const int kv_out = cfg_.head_dim * cfg_.num_key_value_heads;
-    std::vector<std::vector<float>> k_caches(
-        cfg_.num_hidden_layers, std::vector<float>((size_t)seq * kv_out));
-    std::vector<std::vector<float>> v_caches(
-        cfg_.num_hidden_layers, std::vector<float>((size_t)seq * kv_out));
-    for (int layer = 0; layer < cfg_.num_hidden_layers; ++layer) {
-        run_layer(layer, h, seq, k_caches[layer], v_caches[layer], 0);
+    const std::size_t precisa = (std::size_t)seq * (std::size_t)kv_out;
+    if (hidden_seq_cap_ < seq ||
+        (int)hidden_k_.size() != cfg_.num_hidden_layers) {
+        // Cresce para o MAIOR já visto, não para o atual: um documento tem
+        // chunks de tamanhos diferentes, e realocar a cada um deles seria
+        // trocar 15,5 GB de uma vez por 15,5 GB fatiados.
+        const int alvo = std::max(seq, hidden_seq_cap_);
+        hidden_k_.assign((std::size_t)cfg_.num_hidden_layers, {});
+        hidden_v_.assign((std::size_t)cfg_.num_hidden_layers, {});
+        for (int layer = 0; layer < cfg_.num_hidden_layers; ++layer) {
+            hidden_k_[(std::size_t)layer].resize((std::size_t)alvo * kv_out);
+            hidden_v_[(std::size_t)layer].resize((std::size_t)alvo * kv_out);
+        }
+        hidden_seq_cap_ = alvo;
     }
+    for (int layer = 0; layer < cfg_.num_hidden_layers; ++layer) {
+        // `run_layer` escreve as `seq` primeiras posições e a atenção só lê
+        // até `lim = t + 1 <= seq`. O resto do buffer é lixo da chamada
+        // anterior e nunca é alcançado.
+        run_layer(layer, h, seq, hidden_k_[(std::size_t)layer],
+                  hidden_v_[(std::size_t)layer], 0);
+    }
+    (void)precisa;
 
     // O RMSNorm final — e aqui a diferença: `forward` continua para o lm_head.
     std::vector<float> hnorm((size_t)seq * H);

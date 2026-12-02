@@ -964,20 +964,57 @@ void atender(int fd, Motor* motor, const std::string& nome_modelo) {
             // faria um turno de conversa bloquear um lote de vetorização
             // sem nenhuma razão.
             std::lock_guard<std::mutex> trava(motor->uso_encoder);
+            // ── A ROTA GASTAVA METADE DO TEMPO AQUI, NO HOST (2026-12-02) ──
+            //
+            // MEDIDO com `sg_bench_encoder` (mesmo modelo, mesmos textos):
+            //
+            //     motor cru (`forward_hidden`)   1,41 ms/token
+            //     rota HTTP /v1/embeddings       2,15 ms/token
+            //     -> 0,74 ms/token = 52% de acréscimo SÓ para montar o JSON
+            //
+            // E o custo é aritmético: 1024 floats por vetor × 512 chunks de um
+            // documento são **524.288 chamadas de `snprintf`**, cada uma com
+            // um `dados += ` que pode realocar a string inteira. `snprintf`
+            // com `%.8g` consulta o locale a cada chamada e custa ~200 ns;
+            // 524 mil delas são ~105 ms por documento só de formatação, mais
+            // a realocação geométrica do `std::string` por cima.
+            //
+            // DUAS CORREÇÕES, e nenhuma muda o BYTE da resposta:
+            //   1. `reserve` com o tamanho máximo calculado — a string cresce
+            //      uma vez, não log2(n) vezes;
+            //   2. um `append` por valor, usando o COMPRIMENTO que o próprio
+            //      `snprintf` devolve, em vez de `dados += num` (que faz
+            //      `strlen` de novo em cada float).
+            //
+            // O formato continua `%.8g`: é contrato com o cliente, e é o que
+            // o comentário abaixo justifica (8 casas é o que sobrevive ao
+            // `float`). Trocar o formato economizaria mais e quebraria o
+            // consumidor — o ganho certo não paga o risco errado.
+            {
+                // 16 chars cobrem "%.8g" de um float normalizado (-0.12345678
+                // são 12; 16 dá folga para expoente). O resto é o esqueleto.
+                const std::size_t dim0 =
+                    motor->encoder->hidden_size();
+                const std::size_t por_vetor = 48 + dim0 * 16 + 1;
+                dados.reserve(entradas.size() * por_vetor + 64);
+            }
+            char num[32];
             for (std::size_t i = 0; i < entradas.size(); ++i) {
                 const auto ids = motor->encoder_bpe->encode(entradas[i]);
                 total_tokens += (long long)ids.size();
                 const auto vetor = motor->encoder->forward_hidden(ids);
-                if (!dados.empty()) dados += ",";
-                dados += "{\"object\":\"embedding\",\"index\":" +
-                         std::to_string(i) + ",\"embedding\":[";
+                if (i != 0) dados.push_back(',');
+                dados += "{\"object\":\"embedding\",\"index\":";
+                dados += std::to_string(i);
+                dados += ",\"embedding\":[";
                 for (std::size_t k = 0; k < vetor.size(); ++k) {
-                    if (k != 0) dados += ",";
-                    char num[32];
+                    if (k != 0) dados.push_back(',');
                     // 8 casas: o vetor é L2-normalizado, e mais dígitos que
                     // isto não sobrevivem ao `float` que o modelo produz.
-                    std::snprintf(num, sizeof(num), "%.8g", vetor[k]);
-                    dados += num;
+                    const int n = std::snprintf(num, sizeof(num), "%.8g", vetor[k]);
+                    if (n > 0) dados.append(num, (std::size_t)n < sizeof(num)
+                                                     ? (std::size_t)n
+                                                     : sizeof(num) - 1);
                 }
                 dados += "]}";
             }

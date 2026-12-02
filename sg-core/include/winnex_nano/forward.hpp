@@ -477,6 +477,34 @@ private:
     std::vector<std::vector<float>> k_caches_, v_caches_;
     int ctx_len_ = 0;
 
+    // ── O KV DO `forward_hidden`, REUSADO ENTRE CHAMADAS (2026-12-02) ────
+    //
+    // Um embedding é uma sequência INDEPENDENTE: cada texto tem o seu KV e
+    // nada é compartilhado com o próximo. O que NÃO precisa ser independente
+    // é a MEMÓRIA: o código alocava 28 camadas × 2 × seq × kv_out por texto e
+    // as liberava no fim.
+    //
+    // MEDIDO com o encoder real (Qwen3-Embedding-0.6B: 28 camadas,
+    // nkv=8, hd=128, kv_out=1024):
+    //
+    //     seq=132  ->  28 × 2 × 132 × 1024 × 4 = 30,3 MB por texto
+    //     um documento de 512 chunks = 15,5 GB de alocar + zerar + liberar
+    //
+    // A alocação não é grátis: `std::vector<float>(n)` ZERA os n elementos, e
+    // a atenção sobrescreve posição por posição logo em seguida. Para 512
+    // chunks são 15,5 GB de escrita que ninguém lê.
+    //
+    // Aqui os buffers vivem enquanto o encoder viver e crescem até o maior
+    // `seq` já visto. O `resize` só acontece quando o texto é maior que todos
+    // os anteriores — o caso comum é zero alocação.
+    //
+    // A CORREÇÃO É DO HOST, NÃO DO CÁLCULO: nenhuma linha da matemática muda,
+    // e é isso que a torna segura de medir. O teste `test_quota_trechos` do
+    // core já fixa a regra que vale aqui também — o vetor de um texto tem de
+    // ser byte a byte o mesmo, com ou sem reuso.
+    std::vector<std::vector<float>> hidden_k_, hidden_v_;
+    int hidden_seq_cap_ = 0;
+
     // Lazy-loaded weight views (kept for the duration of a forward).
     struct LayerWeights;
 
