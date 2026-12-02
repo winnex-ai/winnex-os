@@ -622,6 +622,40 @@ MEMORIA_PY = os.path.expanduser("~/.venvs/winnex-men/bin/python")
 
 
 
+
+# -------------------------------------------------------------------------
+# 1f. O FRONTEND, NO NAVEGADOR REAL
+# -------------------------------------------------------------------------
+#
+# MEDIDO 2026-12-02: o demo tem suíte do SERVIDOR (`test_endpoints`,
+# `test_vetores_chunks`) e nenhuma que abra a PÁGINA. A correção do anexo
+# descartado (`_combinar_wnxc`) foi provada chamando a função direto — entre
+# ela e o visitante há a página, o `STREAM_JS` injetado, o `/demo/ask` e o
+# upload. Ninguém os exercitava juntos.
+#
+# O Playwright encontrou, na primeira execução, um defeito de UI antes de
+# qualquer lógica: a gaveta de documentos cobre o botão de enviar.
+#
+# CUSTO: ~1 minuto (um turno real, com o motor). Por isso ele NÃO entra na
+# rodada padrão — `--slow` decide, como as outras suítes caras.
+def suite_playwright():
+    script = os.path.join(RAIZ, "testes", "playwright_anexo.py")
+    if not os.path.isfile(script):
+        return {"suite": "playwright.anexo", "ok": False,
+                "detail": "playwright_anexo.py ausente"}
+    code, out, err, dur = rodar(
+        f"{sys.executable} -u {script} --tempo 120", cwd=RAIZ, timeout=300)
+    if "TUDO PASSOU" in (out + err):
+        return {"suite": "playwright.anexo", "ok": True,
+                "detail": "conta pela UI, anexo por arraste, resposta cita o "
+                          "anexo, log sem 'wnxc truncado'",
+                "segundos": round(dur, 1)}
+    ultima = [l for l in (out + err).splitlines() if l.strip()]
+    return {"suite": "playwright.anexo", "ok": False,
+            "detail": (ultima[-1][:200] if ultima else f"exit {code}"),
+            "segundos": round(dur, 1)}
+
+
 # -------------------------------------------------------------------------
 # 1e. O checklist — o verificador tem de ser verificável
 # -------------------------------------------------------------------------
@@ -828,6 +862,7 @@ def main():
                   suite_men_nano(), suite_men(), suite_demo()]
 
     if lento:
+        resultados.append(suite_playwright())
         lento_py = os.path.join(AQUI, "gateway", "test_endpoints_lentos.py")
         if os.path.exists(lento_py):
             # ── `--com-motor` É O QUE TORNA ESTA SUÍTE ÚTIL ─────────────
