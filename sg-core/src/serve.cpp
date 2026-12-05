@@ -2393,6 +2393,14 @@ struct Configuracao {
         if (const char* v = env("WINNEX_WEIGHT_MODE")) aplicar("modo_pesos", v);
         if (const char* v = env("WINNEX_MODELO")) aplicar("diretorio", v);
         if (const char* v = env("SG_CORE_BIND")) aplicar("bind", v);
+        // A PORTA PELO AMBIENTE, que faltava junto com o `--port` morto.
+        //
+        // MEDIDO 2026-12-05: nem `--port` nem `SG_CORE_PORT` chegavam ao
+        // `servir()` — a única forma de escolher a porta era editar o padrão
+        // no código-fonte. `bind` sempre teve a variável dele; a porta não.
+        // É o que impede subir uma segunda instância (um A/B, um encoder
+        // separado) sem parar a produção.
+        if (const char* v = env("SG_CORE_PORT")) aplicar("porta", v);
         if (const char* v = env("WINNEX_MARCA_RAZAO")) {
             aplicar("marca_razao_abre", v);
             if (marca_razao_fecha.empty() && v[0] == '<')
@@ -2440,7 +2448,23 @@ struct Configuracao {
             if (a == "--medir-fases") { medir_fases = true; continue; }
             if (a == "--sem-medir-fases") { medir_fases = false; continue; }
         }
-        (void)porta_out;
+        // ── `--port` NUNCA CHEGAVA AO `servir()` (MEDIDO 2026-12-05) ──────
+        //
+        // O `entrada(argv[++i])` acima escrevia em `conf.porta`, e o
+        // `servir(motor, modelo, porta)` recebia a variável LOCAL do main —
+        // que só tinha o valor padrão (30001) ou o da variável de ambiente
+        // `SG_CORE_PORT` (que nem é lida em `aplicar_ambiente`).
+        //
+        // O `(void)porta_out;` era a assinatura do defeito, e ele estava
+        // escrito aqui como se fosse intencional: o parâmetro existia para
+        // "não avisar de não usado", e nada o preenchia. Tentar subir uma
+        // segunda instância numa porta separada dava colisão de bind — e o
+        // sintoma (EADDRINUSE, ou o processo morrendo em silêncio) não diz
+        // "a flag está morta".
+        //
+        // A CLI vence o ambiente, e é o que o comentário de `aplicar_cli`
+        // promete. Devolver o valor é o que faz a promessa valer.
+        if (porta_out != nullptr) *porta_out = porta;
     }
 };
 

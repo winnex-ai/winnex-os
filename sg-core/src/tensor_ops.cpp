@@ -18,7 +18,23 @@ namespace winnex_nano {
 
 void rms_norm(float* y, const float* x, const float* weight, int n, int d,
               float eps) {
-#pragma omp parallel for
+    // ── UMA LINHA NÃO SE PARALELIZA (MEDIDO 2026-12-05) ──────────────────
+    //
+    // No decode `n == 1`: o `#pragma omp parallel for` abria uma região
+    // paralela com UM trabalho dentro. O custo não é a conta (2560 floats),
+    // é o fork/join — e ele é grande quando os threads do pool estão frios,
+    // que é o caso logo depois de uma fase que ocupou a GPU.
+    //
+    // MEDIDO, prompt de 12.529 tokens, decode com KV residente:
+    //   norm=3,907 ms/camada · rms2=4,770 ms/token
+    // O mesmo `norm` no prompt curto (threads quentes) media 0,051 ms. Duas
+    // normas por camada, 36 camadas: ~280 ms dos 500 ms/token eram o fork.
+    //
+    // O `if` no pragma é o conserto: com `n < 2` o laço roda serial, com o
+    // MESMO corpo e a MESMA conta. Não há mudança numerica — o resultado de
+    // uma soma de `d` floats é o mesmo em um ou em vários threads porque com
+    // `n == 1` só existe uma iteração.
+    #pragma omp parallel for if(n >= 2)
     for (int i = 0; i < n; ++i) {
         const float* row = x + (size_t)i * d;
         float* yrow = y + (size_t)i * d;

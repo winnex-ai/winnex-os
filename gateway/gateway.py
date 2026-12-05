@@ -13071,6 +13071,42 @@ def _turnos(pedido: Optional[int]) -> int:
     return pedido
 
 
+#: A diretiva de resposta que acompanha TODA chamada ao motor.
+#:
+#: Fica no módulo (e não dentro da rota que a monta) porque DUAS decisões
+#: dependem de saber o que, em `system_extra`, é memória e o que é instrução:
+#: o que vai ao `--append-system-prompt`, e se o corpus público sai do
+#: caminho. Enquanto ela era uma variável local, a segunda decisão não tinha
+#: como distinguir as duas coisas — e testava a string inteira.
+_DIRETIVA_RESPOSTA = (
+    "\n\n# Como responder ao visitante\n\n"
+    "A economia de contexto acima vale para as FERRAMENTAS, não para a "
+    "resposta. O visitante fez uma pergunta e espera uma resposta "
+    "COMPLETA: desenvolva, use parágrafos e listas quando ajudar, e "
+    "termine a frase e o raciocínio. Não resuma por economia de tokens e "
+    "não pare no meio de uma ideia. Se a base cobre o assunto, responda "
+    "tudo o que ela sustenta.\n")
+
+
+def _sem_diretiva(system_extra: str | None) -> str:
+    """`system_extra` sem a diretiva de resposta — só o bloco de memória.
+
+    Existe porque `sem_corpus` perguntava a `system_extra` se a conta tem base
+    própria, e a resposta era sempre "sim": a diretiva está lá em toda chamada.
+    O corpus público então saía do caminho para TODAS as contas, inclusive as
+    que não têm base nenhuma — e o `/demo` passava a responder que a base
+    tratava de outro assunto (rios de Goiás, que é o que `corpus.wnxc` é).
+
+    Remover a diretiva, e não comparar prefixos, mantém a decisão certa se a
+    diretiva mudar de texto: o que se testa é "sobrou memória?", não "o texto
+    começa igual?".
+    """
+    texto = system_extra or ""
+    if _DIRETIVA_RESPOSTA in texto:
+        return texto.replace(_DIRETIVA_RESPOSTA, "")
+    return texto
+
+
 def _argv_motor(entrada: str, turnos: int, anexos: list | None = None,
                 vetores_path=None, busca: str | None = None,
                 navegaveis: list[str] | None = None,
@@ -15253,7 +15289,31 @@ async def responder_com_motor(pergunta: str, historico: list | None = None,
     _base = (historico[0].get("content", "") if historico else "") or pergunta
     ambiente.setdefault("WNNEX_SESSION_ID",
                         "gw-" + hashlib.sha1(_base.encode("utf-8")).hexdigest()[:12])
-    argv = _argv_motor(entrada, turnos or WINNEX_MAX_TURNS, anexos)
+    argv = _argv_motor(entrada, turnos or WINNEX_MAX_TURNS, anexos,
+                       # ── A DIRETIVA DE RESPOSTA FALTAVA AQUI (2026-12-05) ──
+                       #
+                       # Esta é a porta do `/ask_sync`, do `/ask` e do
+                       # `/v1/chat/completions` — chamava `_argv_motor` com
+                       # três argumentos e nada mais. Duas consequências:
+                       #
+                       #  1. Nenhuma dessas rotas mandava a diretiva de
+                       #     "responda completo, não pare no meio". Era por
+                       #     isso que a resposta cortada em "- *" e em "nesses
+                       #     p" apareceu como defeito de modelo: o prompt de
+                       #     agente economiza contexto, e sem a diretiva ele
+                       #     obedece ao prompt.
+                       #  2. `sem_corpus` ficava no padrão `False`, então o
+                       #     corpus público entrava SEMPRE — inclusive para
+                       #     quem tem base própria.
+                       #
+                       # O sinal de "base própria" é o bloco de memória, que
+                       # esta função não monta (ela recebe a pergunta já
+                       # resolvida). Passar a diretiva e deixar `sem_corpus`
+                       # no padrão é o comportamento correto para uma porta
+                       # sem memória: o corpus público é a base de quem não
+                       # trouxe a sua. Ver a nota gêmea em
+                       # `gerar_eventos_motor`.
+                       system_extra=_DIRETIVA_RESPOSTA)
 
     async with _vagas_motor:
         inicio = time.monotonic()
@@ -16354,14 +16414,6 @@ async def demo_ask(request: Request):
     # A correção NÃO é remover o prompt do agente — ele usa ferramentas de
     # verdade (Read com página, Grep). É dizer ao modelo onde a economia vale:
     # nas ferramentas, não na resposta.
-    _DIRETIVA_RESPOSTA = (
-        "\n\n# Como responder ao visitante\n\n"
-        "A economia de contexto acima vale para as FERRAMENTAS, não para a "
-        "resposta. O visitante fez uma pergunta e espera uma resposta "
-        "COMPLETA: desenvolva, use parágrafos e listas quando ajudar, e "
-        "termine a frase e o raciocínio. Não resuma por economia de tokens e "
-        "não pare no meio de uma ideia. Se a base cobre o assunto, responda "
-        "tudo o que ela sustenta.\n")
     if meta_memoria.get("grupos"):
         log.info("memoria: %d trecho(s) de %s",
                  len(meta_memoria.get("trechos") or []),
@@ -17845,10 +17897,33 @@ async def gerar_eventos_motor(entrada: str, turnos_req: int, ip: str,
             *_argv_motor(entrada, turnos_req, caminhos_do_motor, vetores_path,
                          busca or WINNEX_BUSCA, navegaveis,
                          system_extra=system_extra,
-                         # `system_extra` carrega o BLOCO DE MEMÓRIA da conta:
-                         # se ele existe, a conta tem base própria e o corpus
-                         # público sai do caminho. Ver a nota em `_argv_motor`.
-                         sem_corpus=bool((system_extra or "").strip())),
+                         # ── O CORPUS SAI QUANDO A CONTA TEM BASE PRÓPRIA ──
+                         # (E A CONDIÇÃO ANTIGA NUNCA DISPARAVA — 2026-12-05)
+                         #
+                         # Era `bool((system_extra or "").strip())`. Só que
+                         # TODA chamada passa `_DIRETIVA_RESPOSTA` junto com o
+                         # bloco de memória (`system_extra=bloco_memoria +
+                         # _DIRETIVA_RESPOSTA`), e a diretiva nunca é vazia.
+                         # Resultado: `sem_corpus` era SEMPRE True — o corpus
+                         # saía do caminho também para quem não tem base
+                         # nenhuma, que é justamente quem ele deveria servir.
+                         #
+                         # MEDIDO 2026-12-05: três perguntas de previdenciário
+                         # pelo `/ask_sync` voltaram dizendo que a base tratava
+                         # de "rios de Goiás" — porque o corpus público
+                         # (`core/corpus.wnxc`) É sobre rios de Goiás, e a
+                         # condição que o exclui nunca era aplicada onde
+                         # importava.
+                         #
+                         # A regra que o comentário acima descreve é: quem tem
+                         # base própria não recebe a pública. O sinal de "tem
+                         # base própria" é o BLOCO DE MEMÓRIA, não a string
+                         # `system_extra` que o carrega junto com a diretiva.
+                         # `system_extra` tem de vir com a diretiva para o
+                         # modelo responder por inteiro (§ resposta cortada), e
+                         # por isso os dois não podem ser a mesma variável para
+                         # efeito desta decisão.
+                         sem_corpus=bool(_sem_diretiva(system_extra).strip())),
             # O DIRETÓRIO É O DA CONTA, E NÃO HÁ FALLBACK.
             #
             # Era `WINNEX_WORKSPACE` fixo: o visitante via o repositório

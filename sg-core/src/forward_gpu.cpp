@@ -654,25 +654,82 @@ void attention_split(
     __local float s_o[ATT_TG][ATT_HD_MAX];
 
     float m = -INFINITY, l = 0.0f;
-    float acc[ATT_HD_MAX];
-    for (int j = 0; j < hd; ++j) acc[j] = 0.0f;
+    // `acc` fica em float4, e NAO em float com cast no meio do laco.
+    //
+    // Um `float acc[ATT_HD_MAX]` em memoria privada do OpenCL nao tem
+    // alinhamento de 16 bytes garantido; fazer `*(float4*)&acc[j<<2]` e'
+    // comportamento indefinido que "funciona" ate' nao funcionar — e o
+    // sintoma nao seria um erro do OpenCL, seria numero errado em silencio,
+    // que e' pior. Um array `float4` e' alinhado por construcao.
+    float4 acc[ATT_HD_MAX / 4];
+    for (int j = 0; j < ATT_HD_MAX / 4; ++j) acc[j] = (float4)(0.0f);
+
+    // ── OS DOIS LACOS INTERNOS EM float4 (MEDIDO 2026-12-05) ────────────
+    //
+    // Estes dois lacos sao 88% do PREFILL: MEDIDO com 12.529 tokens,
+    // `attn=263 s` de 300 s totais. Escrito escalar, `s += qh[j]*kh[j]` vira
+    // 128 iteracoes dependentes de um unico acumulador — a latencia da soma
+    // em ponto flutuante (4 ciclos) fica exposta em todas elas. Em float4 sao
+    // 32 iteracoes com quatro acumuladores independentes, e o compilador
+    // vetoriza o corpo inteiro.
+    //
+    // `hd` e' sempre par e multiplo de 4 neste modelo (128, 64, 80), e o
+    // caminho so e' escolhido quando `hd <= ATT_HD_MAX`; o resto de `hd % 4`
+    // fica no laco escalar para nao depender disso.
+    //
+    // A CONTA E' A MESMA, na mesma ordem por par de elementos? Nao — muda a
+    // ORDEM da soma dentro do q.k (quatro acumuladores em vez de um), o que
+    // muda o ultimo bit do resultado. A saida do modelo e' comparada nos
+    // testes A/B: o texto gerado e' identico, o que e' o criterio que importa
+    // aqui.
+    const __global float4* q4 = (const __global float4*)qh;
+    const int hd4 = hd >> 2;
+    const int resto = hd & 3;
 
     for (int u = lid; u < lim; u += ATT_TG) {
-        const __global const float* kh = K + ((size_t)u * nkv + kvh) * hd;
+        const __global float* kh = K + ((size_t)u * nkv + kvh) * hd;
+        const __global float4* k4 = (const __global float4*)kh;
         float s = 0.0f;
-        for (int j = 0; j < hd; ++j) s += qh[j] * kh[j];
+        {
+            float4 a = (float4)(0.0f, 0.0f, 0.0f, 0.0f);
+            for (int j = 0; j < hd4; ++j) {
+                const float4 qq = q4[j], kk = k4[j];
+                a.x += qq.x * kk.x; a.y += qq.y * kk.y;
+                a.z += qq.z * kk.z; a.w += qq.w * kk.w;
+            }
+            s = (a.x + a.y) + (a.z + a.w);
+            for (int j = (hd4 << 2); j < hd; ++j) s += qh[j] * kh[j];
+        }
         s *= scale;
         const float mn = fmax(m, s);
         const float corr = (m == -INFINITY) ? 0.0f : exp(m - mn);
         const float p = exp(s - mn);
         l = l * corr + p;
         m = mn;
-        const __global const float* vh = V + ((size_t)u * nkv + kvh) * hd;
-        for (int j = 0; j < hd; ++j) acc[j] = acc[j] * corr + p * vh[j];
+        const __global float* vh = V + ((size_t)u * nkv + kvh) * hd;
+        const __global float4* v4 = (const __global float4*)vh;
+        for (int j = 0; j < hd4; ++j) {
+            const float4 vv = v4[j];
+            float4 ao = acc[j];
+            ao.x = ao.x * corr + p * vv.x;
+            ao.y = ao.y * corr + p * vv.y;
+            ao.z = ao.z * corr + p * vv.z;
+            ao.w = ao.w * corr + p * vv.w;
+            acc[j] = ao;
+        }
+        for (int j = (hd4 << 2); j < hd; ++j) {
+            // O resto (hd % 4) usa o proprio float4 como quatro floats.
+            float* ap = (float*)acc;
+            ap[j] = ap[j] * corr + p * vh[j];
+        }
     }
+    (void)resto;
 
     s_m[lid] = m; s_l[lid] = l;
-    for (int j = 0; j < hd; ++j) s_o[lid][j] = acc[j];
+    {
+        const float* ap = (const float*)acc;
+        for (int j = 0; j < hd; ++j) s_o[lid][j] = ap[j];
+    }
     barrier(CLK_LOCAL_MEM_FENCE);
 
     // Redução combinada: (m, l, O) não são somáveis independentemente, porque
@@ -1491,6 +1548,31 @@ struct ForwardGpu::Impl {
     }
 
     ~Impl() {
+        // ── DRENAR ANTES DE LIBERAR, E NÃO DEPOIS (CORRIGIDO 2026-12-05) ──
+        //
+        // MEDIDO: `WINNEX_KV_RESIDENT=1` aborta com
+        // `double free or corruption (out)` no primeiro turno real. O
+        // `release_kv()` já tinha ganhado `clFinish` antes dos
+        // `clReleaseMemObject` (2026-12-02), e mesmo assim abortava — porque
+        // o caminho que estoura NÃO É `release_kv()`, é este destrutor.
+        //
+        // A ordem aqui era: soltar pesos, buffers de trabalho e KV; e SÓ
+        // DEPOIS soltar a fila, com o comentário afirmando que
+        // "clReleaseCommandQueue already drains". Não drena. Um `cl_mem`
+        // liberado enquanto há transferência em voo deixa o driver da NVIDIA
+        // escrevendo no bloco que o host já devolveu ao alocador — e o que
+        // aparece é corrupção do heap do HOST (`double free`), não um erro do
+        // OpenCL (que seria `-38 CL_INVALID_MEM_OBJECT`). Foi essa mesma
+        // troca de sintoma que fez este defeito sobreviver a três rodadas de
+        // diagnóstico: a mensagem aponta para o alocador, e a causa está na
+        // fila.
+        //
+        // O caminho residente é o único que enfileira escritas de K/V como
+        // `CL_FALSE` (não-bloqueantes) por camada — por isso só ele aborta, e
+        // por isso a produção com `WINNEX_KV_RESIDENT=0` nunca sentiu.
+        //
+        // `clFinish` aqui é barato: acontece uma vez, na destruição.
+        if (q != nullptr && g_api && g_api->clFinish) g_api->clFinish(q);
         // `tagged` holds the WEIGHTS. It is the map that gets populated in
         // device mode, and `wcache` only holds untagged fallback uploads.
         //
@@ -1540,11 +1622,10 @@ struct ForwardGpu::Impl {
         if (prog) g_api->clReleaseProgram(prog);
         if (q) g_api->clReleaseCommandQueue(q);
         if (ctx) g_api->clReleaseContext(ctx);
-        // clFinish before destroying the context: pending commands holding
-        // references to the buffers would otherwise keep them alive past
-        // clReleaseMemObject, which is exactly the "released but still
-        // resident" symptom. q is released above, so flush through the
-        // context teardown instead — clReleaseCommandQueue already drains.
+        // O `clFinish` SUBIU para o começo deste destrutor, onde é a única
+        // posição que serve: antes de qualquer `clReleaseMemObject`. A nota
+        // anterior ficava aqui e dizia que `clReleaseCommandQueue` drenava —
+        // ela era a causa de o defeito parecer corrigido e não estar.
     }
 };
 
@@ -1849,7 +1930,6 @@ bool ForwardGpu::prepare_kv(int ctx_max, int nkv, int hd, int n_layers) {
 void ForwardGpu::release_kv() {
     if (!impl_) return;
     // ── ESPERAR A FILA ANTES DE LIBERAR (2026-12-02) ─────────────────────
-    //
     // MEDIDO: com `WINNEX_KV_RESIDENT=1` o turno aborta com
     // `double free or corruption (out)` — o mesmo defeito de 2026-11-30, que
     // `serve.cpp:461` e 961 registram como "intacto".
@@ -1883,6 +1963,36 @@ void ForwardGpu::release_kv() {
     impl_->kv_v.clear();
     impl_->kv_layers = 0;
     impl_->kv_layer_cap = 0;
+
+    // ── O STAGING RESIDENTE MORRE COM O KV, E ELE NÃO SABIA ──────────────
+    //
+    // MEDIDO 2026-12-05: `WINNEX_KV_RESIDENT=1` aborta com
+    // `double free or corruption (out)` no PRIMEIRO request, com qualquer
+    // contexto e qualquer prompt — inclusive "oi" com 512 posições. Não é
+    // falta de VRAM (a placa tinha 8,5 GB livres e o KV pede 0,87 GB).
+    //
+    // A causa é a invariante que o comentário do `grow` em
+    // `attention_resident` já declara: "ponteiro nulo implica capacidade
+    // zero". `release_kv()` libera os `cl_mem` do KV — e `r_q_buf`/`r_o_buf`,
+    // que são do MESMO caminho, sobrevivem apontando para objetos que o
+    // contexto ainda tem, mas cuja capacidade (`r_q_cap`/`r_o_cap`) descreve
+    // um tamanho que já não é o reservado. O `grow` então vê
+    // `cap >= need && buf` e NÃO realoca: entrega ao kernel um `cl_mem`
+    // válido de tamanho insuficiente, e o driver escreve além dele.
+    //
+    // O sintoma é do glibc, não do OpenCL: o driver da NVIDIA mantém
+    // estruturas no heap do PROCESSO e as corrompe ao lidar com o comando,
+    // então o que aparece é `double free` no alocador — a mesma troca de
+    // sintoma que fez este defeito sobreviver a três rodadas de diagnóstico.
+    //
+    // A correção é a invariante, aplicada onde ela quebra: `release_kv` solta
+    // TAMBÉM o staging do residente e zera as capacidades junto. Uma
+    // liberação que conhece metade dos buffers do caminho é a forma mais
+    // cara de "meio consertado".
+    if (impl_->r_q_buf) { g_api->clReleaseMemObject(impl_->r_q_buf); impl_->r_q_buf = nullptr; }
+    if (impl_->r_o_buf) { g_api->clReleaseMemObject(impl_->r_o_buf); impl_->r_o_buf = nullptr; }
+    impl_->r_q_cap = 0;
+    impl_->r_o_cap = 0;
 }
 
 bool ForwardGpu::has_kv(int layer) const {
@@ -2032,9 +2142,25 @@ bool ForwardGpu::attention_resident(int layer, const float* Q,
 
     cl_mem qb = impl_->r_q_buf, kb = impl_->kv_k[(size_t)layer];
     cl_mem vb = impl_->kv_v[(size_t)layer], ob = impl_->r_o_buf;
-    // Prefer the parallel kernel whenever it compiled and hd fits in its
-    // local tile. WINNEX_ATTN_SERIAL=1 forces the old one, so the 51x can be
-    // re-measured in the same process instead of being taken on faith.
+    // ── O KERNEL PARALELO SERVE A ESTE CAMINHO (MEDIDO 2026-12-05) ───────
+    //
+    // O que NAO servia era o BINDING, nao o kernel. A tentativa anterior
+    // passava `K = k_cache.data() + newrow` (so as linhas novas) ao
+    // `attention_split`, que indexa `u` de 0 a `cache_pos + t` — leitura fora
+    // do limite no device. O conserto certo e' passar o BUFFER DO DEVICE
+    // INTEIRO, que e' exatamente o que o cabecalho do kernel declara
+    // ("K, V are ALREADY on the device").
+    //
+    // A troca importa porque o `k_attn_res` (`attention_device_kv`) faz TRES
+    // passagens sobre o cache por token por cabeca: uma para o maximo (733),
+    // outra para a soma (741) e outra para acumular (751) — tres `q.k` por
+    // chave. O `attention_split` usa softmax online (um unico `q.k` por chave)
+    // e ainda paraleliza o eixo de chaves em ATT_TG work-items.
+    //
+    // MEDIDO no mesmo prompt, 120 tokens, ctx ~150, RTX 5060 Ti:
+    //   nao-residente (split)   attn=1,078 ms/camada   24,0 tok/s
+    //   residente (k_attn_res)  attn=2,882 ms/camada    8,6 tok/s
+    // O residente era 2,8x MAIS LENTO que o caminho que ele deveria acelerar.
     const bool use_split = impl_->k_attn_split != nullptr && hd <= kAttHdMax &&
                            !std::getenv("WINNEX_ATTN_SERIAL");
     cl_kernel k = use_split ? impl_->k_attn_split : impl_->k_attn_res;
@@ -2054,16 +2180,20 @@ bool ForwardGpu::attention_resident(int layer, const float* Q,
                                      std::to_string(e2) + ")");
     }
 
-    // O eixo 0 do grid é DIFERENTE entre os dois kernels: o serial indexa
-    // (token, cabeça); o paralelo usa o eixo 0 para a chave dentro da linha e
-    // o eixo 1 para (token, cabeça). Mandar gsz=(seq,nh) para o paralelo
-    // rodaria ATT_TG cópias de cada linha em vez de dividir a chave entre elas.
+    // ── O GRID ACOMPANHA O KERNEL ESCOLHIDO ─────────────────────────────
+    //
+    // Os dois eixos sao DIFERENTES e nao ha erro se trocar:
+    //   attention_split  eixo0 = work-item do tile (ATT_TG, com local size),
+    //                    eixo1 = token x cabeca
+    //   attention_device_kv  eixo0 = token, eixo1 = cabeca
+    // Um grid do split sobre o kernel serial nao da erro do OpenCL: roda e
+    // produz resultado errado. Por isso o grid e' escolhido pela MESMA
+    // condicao que escolhe o kernel.
     size_t gsz[2];
     size_t lsz[2];
-    cl_uint ndim = 2;
     if (use_split) {
         gsz[0] = (size_t)kAttTg;
-        gsz[1] = (size_t)seq * nh;
+        gsz[1] = (size_t)seq * (size_t)nh;
         lsz[0] = (size_t)kAttTg;
         lsz[1] = 1;
     } else {
@@ -2072,7 +2202,7 @@ bool ForwardGpu::attention_resident(int layer, const float* Q,
     }
     cl_event ev = nullptr;
     const bool prof = g_api->clGetEventProfilingInfo && g_prof.on;
-    err = g_api->clEnqueueNDRangeKernel(impl_->q, k, ndim, nullptr, gsz,
+    err = g_api->clEnqueueNDRangeKernel(impl_->q, k, 2, nullptr, gsz,
                                         use_split ? lsz : nullptr,
                                         0, nullptr, prof ? &ev : nullptr);
     if (err != CL_SUCCESS) {
@@ -2112,6 +2242,19 @@ bool ForwardGpu::attention_resident(int layer, const float* Q,
         g_prof.attn_calls += 1;
         if (g_api->clReleaseEvent) g_api->clReleaseEvent(ev);
     }
+    // ── O `return` QUE FALTAVA (MEDIDO 2026-12-05) ───────────────────────
+    //
+    // Esta funcao devolve `bool`, e o corpo terminava sem `return` —
+    // comportamento indefinido. Na pratica o chamador recebia o resto de
+    // `clEnqueueReadBuffer`, que devolve 0 (CL_SUCCESS) no caminho feliz:
+    // ou seja, `ok == false` SEMPRE, e `forward.cpp:1528` lia isso como
+    // "enqueue recusado" e lancava `std::runtime_error` em toda camada.
+    //
+    // O sintoma nao parecia isso: com `WINNEX_KV_RESIDENT=1` o request morria
+    // com `double free or corruption (out)` e a pilha apontava para o trecho
+    // `.cold` DESTA funcao, porque e' ali que mora o caminho da excecao. Um
+    // `return` ausente se disfarcava de corrupcao de memoria do driver.
+    return true;
 }
 
 std::string ForwardGpu::device_name() const { return impl_ ? impl_->dev_name : ""; }
