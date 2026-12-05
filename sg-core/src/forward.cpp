@@ -626,7 +626,58 @@ void ForwardEngine::load_layer(int layer, LayerWeights& w) {
     // 1,4% no cosseno de cada matriz COMPÕE ao longo de 36 camadas — por isso
     // o caminho é opt-in e o número honesto é a perplexidade, não o cosseno.
     // Ver `tests/test_weight_quant.cpp` para a paridade por camada.
-    if (quant8_enabled()) {
+    // ── O ATALHO: O ARQUIVO JÁ ESTÁ EM INT8 (§199) ──────────────────────
+    //
+    // MEDIDO 2026-12-02, WebWorld-14B: `load=88736 ms` de um prefill de 99403
+    // ms — 89,3% do tempo convertendo INT8 -> f32 -> INT8. O `.wnxf` guarda o
+    // resultado da segunda etapa; o motor desfazia para refazer.
+    //
+    // A ORDEM DESTE BLOCO IMPORTA. Ele vem antes de `quant8_enabled()` porque
+    // a pergunta é diferente: aquele responde "o operador PEDIU quantização?",
+    // este responde "o arquivo JÁ TEM os bytes?". Um modelo `.wnxf` deve rodar
+    // no formato em que foi gravado mesmo sem ninguém exportar variável — a
+    // alternativa seria pagar 2,2 s por camada por token porque o padrão do
+    // motor é f32, que é caro exatamente onde o formato foi feito para ser
+    // barato.
+    //
+    // `WINNEX_WEIGHT_QUANT=0` continua podendo desligar tudo, para medir a
+    // diferença contra o caminho f32.
+    bool servido_do_arquivo = false;
+    {
+        const char* off = std::getenv("WINNEX_WEIGHT_QUANT");
+        const bool desligado = off != nullptr && off[0] == '0';
+        if (!desligado) {
+            auto pegar = [&](const char* base, std::vector<int8_t>& qv,
+                             std::vector<float>& sc) {
+                const std::string nome = std::string(base) + ".weight";
+                const auto emp = st_->int8_emprestado(nome);
+                if (!emp) return false;
+                qv = st_->int8_transposto(nome);
+                sc.assign(emp.escalas, emp.escalas + emp.out_dim);
+                return true;
+            };
+            servido_do_arquivo =
+                pegar((L + "self_attn.q_proj").c_str(), w.q_q8, w.q_q8_scale) &&
+                pegar((L + "self_attn.k_proj").c_str(), w.k_q8, w.k_q8_scale) &&
+                pegar((L + "self_attn.v_proj").c_str(), w.v_q8, w.v_q8_scale) &&
+                pegar((L + "self_attn.o_proj").c_str(), w.o_q8, w.o_q8_scale) &&
+                pegar((L + "mlp.gate_proj").c_str(),    w.g_q8, w.g_q8_scale) &&
+                pegar((L + "mlp.up_proj").c_str(),      w.u_q8, w.u_q8_scale) &&
+                pegar((L + "mlp.down_proj").c_str(),    w.d_q8, w.d_q8_scale);
+            if (servido_do_arquivo) w.quantized = true;
+        }
+    }
+    // ── A CADEIA, E O RAMO VAZIO QUE A PROTEGE ──────────────────────────
+    //
+    // `servido_do_arquivo` PRECISA ser o primeiro elo. Se ele ficasse só como
+    // uma condição a mais em `!servido && quant8_enabled()`, o `else if
+    // (quant4_enabled())` e o `else` f32 continuariam alcançáveis — e um
+    // modelo servido do arquivo teria as sete projeções INT8 SOBRESCRITAS
+    // pelos caminhos de baixo. O `if` vazio é o que fecha a cadeia: quem já
+    // tem os pesos não entra nela.
+    if (servido_do_arquivo) {
+        // nada: as sete projeções vieram do payload, sem conversão.
+    } else if (quant8_enabled()) {
         // ── CADA PROJEÇÃO É f32 OU QUANTIZADA, NUNCA NENHUMA ─────────────
         //
         // MEDIDO 2026-11-20: com `WINNEX_QUANT_ONLY=gate` o processo fazia
@@ -2179,13 +2230,27 @@ void ForwardEngine::relatar_fallback() const {
     const char* modo = gpu_enabled()
         ? (device_weights_ ? "device" : "gpu-sem-pesos-residentes")
         : "cpu";
+    // ── SEM PLACA NÃO EXISTE "lm_head NA GPU" (2026-12-02) ───────────────
+    //
+    // MEDIDO rodando o 14B com `--cpu`: o relatório imprimia
+    //
+    //     [motor] modo=cpu lm_head=GPU falhas_lm_head=0 reserva_lm_head=0.00GB
+    //
+    // Isto é contraditório na própria linha, e a causa é que o estado é
+    // NEGATIVO: `lm_head_on_cpu_` começa falso e só vira verdadeiro quando uma
+    // alocação FALHA. Sem `gpu_`, nada falha — nada é tentado —, então o flag
+    // fica falso e o relatório anuncia GPU num processo que não tem placa.
+    //
+    // Quem lê o log para decidir se o motor está inteiro recebia a resposta
+    // errada exatamente no caso em que a resposta é mais óbvia.
+    const bool lm_head_sem_gpu = (gpu_ == nullptr) || lm_head_on_cpu_;
     std::fprintf(stderr,
         "[motor] modo=%s lm_head=%s falhas_lm_head=%d reserva_lm_head=%.2fGB\n",
         modo,
-        lm_head_on_cpu_ ? "CPU (LENTO)" : "GPU",
+        gpu_ == nullptr ? "SEM GPU" : (lm_head_on_cpu_ ? "CPU (LENTO)" : "GPU"),
         (int)lm_head_falhas_,
         gpu_ ? gpu_->reserva_lm_head_bytes() / 1e9 : 0.0);
-    if (lm_head_on_cpu_) {
+    if (lm_head_sem_gpu && gpu_ != nullptr) {
         std::fprintf(stderr,
             "[motor] AVISO: o lm_head esta na CPU. E' 77%% do custo do token "
             "de decode e o motor vai rodar ~240x mais lento nessa fase. "
@@ -3408,7 +3473,26 @@ std::vector<float> ForwardEngine::forward_next(const std::vector<float>& hidden)
                 nn * 1000.0 /
                     std::max(1.0, g_phase.d_layer + g_phase.lmh + g_phase.rms2));
         }
-    } relato{g_phase.on && ctx_len_ > 0 && (ctx_len_ % 32 == 0)};
+    };
+    // ── O RELATÓRIO DE DECODE SAI A CADA 32 TOKENS, E ISSO ESCONDE O TURNO ─
+    //
+    // MEDIDO 2026-12-02. A condição era `ctx_len_ % 32 == 0` — o relatório sai
+    // no token 32, 64, 96… Durante um turno do agente de 1109 tokens isso dá
+    // 34 relatórios, o que parece razoável. O problema é OUTRO: o número que
+    // cada linha mostra (`g_phase.d_layer / g_phase.n`) é a MÉDIA ACUMULADA
+    // desde o `profiling_enable`, não o token atual.
+    //
+    // Num turno de 8 tokens — os que o demo faz ("A capital do Brasil é
+    // Brasília.") — o contexto nunca chega a um múltiplo de 32, e o relatório
+    // NÃO SAI. Foi por isso que o journal de um turno de 164 s com
+    // `saida=8 tok` não tinha uma única linha de decode: o número que diria
+    // onde os 164 s foram gastos não existia.
+    //
+    // A troca: `n == 1` (o primeiro token de qualquer geração) ou o múltiplo
+    // de 32. O primeiro é o que interessa num turno curto, e custa um
+    // `fprintf` — o mesmo que o múltiplo de 32 já custa.
+    RelatoDoDecode relato{g_phase.on && ctx_len_ > 0 &&
+                          (ctx_len_ % 32 == 0 || g_phase.n == 1)};
 
     // Run a single token through all layers, attending to the full cache.
     std::vector<float> h = hidden;  // [1, H]

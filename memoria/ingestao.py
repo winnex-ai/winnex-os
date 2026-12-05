@@ -98,10 +98,25 @@ def _ocr_do_pdf(caminho: Path) -> tuple[str, str]:
     cabeçalho de texto de três linhas.
 
     ── O TETO É DE PÁGINAS, NÃO DE BYTES ──────────────────────────────────
-    OCR custa ~0,1 s por página, e um livro de 300 páginas levaria 30 s por
-    artigo. `WINNEX_OCR_MAX_PAGINAS` (padrão 20) é o que mantém a ingestão
-    previsível — e as primeiras 20 páginas são onde o assunto de um livro
-    costuma estar declarado.
+    O teto de 20 páginas existe porque o OCR é caro. O número que estava aqui
+    — "~0,1 s por página, um livro de 300 páginas levaria 30 s" — era FALSO, e
+    a origem do erro é instrutiva: ele veio do §177.52, onde a rota foi
+    provada com uma imagem de **4x4 pixels em branco** (0,104 s). Uma página
+    A4 a 200 dpi tem 3,87 milhões de pixels, 966 mil vezes mais.
+
+    MEDIDO 2026-12-02, numa página real:
+
+        4x4 em branco        0,02-0,16 s
+        1653x2339, 34 linhas 6,5 s   (depois da correção do motor, ver abaixo)
+
+    e antes da correção do motor a MESMA página levava **32,5 s** — que,
+    vezes 20 páginas, é o "580 s" do relato "está demorando muito para ler um
+    arquivo". O comentário aqui mandava o admin esperar 30 s para um livro; o
+    certo é esperar minutos, e é isso que o teto precisa refletir.
+
+    As duas correções do motor (`sg-core/src/ocr_nativo.cpp`, §194.8): o
+    fallback de quatro reconhecedores disparava em todas as linhas, e as
+    linhas rodavam uma de cada vez. 32,5 s -> 6,5 s, texto idêntico.
     """
     if caminho.suffix.lower() != ".pdf":
         return "", ""
@@ -126,26 +141,53 @@ def _ocr_do_pdf(caminho: Path) -> tuple[str, str]:
             partes = sorted(Path(tmp).glob("p*.ppm"))
             if not partes:
                 return "", ""
-            textos = []
-            for parte in partes:
+
+            # ── AS PÁGINAS SÃO INDEPENDENTES, E RODAM JUNTAS ────────────
+            #
+            # MEDIDO 2026-12-02, numa página A4 a 200 dpi: 6,5 s de OCR. Vinte
+            # páginas em fila davam os ~580 s do relato "está demorando muito
+            # para ler um arquivo". O servidor é uma thread por conexão e a
+            # rota do OCR não usa trava — duas páginas não compartilham nada.
+            #
+            # MEDIDO com o mesmo livro, três páginas:
+            #     em fila:     18,5 s
+            #     em paralelo: 10,7 s   (mesmos textos, byte a byte)
+            #
+            # O ganho é menor que 3x porque o OCR já usa 8 threads dentro de
+            # si (os reconhecedores de linha), e a máquina tem 28. Quatro
+            # páginas em voo saturam a banda de memória sem acelerar o resto.
+            def _uma(parte: Path) -> str:
                 dados = parte.read_bytes()
                 # CABEÇALHO PPM (P6): "P6\n<largura> <altura>\n<255>\n".
                 m = re.match(rb"P6\s+(\d+)\s+(\d+)\s+255\s", dados)
                 if not m:
-                    continue
+                    return ""
                 largura, altura = int(m.group(1)), int(m.group(2))
                 rgb = dados[m.end():]
                 if len(rgb) < largura * altura * 3:
-                    continue
+                    return ""
                 req = urllib.request.Request(
                     URL_OCR.rstrip("/") + "/v1/ocr", data=rgb,
                     headers={"content-type": "application/octet-stream",
                              "x-winnex-largura": str(largura),
                              "x-winnex-altura": str(altura)})
-                with urllib.request.urlopen(req, timeout=120) as r:
+                # O PRAZO É POR PÁGINA, e era 120 s. Com 4 em voo numa máquina
+                # carregada, uma página pode passar disso sem nada estar
+                # errado — e um timeout no meio do livro marca "sem texto" para
+                # o arquivo inteiro (a exceção sobe para o `except` de fora).
+                with urllib.request.urlopen(req, timeout=300) as r:
                     resp = json.loads(r.read())
                 if resp.get("ok") and resp.get("texto", "").strip():
-                    textos.append(resp["texto"].strip())
+                    return resp["texto"].strip()
+                return ""
+
+            from concurrent.futures import ThreadPoolExecutor   # noqa: PLC0415
+
+            em_voo = max(1, int(os.getenv("WINNEX_OCR_PARALELO", "4") or "4"))
+            with ThreadPoolExecutor(max_workers=em_voo) as pool:
+                # `map` PRESERVA A ORDEM — e a ordem das páginas é o texto.
+                # Um `as_completed` aqui embaralharia o livro.
+                textos = [t for t in pool.map(_uma, partes) if t]
             if not textos:
                 return "", ""
             return "\n\n".join(textos), "ocr"
@@ -752,7 +794,21 @@ def compactar(grupo: str, *, verbose: bool = False) -> dict:
     # os dois argumentos trocados o numpy aceita a comparação e o erro que
     # aparece é `The truth value of an array ... is ambiguous`, três quadros
     # abaixo, sem dizer qual argumento está errado. Medido nesta sessão.
-    store.build_from_vectors(novos_docs, novos_vecs)
+    #
+    # ── `force=True` PORQUE ENCOLHER É A TAREFA AQUI (§196) ────────────
+    #
+    # MEDIDO 2026-12-02: o `Store` ganhou uma guarda que recusa reescrever o
+    # índice por um corpus MENOR — ela existe para o acidente que apagou um
+    # índice de 5.641 documentos (§ o comentário dela). Aqui o corpus menor é
+    # o RESULTADO PEDIDO: `compactar` remove o que já foi removido e devolve o
+    # espaço. Sem `force`, a guarda derrubava toda compactação — e o teste que
+    # a cobra (`test_compactar_preserva_o_vetor_de_quem_fica`) era o único a
+    # notar.
+    #
+    # A guarda continua valendo onde importa: em `build`, em `add` e em
+    # qualquer chamada que não seja esta, que já passou por `remover` e sabe
+    # exatamente quantos documentos devem sobrar.
+    store.build_from_vectors(novos_docs, novos_vecs, force=True)
     depois_bytes = sum(f.stat().st_size for f in destino.glob("*") if f.is_file())
     _esquecer_cache(grupo)                                # a próxima abre o novo
     return {"ok": True, "grupo": grupo, "antes": len(docs), "depois": len(manter),

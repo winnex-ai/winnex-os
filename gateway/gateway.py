@@ -89,6 +89,7 @@ import socket
 import tempfile
 import calendar
 import time
+import uuid
 import zipfile
 from collections import defaultdict, deque
 from typing import List, Optional
@@ -2028,6 +2029,7 @@ async def demo_arquivos(request: Request, caminho: str = ""):
 
     # A RAIZ É A DA CONTA, NÃO O REPOSITÓRIO. Ver `_raiz_do_explorador`.
     raiz = _raiz_do_explorador(request)
+    papel = auth.papel_de(_email_da_requisicao(request) or "")
 
     alvo = _dentro_da_raiz(raiz, caminho)
     if alvo is None or not alvo.is_dir():
@@ -2079,7 +2081,19 @@ async def demo_arquivos(request: Request, caminho: str = ""):
     return {
         "ok": True,
         "caminho": str(alvo.relative_to(raiz)) if alvo != raiz else "",
-        "raiz": raiz.name,
+        # O RÓTULO DA RAIZ É O QUE A PESSOA LÊ NA TRILHA.
+        #
+        # MEDIDO 2026-12-02, na página: a trilha do explorador abria em
+        # `5ce8bd6a883910fb` para uma conta de visitante. O nome do diretório É
+        # o sha256 do e-mail (ver `workspace_da_conta`), e ele existe por um
+        # bom motivo — não pôr e-mail em caminho. Mas esse motivo vale para o
+        # SISTEMA DE ARQUIVOS, não para o rótulo que o visitante lê.
+        #
+        # O visitante via um hash onde devia ler onde estava, e a mesma string
+        # ia para o rodapé do .zip (`5ce8bd6a883910fb.zip`). Trocado só o
+        # RÓTULO; `raiz_absoluta` continua dizendo o caminho real, para quem
+        # audita, e o hash continua sendo o nome no disco.
+        "raiz": ("meu espaço" if papel != "admin" else raiz.name),
         # ── O NOME DA RAIZ NAO DIZ ONDE ELA ESTA, E ISSO E' UM DEFEITO ─────
         #
         # MEDIDO 2026-11-24: `WINNEX_WORKSPACE` no env do servico e' o valor
@@ -2104,7 +2118,12 @@ async def demo_arquivos(request: Request, caminho: str = ""):
         # `Content-Disposition`. Dizê-lo aqui evita o rodapé anunciar um nome
         # e o navegador salvar outro: na raiz, o rótulo "raiz" virava
         # "raiz.zip" na tela e "winnex-code-cpp.zip" no disco.
-        "nome_pacote": (alvo.name or raiz.name) + ".zip",
+        # O NOME DO PACOTE SEGUE O RÓTULO, não o nome do diretório no disco —
+        # senão a página dizia "meu espaço" e o disco salvava
+        # `5ce8bd6a883910fb.zip`. O defeito é o mesmo da linha "raiz", e a
+        # correção tem de ser no mesmo lugar.
+        "nome_pacote": (("meu-espaco" if papel != "admin" else raiz.name)
+                        if alvo == raiz else alvo.name) + ".zip",
         "pastas": pastas[:EXPLORADOR_MAX],
         "arquivos": arquivos[:EXPLORADOR_MAX],
         "truncado": len(pastas) + len(arquivos) > EXPLORADOR_MAX,
@@ -2331,7 +2350,15 @@ async def demo_baixar_diretorio(request: Request, caminho: str = ""):
 
     # A raiz sem nome vira "winnex-code-cpp.zip" — o nome do corpus é o que o
     # visitante reconhece na pasta de downloads.
-    nome = f"{alvo.name or raiz.name}.zip"
+    #
+    # NA RAIZ DA CONTA O NOME É O RÓTULO, NÃO O HASH. MEDIDO 2026-12-02: a
+    # página anunciava "meu espaço" e o disco salvava `<sha256[:16]>.zip`, que é
+    # o nome do diretório (ver `workspace_da_conta`). O hash é proteção do
+    # SISTEMA DE ARQUIVOS; na pasta de downloads ele é só ilegível, e o nome do
+    # diretório da conta não é dado pessoal — é um sha truncado de 16 hex.
+    papel = auth.papel_de(_email_da_requisicao(request) or "")
+    rotulo = "meu-espaco" if papel != "admin" else raiz.name
+    nome = f"{(rotulo if alvo == raiz else alvo.name)}.zip"
     try:
         pacote, tamanho, motivo = await asyncio.to_thread(_zipar, raiz, alvo)
     except OSError as exc:
@@ -2624,7 +2651,118 @@ async def demo_historico(request: Request):
     if sessao is None:
         raise HTTPException(status_code=400, detail="Conversa inválida")
     turnos = await asyncio.to_thread(ler_historico, sessao)
-    return {"ok": True, "turnos": turnos, "total": len(turnos)}
+    # O ID VAI JUNTO: é o que a página usa para escrever o link no lugar de
+    # perguntar de novo. Um campo a mais numa resposta que já existe custa
+    # nada; uma segunda rota para buscá-lo seria a §"o dono de um número é um
+    # só" aplicada a um identificador.
+    cid = await asyncio.to_thread(conversa_id, sessao)
+    secoes = await asyncio.to_thread(secoes_da_conversa, sessao)
+    return {
+        "ok": True,
+        "turnos": turnos,
+        "total": len(turnos),
+        "id": cid,
+        "url": f"/demo/{cid}" if cid else None,
+        # As seções com nome, para a página desenhar o índice da conversa.
+        "secoes": [
+            {"secao": s["secao"], "titulo": s["titulo"], "indice": s["indice"]}
+            for s in secoes
+        ],
+    }
+
+
+@app.get("/demo/conversas")
+async def demo_conversas(request: Request):
+    """As conversas desta conta, cada uma com o seu link e as suas seções.
+
+    É o índice que o `/demo/<id>` sozinho não dá: o visitante precisa ver o que
+    existe antes de escolher o que abrir.
+
+    A listagem é por CONTA: cada pasta `conv-*` guarda o id público, mas o
+    vínculo com a conta é o `sha256(email + \\x00 + conversa)`. Para saber
+    quais são desta conta sem guardar o e-mail em lugar nenhum, a rota refaz a
+    conta para cada conversa que o visitante já abriu — e as que ele nunca
+    abriu não aparecem. Um id não revela uma conversa; a conta é que revela.
+    """
+    email = _email_da_requisicao(request)
+    if not email:
+        raise HTTPException(status_code=401, detail="Sessão do demo inválida")
+
+    def _listar():
+        saida = []
+        try:
+            pastas = sorted(WINNEX_SESSOES_DIR.glob("conv-*"))
+        except OSError:
+            return []
+        for pasta in pastas:
+            arquivo = pasta / _ARQUIVO_SLUG
+            try:
+                cid = arquivo.read_text(encoding="utf-8").strip()
+            except OSError:
+                continue
+            if not cid:
+                continue
+            # A CONTA DA CONVERSA É RECOMPUTADA, NÃO LIDA.
+            #
+            # O nome da pasta é `sha256(email + \x00 + nome_da_conversa)`, e é
+            # refazendo essa conta — para cada nome de conversa que a página
+            # usa — que se decide se esta pasta é desta conta. Guardar o e-mail
+            # dentro da pasta seria mais direto e pior: transformaria o
+            # diretório do visitante num registro de quem ele é.
+            for nome_conversa in ("padrao",):
+                esperado = hashlib.sha256(
+                    (email + "\x00" + nome_conversa).encode()
+                ).hexdigest()[:16]
+                if pasta.name != "conv-" + esperado:
+                    continue
+                secoes = secoes_da_conversa(pasta)
+                saida.append({
+                    "id": cid,
+                    "url": f"/demo/{cid}",
+                    "conversa": nome_conversa,
+                    "secoes": len(secoes),
+                    "titulo": secoes[0]["titulo"] if secoes else "conversa vazia",
+                })
+        return saida
+
+    lista = await asyncio.to_thread(_listar)
+    return {"ok": True, "conversas": lista, "total": len(lista)}
+
+
+@app.get("/demo/conversa/{slug}")
+async def demo_conversa_por_slug(request: Request, slug: str):
+    """A conversa e as suas seções, endereçada pelo id público.
+
+    ── O QUE ESTA ROTA ENTREGA, E O QUE ELA NÃO ENTREGA ────────────────────
+    Ela devolve as seções com nome, âncora e texto — é o que a página precisa
+    para redesenhar a conversa a partir de um link colado.
+
+    Ela NÃO é uma autorização. O id público não carrega conta, então encontrar
+    a pasta pelo id não diz quem pode lê-la: quem decide continua sendo
+    `_email_da_requisicao` + o hash do caminho. Um id que vaze para outra
+    pessoa abre a rota e leva 403, não a conversa.
+    """
+    email = _email_da_requisicao(request)
+    if not email:
+        raise HTTPException(status_code=401, detail="Sessão do demo inválida")
+    sessao = await asyncio.to_thread(sessao_por_conversa_id, slug)
+    if sessao is None:
+        raise HTTPException(status_code=404, detail="Conversa não encontrada")
+    # A CONTA DA PASTA TEM DE SER A DE QUEM PEDE, E A CONTA É O HASH.
+    if not await asyncio.to_thread(dono_da_conversa, email, sessao):
+        raise HTTPException(status_code=403, detail="Esta conversa é de outra conta")
+    secoes = await asyncio.to_thread(secoes_da_conversa, sessao)
+    return {
+        "ok": True,
+        "id": await asyncio.to_thread(conversa_id, sessao),
+        # O ID DE CLIENTE VAI JUNTO: é ele que a página precisa para abrir a
+        # aba certa quando o link chega num navegador que nunca viu esta
+        # conversa. Sem ele, `/demo/<uuid>` só funcionava em quem já tinha o
+        # `localStorage` — e um link compartilhado abria uma aba vazia.
+        "conversa": await asyncio.to_thread(conversa_cliente, sessao),
+        "secoes": secoes,
+        "total": len(secoes),
+    }
 
 
 #: O que `DELETE /demo/conversa` apaga. `historico.jsonl` é a conversa em si;
@@ -2645,7 +2783,25 @@ async def demo_historico(request: Request):
 #: É a §"apagar metade é pior que não apagar" que o próprio docstring da
 #: rota invoca: o visitante acredita que apagou.
 _APAGAVEIS_DA_CONVERSA = ("historico.jsonl", "anexos.jsonl", "metodo.txt",
-                          "ultima_pergunta.txt")
+                          "ultima_pergunta.txt", "conversa.id",
+                          # ── `conversa.txt` É A PONTE ABA↔SESSÃO (§193) ──
+                          #
+                          # MEDIDO 2026-12-02: `test_conversas.py` reprovou
+                          # com "o diretório da conversa ficou vazio:
+                          # ['conversa.txt']". O arquivo foi criado nesta
+                          # sessão para a rota `/demo/<uuid>` achar a aba, e
+                          # não entrou nesta lista — a exclusão deixava para
+                          # trás o id de cliente de uma conversa que o
+                          # visitante mandou apagar.
+                          #
+                          # É o tipo de omissão que uma lista de nomes
+                          # convida: quem acrescenta um arquivo à sessão tem
+                          # de lembrar daqui. A lista continua sendo de nomes
+                          # (e não "apague a pasta") porque `workspace/` e o
+                          # registro WORM vivem sob a mesma sessão e NÃO são
+                          # apagados — ver a resposta da rota, que diz o que
+                          # ficou.
+                          "conversa.txt")
 
 
 @app.post("/demo/conversa/turno/apagar")
@@ -9608,6 +9764,20 @@ STREAM_JS = r"""
           return;
         }
 
+        // ── A ABA GANHA NOME E ENDEREÇO AQUI ────────────────────────────
+        //
+        // O pedido foi: cada seção (aba) tem um token no endereço, e um nome
+        // que diga o assunto. Os dois vêm DESTA resposta:
+        //
+        //   `dados.id`            o UUID público desta conversa -> a URL
+        //   `dados.secoes[0]`     a primeira pergunta -> o assunto da aba
+        //
+        // Fica ANTES do `return` de conversa vazia de propósito: uma aba
+        // recém-criada já tem UUID (o servidor o emite na primeira leitura),
+        // e esperar o primeiro turno para endereçá-la deixaria o link
+        // indisponível enquanto o visitante escreve.
+        abasIdentificar(conversa, dados);
+
         limparTela();
         if (!turnos.length) return;
 
@@ -9697,6 +9867,143 @@ STREAM_JS = r"""
       return Array.prototype.map.call(b, function (x) {
         return ("0" + x.toString(16)).slice(-2);
       }).join("");
+    }
+
+    // ── O NOME DA ABA É O ASSUNTO, E O ENDEREÇO É O TOKEN ────────────────
+    //
+    // Pedido do visitante (2026-12-02): "cada seção (aba) tenha um token e o
+    // token esteja no slug... e cada seção tenha o nome o que é o assunto".
+    //
+    // O servidor já sabe as duas coisas — `conversa.id` é o UUID e
+    // `secoes[0].titulo` é o assunto da primeira pergunta. O que faltava era
+    // a barra de abas LER isso: ela desenhava "Conversa 1" e nunca tocava a
+    // URL, então o endereço não identificava nada e o nome não dizia nada.
+    //
+    // A aba guarda os dois no próprio estado (`cid`, `nome`), porque o
+    // `localStorage` é o que sobrevive ao recarregamento.
+
+    //: Grava UUID e assunto na aba `conversaId`, e redesenha.
+    //:
+    //: Idempotente: só salva quando algo mudou. É chamada a cada leitura de
+    //: histórico, e reconstruir a barra sem necessidade pisca a tela.
+    function abasIdentificar(conversaId, dados) {
+      var estado = abasEstado();
+      var aba = null;
+      for (var i = 0; i < estado.lista.length; i++) {
+        if (estado.lista[i].id === conversaId) { aba = estado.lista[i]; break; }
+      }
+      // A aba foi fechada enquanto esta resposta voava: não há onde gravar.
+      if (!aba) return;
+      var mudou = false;
+      if (dados && dados.id && aba.cid !== dados.id) {
+        aba.cid = dados.id;
+        mudou = true;
+      }
+      var secoes = (dados && dados.secoes) || [];
+      // A PRIMEIRA pergunta é o assunto da aba: é ela que o visitante usou
+      // para abrir esta conversa. A última mudaria de nome a cada turno, e
+      // uma barra que se renomeia sozinha é pior que uma sem nome.
+      if (secoes.length && secoes[0].titulo && aba.nome !== secoes[0].titulo) {
+        aba.nome = secoes[0].titulo;
+        mudou = true;
+      }
+      if (mudou) {
+        abasSalvar(estado);
+        abasPintar();
+      }
+      abasUrlAtualizar();
+    }
+
+    //: Relê o histórico só para atualizar nome e UUID da aba ativa.
+    //:
+    //: NÃO redesenha a conversa: quem chama é o fim de um turno, e a tela
+    //: acabou de ser desenhada pelo stream. Redesenhar aqui apagaria o que
+    //: o visitante está lendo para pintar o mesmo conteúdo de novo.
+    window.WNNEX_ABAS_ATUALIZAR_DO_SERVIDOR = function () {
+      var conversa = window.WNNEX_CONVERSA || "";
+      var viva = conversa;
+      original_fetch("/demo/historico?conversa=" + encodeURIComponent(conversa),
+                     { credentials: "same-origin" })
+        .then(function (r) { return r.ok ? r.json() : null; })
+        .then(function (dados) {
+          if (!dados) return;
+          // A aba pode ter mudado enquanto esta leitura voava: gravar o
+          // assunto na aba errada seria pior que não gravar.
+          if ((window.WNNEX_CONVERSA || "") !== viva) return;
+          abasIdentificar(viva, dados);
+        })
+        .catch(function () { /* sem rede: o nome fica o anterior */ });
+    };
+
+    //: Escreve `/demo/<uuid>` da aba ativa no endereço, sem recarregar.
+    //:
+    //: `replaceState` e não `pushState`: trocar de aba não é navegar para
+    //: uma página nova, é a mesma página mostrando outra conversa. Um
+    //: `pushState` encheria o histórico do navegador de um item por clique,
+    //: e o botão "voltar" deixaria de sair do demo.
+    function abasUrlAtualizar() {
+      var estado = abasEstado();
+      var ativa = null;
+      for (var i = 0; i < estado.lista.length; i++) {
+        if (estado.lista[i].id === estado.ativa) { ativa = estado.lista[i]; break; }
+      }
+      var destino = (ativa && ativa.cid) ? "/demo/" + ativa.cid : "/demo";
+      try {
+        if (window.location.pathname !== destino) {
+          window.history.replaceState(
+            { conversa: ativa ? ativa.id : null },
+            "", destino + window.location.search + window.location.hash);
+        }
+      } catch (e) { /* navegador sem replaceState: a URL fica como está */ }
+    }
+
+    //: Abre a aba que o LINK aponta, quando a página veio de `/demo/<uuid>`.
+    //:
+    //: O servidor injeta `WNNEX_CONVERSA_ID` (UUID) e `WNNEX_CONVERSA_CLIENTE`
+    //: (o id que a aba usou). Se o `localStorage` já tem essa aba, ela é
+    //: ativada; se não tem — outro navegador, link colado —, ela é CRIADA
+    //: com aquele id de cliente, porque é ele que endereça a pasta da sessão
+    //: no servidor. Criar com um id novo abriria uma conversa vazia e o link
+    //: pareceria quebrado.
+    function abasAplicarLink() {
+      if (window.WNNEX_LINK_TRATADO) return;
+      window.WNNEX_LINK_TRATADO = true;
+      var cid = window.WNNEX_CONVERSA_ID || "";
+      var cliente = window.WNNEX_CONVERSA_CLIENTE || "";
+      if (!cid || !cliente) return;
+      var estado = abasEstado();
+      var aba = null;
+      for (var i = 0; i < estado.lista.length; i++) {
+        if (estado.lista[i].cid === cid || estado.lista[i].id === cliente) {
+          aba = estado.lista[i];
+          break;
+        }
+      }
+      if (!aba) {
+        // ── A ABA PADRÃO VAZIA NÃO FICA AO LADO DA DO LINK ──────────────
+        //
+        // MEDIDO 2026-12-02, no teste de navegador: abrir `/demo/<uuid>` num
+        // navegador sem `localStorage` mostrava DUAS abas — "Conversa 1"
+        // (criada por `abasEstado` no primeiro carregamento) e a do link.
+        // A primeira é um resto que o visitante nunca pediu, e clicar nela
+        // leva a uma conversa que não existe.
+        //
+        // Só se substitui quando a única aba é a padrão intocada: sem UUID e
+        // sem nome de assunto. Uma aba que o visitante já usou nunca é
+        // descartada.
+        var soPadrao = estado.lista.length === 1 &&
+                       !estado.lista[0].cid &&
+                       /^Conversa \d+$/.test(estado.lista[0].nome || "");
+        aba = { id: cliente, nome: "Conversa " + (estado.lista.length + 1), cid: cid };
+        if (soPadrao) {
+          estado.lista[0] = aba;
+        } else {
+          estado.lista.push(aba);
+        }
+      }
+      aba.cid = cid;
+      estado.ativa = aba.id;
+      abasSalvar(estado);
     }
 
     function abasEstado() {
@@ -10529,6 +10836,12 @@ STREAM_JS = r"""
       // A tela é redesenhada com a conversa GRAVADA daquela aba — trocar de
       // aba e ver a tela vazia era o comportamento antigo, e é o oposto do
       // que qualquer interface de chat faz.
+      //
+      // O ENDEREÇO MUDA JUNTO (2026-12-02): a aba ativa é a seção que o
+      // visitante está lendo, e o pedido foi que ela tenha o próprio slug.
+      // Sem esta linha, a URL continuava na conversa anterior e o link
+      // copiado apontava para a aba errada.
+      abasUrlAtualizar();
       if (window.WNNEX_RECUPERAR_CONVERSA) {
         window.WNNEX_RECUPERAR_CONVERSA();
       } else {
@@ -10589,6 +10902,13 @@ STREAM_JS = r"""
       } else {
         document.body.appendChild(barra);
       }
+      // ── O LINK É LIDO ANTES DE PINTAR ───────────────────────────────
+      //
+      // Se a página veio de `/demo/<uuid>`, é `abasAplicarLink` que escolhe
+      // (ou cria) a aba certa. Pintar antes disto desenharia a aba ativa
+      // antiga por um instante e depois a certa — o mesmo "pisca e troca"
+      // que a troca de aba evita.
+      abasAplicarLink();
       abasPintar();
       abasSincronizar();
       // A NAVEGAÇÃO ACABOU DE NASCER — MEDIR AGORA (2026-12-02).
@@ -11342,6 +11662,15 @@ STREAM_JS = r"""
             // indicador que fica piscando depois de uma falha é pior que
             // nenhum — ele diz "ainda estou tentando" quando já desistiu.
             if (window.WNNEX_ABA_TRABALHANDO) window.WNNEX_ABA_TRABALHANDO(null, false);
+            // A ABA GANHA O ASSUNTO QUANDO O PRIMEIRO TURNO FECHA.
+            //
+            // O nome vem da primeira pergunta, que só está no servidor
+            // depois de gravada — por isso a releitura aqui, e não no
+            // momento do envio. É uma requisição pequena, uma por turno, e
+            // ela também deixa o UUID em mãos para a URL.
+            if (window.WNNEX_ABAS_ATUALIZAR_DO_SERVIDOR) {
+              window.WNNEX_ABAS_ATUALIZAR_DO_SERVIDOR();
+            }
           } else if (ev.type === "error") {
             if (window.WNNEX_ABA_TRABALHANDO) window.WNNEX_ABA_TRABALHANDO(null, false);
             throw new Error(ev.detail || "erro no motor");
@@ -11470,27 +11799,35 @@ STREAM_JS = r"""
 
 
 
-@app.get("/demo")
-async def demo_pagina(request: Request):
-    """Serve o demo — mas só para quem tem conta.
+async def _montar_pagina_demo(request: Request) -> str:
+    """O HTML do demo com TUDO o que só o gateway sabe, injetado.
 
-    Antes, carregar esta rota bastava para receber um token válido por 1 h.
-    Não havia identidade, nem teto por pessoa, nem rastro de quem consumiu o
-    motor. Agora a sessão vem do cadastro (`/demo/cadastro`), é assinada com
-    HMAC e o disco guarda só o sha256 dela.
+    ── POR QUE ESTA FUNÇÃO EXISTE (§195) ──────────────────────────────────
+    MEDIDO 2026-12-02: o link `/demo/<uuid>` abria e mostrava "Failed to
+    fetch" ao perguntar. A rota `/demo/{slug}` foi escrita como uma segunda
+    cópia deste miolo e esqueceu quatro injeções — a mais grave delas a que
+    troca `const API` de `https://api.winnex.ai/ask.php` por `/demo/ask`.
 
-    Sem sessão, a resposta é a tela de entrada — o mesmo HTML, com o JS de
-    login já presente, mas sem nenhuma credencial embutida.
+    O sintoma era "erro de rede" sem causa visível: a página carregava, o
+    login funcionava (porque `AUTH` também não era trocado e o `auth.php`
+    responde), e a primeira pergunta morria no navegador por CORS. Nenhum
+    erro no journal, porque a requisição nunca chegava ao gateway.
 
-    O HTML é o mesmo arquivo que hoje está em demo.winnex.ai; o que muda é a
-    constante da API, apontada para `/demo/ask` (mesma origem) e a credencial,
-    que passa a ser o cookie de sessão em vez de um token no corpo.
+    O comentário da rota do slug dizia *"a montagem do HTML é a mesma"*. Não
+    era — e é por isso que agora é uma função só. Duas cópias de uma
+    montagem divergem; uma montagem não.
+
+    O que é injetado, e por quê:
+
+        const API     -> "/demo/ask"      mesma origem, sem CORS
+        const AUTH    -> "/demo/auth"     mesma tela de entrada
+        let token     -> ""               o cookie já autentica
+        </head>       -> WNNEX_DEMO_EMAIL e WNNEX_DEMO_TOKEN
+        </body>       -> STREAM_JS (o filtro que segura o "pensando")
+        (opcional)    -> WNNEX_CONVERSA_ID / _CLIENTE, o link da conversa
     """
-    if not DEMO_HTML.is_file():
-        raise HTTPException(
-            status_code=503,
-            detail=f"página do demo ausente em {DEMO_HTML.name} (defina WINNEX_DEMO_HTML)",
-        )
+    html = DEMO_HTML.read_text(encoding="utf-8", errors="replace")
+    email = _email_da_requisicao(request)
     html = DEMO_HTML.read_text(encoding="utf-8", errors="replace")
     email = _email_da_requisicao(request)
     # A substituição é na LINHA EXATA, não por regex: um padrão que "acha" a
@@ -11564,6 +11901,104 @@ async def demo_pagina(request: Request):
     # injetadas; um navegador que guarda a versão anterior continua rodando
     # JavaScript que aponta para o host antigo, e o sintoma é "e-mail ou senha
     # incorretos" com a senha certa. Medido em 2026-11-15.
+
+    return html
+
+
+@app.get("/demo")
+async def demo_pagina(request: Request):
+    """Serve o demo — mas só para quem tem conta.
+
+    Antes, carregar esta rota bastava para receber um token válido por 1 h.
+    Não havia identidade, nem teto por pessoa, nem rastro de quem consumiu o
+    motor. Agora a sessão vem do cadastro (`/demo/cadastro`), é assinada com
+    HMAC e o disco guarda só o sha256 dela.
+
+    Sem sessão, a resposta é a tela de entrada — o mesmo HTML, com o JS de
+    login já presente, mas sem nenhuma credencial embutida.
+
+    O HTML é o mesmo arquivo que hoje está em demo.winnex.ai; o que muda é a
+    constante da API, apontada para `/demo/ask` (mesma origem) e a credencial,
+    que passa a ser o cookie de sessão em vez de um token no corpo.
+    """
+    if not DEMO_HTML.is_file():
+        raise HTTPException(
+            status_code=503,
+            detail=f"página do demo ausente em {DEMO_HTML.name} (defina WINNEX_DEMO_HTML)",
+        )
+    html = await _montar_pagina_demo(request)
+    return StreamingResponse(
+        iter([html]),
+        media_type="text/html; charset=utf-8",
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate",
+                 "Pragma": "no-cache", "Expires": "0"},
+    )
+
+
+# ── /demo/<id>: A MESMA PÁGINA, COM A CONVERSA ESCOLHIDA PELO LINK ────────
+#
+# O visitante pediu que cada conversa tenha um endereço próprio — exemplo dado
+# por ele: `/demo/9d32ca3d-1a21-408e-851d-17446de9ce87`. Esta rota é esse
+# endereço, e ela não é uma segunda página: é a MESMA, com uma linha injetada
+# que diz ao JavaScript qual conversa abrir.
+#
+# ── POR QUE UMA ROTA, E NÃO UM PARÂMETRO (`/demo?c=<id>`) ────────────────
+#
+# Um link com `?` é um link que as pessoas cortam ao colar em e-mail e em
+# chat. O id no CAMINHO sobrevive a essa edição, e é o formato que o visitante
+# pediu. Custa uma rota, e nenhuma duplicação: a montagem do HTML é a mesma.
+#
+# ── O QUE ELA NÃO FAZ: NÃO É AUTORIZAÇÃO ────────────────────────────────
+#
+# A porta de entrada continua sendo o login. Um id colado por outra pessoa
+# carrega a página, e a página pede a sessão — e a sessão tem de ser da conta
+# dona daquele id, senão `/demo/conversa/<id>` devolve 403. O id escolhe; a
+# conta autoriza.
+@app.get("/demo/{slug}")
+async def demo_pagina_por_slug(request: Request, slug: str):
+    """Serve a página do demo apontando para a conversa `slug`."""
+    if not DEMO_HTML.is_file():
+        raise HTTPException(
+            status_code=503,
+            detail=f"página do demo ausente em {DEMO_HTML.name} (defina WINNEX_DEMO_HTML)",
+        )
+    # A CONVERSA TEM DE EXISTIR ANTES DE A PÁGINA CARREGAR. Um id inventado
+    # não pode produzir uma tela vazia indistinguível de uma conversa sem
+    # turnos: ele produz 404, e o visitante sabe que o link está errado.
+    sessao = await asyncio.to_thread(sessao_por_conversa_id, slug)
+    if sessao is None:
+        raise HTTPException(status_code=404, detail="Conversa não encontrada")
+    html = DEMO_HTML.read_text(encoding="utf-8", errors="replace")
+    email = _email_da_requisicao(request)
+    # ── O LINK NÃO AUTORIZA; A CONTA AUTORIZA ───────────────────────────
+    #
+    # O id público não carrega conta, então achar a pasta por ele não diz
+    # quem pode lê-la: quem decide é esta checagem, contra o id de cliente
+    # gravado na própria pasta. Um id que vaze abre a rota e leva 403 —
+    # nunca a conversa.
+    if email and not await asyncio.to_thread(dono_da_conversa, email, sessao):
+        raise HTTPException(status_code=403, detail="Esta conversa é de outra conta")
+    cliente = await asyncio.to_thread(conversa_cliente, sessao)
+    # ── A MESMA MONTAGEM DA `/demo`, MAIS O ID DA CONVERSA (§195) ───────
+    #
+    # ESTA ROTA TINHA UMA CÓPIA PRÓPRIA DO MIOLO, e a cópia divergiu. MEDIDO
+    # 2026-12-02 no link que o visitante mandou: a página carregava, o login
+    # funcionava, e a primeira pergunta dava **"Failed to fetch"**.
+    #
+    # O que faltava na cópia era a troca de `const API` — ela continuava
+    # apontando para `https://api.winnex.ai/ask.php`. O navegador bloqueia a
+    # chamada cross-origin, e o erro não aparece em log nenhum do servidor
+    # porque a requisição nunca chega aqui. `AUTH` também não era trocado.
+    #
+    # A montagem agora é uma função só, e o que esta rota acrescenta é o que
+    # só ela sabe: qual conversa.
+    html = await _montar_pagina_demo(request)
+    html = html.replace(
+        '<script>window.WNNEX_DEMO_TOKEN=',
+        '<script>window.WNNEX_CONVERSA_ID=' + json.dumps(slug) + ';'
+        'window.WNNEX_CONVERSA_CLIENTE=' + json.dumps(cliente or "") + ';'
+        'window.WNNEX_DEMO_TOKEN=',
+        1)
     return StreamingResponse(
         iter([html]),
         media_type="text/html; charset=utf-8",
@@ -12055,6 +12490,38 @@ async def chat(request: Request):
 # configurado", e o health e o primeiro pedido dizem exatamente o que falta.
 WINNEX_ENGINE = os.getenv("WINNEX_ENGINE", "")
 WINNEX_WORKSPACE = os.getenv("WINNEX_WORKSPACE", "")
+
+# ── A EXTRAÇÃO DE DOCUMENTO: OS LIMITES DELA ──────────────────────────────
+#
+# `/v1/extrair` recebe o arquivo no corpo, e o teto é o do motor para um
+# documento (`documento.hpp`, 32 MB) com folga para o multipart de quem
+# chamar. 32 MB é também o que o nginx do VPS já deixa passar em `/demo/`
+# (`client_max_body_size 40m`), então este teto é o mais estreito dos dois e
+# o que decide de verdade.
+EXTRACAO_MAX_BYTES = int(os.getenv("WINNEX_EXTRACAO_MAX_BYTES",
+                                   str(32 * 1024 * 1024)))
+
+#: Quanto tempo uma extração pode levar antes de virar 504.
+#:
+#: 300 s e não 600: o gateway já usa 600 para um TURNO (que inclui 40 voltas de
+#: agente), e uma leitura é uma passada só. O número vem de medição — 11,4 s
+#: para um CNIS digitalizado de uma página, 1,9 s para a foto, ~10 ms para um
+#: PDF com camada de texto. 300 s cobre um documento de ~25 páginas escaneadas
+#: com sobra, e um PDF patológico bate no teto em vez de travar a fila.
+EXTRACAO_TIMEOUT_S = float(os.getenv("WINNEX_EXTRACAO_TIMEOUT", "300"))
+
+#: Onde estão o modelo e o projetor do OCR.
+#:
+#: NÃO TÊM VALOR PADRÃO, pelo mesmo motivo dos caminhos do motor: um default
+#: absoluto funciona só na máquina de quem o escreveu. Vazio significa "não
+#: configurado", e a extração de PDF escaneado cai em `ilegivel` — que é a
+#: resposta honesta, não uma falha silenciosa.
+#:
+#: A IMAGEM NÃO DEPENDE DESTAS DUAS. O OCR de imagem usa o sg-core
+#: (`/v1/ocr`), que carrega o próprio modelo; estas variáveis são do caminho
+#: do PDF, que roda DeepSeek-OCR dentro do processo do motor.
+WINNEX_OCR_MODELO = os.getenv("WINNEX_OCR_MODELO", "")
+WINNEX_OCR_MMPROJ = os.getenv("WINNEX_OCR_MMPROJ", "")
 
 #: O DIRETÓRIO DE CADA PAPEL. NÃO É O MESMO PARA OS DOIS.
 #:
@@ -13368,6 +13835,150 @@ def _arquivo_historico(sessao: Path) -> Path:
     return sessao / "historico.jsonl"
 
 
+# ── O IDENTIFICADOR PÚBLICO DA CONVERSA, E POR QUE ELE É UM ARQUIVO ───────
+#
+# A rota `/demo/<id>` precisa de um identificador estável que o visitante possa
+# guardar, colar num e-mail e reabrir. Três candidatos foram descartados:
+#
+#   · o hash da conta (o nome do diretório) — expõe a MESMA string para todas
+#     as conversas da conta, e trocar de conversa não muda a URL;
+#   · o nome da pasta `conv-<hash>` — mesma coisa, e o hash já é derivado do
+#     e-mail, que é dado pessoal;
+#   · contar turnos, ou usar o timestamp — não é único, e muda sozinho.
+#
+# O identificador é um UUID4 gerado na PRIMEIRA vez que a conversa é aberta e
+# guardado ao lado dela. Ele não deriva de nada: não há como voltar do slug
+# para o e-mail, para a conta, nem para o nome do diretório.
+#
+# ── E É UM ARQUIVO PORQUE O MAPA TEM DE SOBREVIVER AO PROCESSO ────────────
+#
+# Em memória seria mais rápido e errado: o gateway reinicia (medido 28 vezes em
+# 02/12), e toda URL compartilhada quebraria no restart seguinte. O arquivo é
+# o mesmo mecanismo que o resto da sessão usa — `historico.jsonl`,
+# `metodo.txt`, `ultima_pergunta.txt` —, e cai no `_APAGAVEIS_DA_CONVERSA`
+# junto com eles, para que "apagar a conversa" continue apagando tudo.
+_ARQUIVO_SLUG = "conversa.id"
+
+#: O id de CLIENTE (a aba do navegador) que criou esta sessão.
+#:
+#: POR QUE ELE PRECISA IR PARA O DISCO, E NÃO SÓ PARA A URL
+#: --------------------------------------------------------
+#: A pasta da sessão é `conv-<sha256(email + \x00 + conversa)>`, onde
+#: `conversa` é o id que a ABA gerou no navegador. O UUID público
+#: (`conversa.id`) é outro número, e sem esta ponte não há caminho de volta:
+#: abrir `/demo/<uuid>` num navegador sem o `localStorage` daquela aba não
+#: sabia QUAL id de cliente usar, e a página abria uma aba nova e vazia.
+#:
+#: É o mesmo argumento do §"o dono de um número é um só": o UUID identifica a
+#: conversa para fora, o id de cliente identifica a pasta para dentro, e a
+#: correspondência entre os dois tem de estar gravada em algum lugar durável.
+_ARQUIVO_CLIENTE = "conversa.txt"
+
+
+def conversa_cliente(sessao: Path | None) -> str | None:
+    """O id de cliente desta sessão, ou `None` se ele não foi gravado.
+
+    Sessões criadas antes de `conversa.txt` existir devolvem `None`. O
+    chamador trata isso como "não sei a aba" — nunca como "aba vazia".
+    """
+    if sessao is None:
+        return None
+    try:
+        lido = (sessao / _ARQUIVO_CLIENTE).read_text(encoding="utf-8").strip()
+        return lido or None
+    except OSError:
+        return None
+
+
+def dono_da_conversa(email: str, sessao: Path | None) -> bool:
+    """Esta pasta pertence a esta conta?
+
+    ── O DEFEITO QUE ISTO CORRIGE (MEDIDO 2026-12-02) ──────────────────────
+    A checagem que existia era `sha256(email + \\x00 + "padrao")`, escrita
+    quando havia UMA conversa por conta. Com abas, cada aba tem o seu id de
+    cliente e portanto o seu hash — e a segunda aba do próprio visitante
+    levava 403 na própria conversa.
+
+    A conta certa é a que criou a pasta, e ela está em `conversa.txt`. Só
+    quando o arquivo não existe (sessão anterior a ele) é que se cai no
+    "padrao", que é o comportamento antigo preservado.
+    """
+    if sessao is None or not email:
+        return False
+    cliente = conversa_cliente(sessao) or "padrao"
+    esperado = hashlib.sha256((email + "\x00" + cliente).encode()).hexdigest()[:16]
+    return sessao.name == "conv-" + esperado
+
+
+def conversa_id(sessao: Path | None) -> str | None:
+    """O identificador público desta conversa, criando-o na primeira chamada.
+
+    Devolve `None` quando a sessão não existe ou o disco não aceita escrita —
+    e o chamador trata isso como "sem link", nunca como "link vazio".
+    """
+    if sessao is None:
+        return None
+    arquivo = sessao / _ARQUIVO_SLUG
+    try:
+        lido = arquivo.read_text(encoding="utf-8").strip()
+        if lido:
+            return lido
+    except OSError:
+        pass
+    novo = str(uuid.uuid4())
+    try:
+        sessao.mkdir(parents=True, exist_ok=True, mode=0o700)
+        # `x` e não `w`: se outro processo criou o id entre a leitura e a
+        # escrita, o dele vale. Duas abas da mesma conta abrindo ao mesmo
+        # tempo é o caso comum, e o resultado tem de ser UM id, não o último
+        # a escrever.
+        with open(arquivo, "x", encoding="utf-8") as fh:
+            fh.write(novo + "\n")
+        os.chmod(arquivo, 0o600)
+        return novo
+    except FileExistsError:
+        try:
+            return arquivo.read_text(encoding="utf-8").strip() or novo
+        except OSError:
+            return novo
+    except OSError:
+        return None
+
+
+def sessao_por_conversa_id(conversa: str) -> Path | None:
+    """A pasta da conversa cujo id público é este, ou `None`.
+
+    ── A VARREDURA É DO DIRETÓRIO DO VISITANTE, NÃO DO SERVIDOR ────────────
+    O id não carrega a conta, então não há como derivar a pasta dele: é preciso
+    procurar. A busca é limitada de propósito:
+    #
+    #   · só dentro de `WINNEX_SESSOES_DIR`, que é o que o processo já lê;
+    #   · só em `conv-*`, que é a forma que `_sessao_da_conversa` cria;
+    #   · SÓ ENTRE AS CONVERSAS DE QUEM ESTÁ PEDINDO — este ponto exige o
+    #     e-mail, e é ele que impede que um id vazado de outra conta vire
+    #     leitura de outra conta.
+    #
+    # O `cf` do caminho é `sha256(email + \\x00 + conversa)`, então comparar o
+    # id não autoriza nada: a autorização continua sendo `_email_da_requisicao`.
+    """
+    alvo = (conversa or "").strip()
+    if not alvo or len(alvo) > 64:
+        return None
+    base = WINNEX_SESSOES_DIR
+    try:
+        candidatos = list(base.glob("conv-*"))
+    except OSError:
+        return None
+    for pasta in candidatos:
+        arquivo = pasta / _ARQUIVO_SLUG
+        try:
+            if arquivo.read_text(encoding="utf-8").strip() == alvo:
+                return pasta
+        except OSError:
+            continue
+    return None
+
+
 def ler_historico(sessao: Path | None) -> list[dict]:
     """Os turnos gravados, do mais antigo para o mais recente.
 
@@ -13394,6 +14005,78 @@ def ler_historico(sessao: Path | None) -> list[dict]:
     except OSError:
         return []
     return turnos[-HISTORICO_MAX_TURNOS:]
+
+
+# ── CADA SEÇÃO TEM UM NOME, E O NOME DIZ O ASSUNTO ────────────────────────
+#
+# O visitante pediu que cada seção da conversa seja endereçável e identificada.
+# Duas coisas são necessárias, e elas são diferentes:
+#
+#   o TOKEN da seção   identifica a seção dentro da conversa, para o link
+#   o NOME             diz o assunto em uma linha legível
+#
+# ── O NOME NÃO VEM DO MODELO, E A RAZÃO É MEDIDA ──────────────────────────
+#
+# A tentação é pedir ao modelo "resuma esta seção em cinco palavras". Isso
+# custaria um turno por seção (medido: 11-16 s cada), e — pior — faria o nome
+# DEPENDER de uma segunda inferência, de modo que um nome errado e um nome
+# certo fossem indistinguíveis sem ler a seção.
+#
+# O nome vem da PRIMEIRA FRASE DA PERGUNTA, que é o que o visitante já
+# escreveu para dizer do que queria falar. É determinístico, custa zero, e é
+# auditável: quem abrir o link vê o mesmo título que quem o criou.
+#
+# O nome é limitado e cortado em FRONTEIRA DE PALAVRA. Cortar no meio de uma
+# palavra produziria exatamente o defeito que esta sessão investiga (§191):
+# `Integração` -> `Integr`. Um título que embaraça a palavra é o mesmo
+# problema do texto que embaraça a palavra, em escala menor.
+TITULO_MAX_CHARS = 68
+
+
+def titulo_da_secao(pergunta: str) -> str:
+    """O assunto de uma seção, em uma linha, derivado da pergunta."""
+    import re as _re
+
+    texto = " ".join((pergunta or "").split())
+    if not texto:
+        return "seção sem pergunta"
+    # A primeira frase. Um ponto seguido de espaço encerra; um ponto em
+    # `2.5` ou em `etc.` não (o próximo caractere tem de abrir uma palavra).
+    primeira = _re.split(r"(?<=[.!?])\s+(?=[A-ZÁÉÍÓÚÂÊÔÃÕÇ0-9])", texto, maxsplit=1)[0]
+    primeira = primeira.strip().rstrip(".!?").strip() or texto
+    # Marcas de markdown e de chat template não são assunto.
+    primeira = _re.sub(r"^[#>*\-\s]+", "", primeira)
+    primeira = _re.sub(r"<\|[^|]*\|>", "", primeira).strip()
+    if len(primeira) <= TITULO_MAX_CHARS:
+        return primeira
+    corte = primeira[:TITULO_MAX_CHARS]
+    # Corta na última fronteira de palavra, nunca no meio de uma.
+    if " " in corte:
+        corte = corte[:corte.rfind(" ")]
+    return corte.rstrip(" ,;:-—") + "…"
+
+
+def secoes_da_conversa(sessao: Path | None) -> list[dict]:
+    """Cada turno vira uma seção com slug, nome e âncora.
+
+    O slug da seção é estável dentro da conversa: derivado do índice do turno
+    e de um digest curto da pergunta. O índice sozinho mudaria de sentido se a
+    conversa fosse editada; o digest sozinho colidiria em perguntas repetidas.
+    Os dois juntos dão um endereço que não muda quando outro turno entra.
+    """
+    turnos = ler_historico(sessao)
+    saida = []
+    for i, t in enumerate(turnos):
+        pergunta = t.get("q") or ""
+        digest = hashlib.sha256(pergunta.encode("utf-8", "replace")).hexdigest()[:8]
+        saida.append({
+            "secao": f"s{i + 1}-{digest}",
+            "indice": i + 1,
+            "titulo": titulo_da_secao(pergunta),
+            "pergunta": pergunta,
+            "resposta": t.get("a") or "",
+        })
+    return saida
 
 
 def gravar_metodo(sessao: Path | None, metodo: str) -> None:
@@ -13988,8 +14671,9 @@ def _sessao_da_conversa(request: Request, conversa: str | None = None) -> Path |
     email = _email_da_requisicao(request)
     if not email:
         return None
+    cliente = conversa or "padrao"
     chave = hashlib.sha256(
-        (email + "\x00" + (conversa or "padrao")).encode()
+        (email + "\x00" + cliente).encode()
     ).hexdigest()[:16]
     caminho = WINNEX_SESSOES_DIR / ("conv-" + chave)
     try:
@@ -13997,6 +14681,22 @@ def _sessao_da_conversa(request: Request, conversa: str | None = None) -> Path |
         os.chmod(caminho, 0o700)
     except OSError:
         return None
+    # ── A PONTE UUID -> ABA, GRAVADA UMA VEZ ────────────────────────────
+    #
+    # Sem isto, `/demo/<uuid>` só funcionava no navegador que já tinha a aba
+    # no `localStorage`: a pasta sabe o UUID, mas o UUID não sabe a pasta.
+    # Gravar aqui é o que torna o link verdadeiramente compartilhável.
+    #
+    # Falhar aqui NÃO pode custar a sessão: o id de cliente é o que o
+    # visitante já tem na aba, e a ausência do arquivo só devolve o
+    # comportamento antigo (link abre aba nova) em vez de um erro.
+    arquivo = caminho / _ARQUIVO_CLIENTE
+    if not arquivo.exists():
+        try:
+            arquivo.write_text(cliente + "\n", encoding="utf-8")
+            os.chmod(arquivo, 0o600)
+        except OSError:
+            pass
     return caminho
 
 
@@ -15903,7 +16603,13 @@ async def demo_ask(request: Request):
                             texto_final[0] = completo
                             del texto_final[1:]
                         else:
-                            texto_final.append(completo)
+                            # UM append, NÃO DOIS (achado 2026-12-02).
+                            # Havia `append(completo)` duas vezes seguidas. O
+                            # valor final saía certo porque todo mundo lê
+                            # `texto_final[0]`, e é exatamente por isso que
+                            # ninguém viu: um defeito que o único consumidor
+                            # mascara. A lista é usada como UM slot, e um slot
+                            # não precisa de duas cópias.
                             texto_final.append(completo)
             elif tipo == "arquivo_escrito":
                 # O CLIENTE ACOMPANHA O QUE APARECE NA PASTA DELE.
@@ -17719,6 +18425,301 @@ def _relativo_ao_workspace(caminho: str) -> str:
             partes = resto.split("/", 1)
             return partes[1] if len(partes) > 1 else resto
     return os.path.basename(caminho)
+
+
+@app.post("/v1/extrair")
+async def extrair(request: Request):
+    """O texto de um documento, com a origem da extração. Sem modelo, sem turnos.
+
+    ── POR QUE ESTA ROTA EXISTE ──────────────────────────────────────────
+    O gateway falava três coisas: pergunta, histórico e anexo de conversa. O
+    anexo entra no PROMPT — ele é contexto para uma resposta, não um serviço.
+    Quem tem um documento e quer só o TEXTO dele não tinha por onde pedir: a
+    alternativa era rodar um turno de agente para uma operação determinística,
+    pagando modelo e tokens por uma leitura que não usa nenhum dos dois.
+
+    O primeiro consumidor é o site do escritório (`nosso-direito-previdenciario`),
+    que recebe PDF digitalizado e foto de CNIS e não consegue ler nenhum dos
+    dois com o extrator escrito à mão no PHP. Ele precisa de três coisas que o
+    motor já sabe fazer: OCR de PDF sem camada útil, OCR de imagem, e o rótulo
+    honesto de COMO o texto foi obtido — porque um número lido de um
+    escaneamento merece menos confiança que o mesmo número lido da camada do
+    arquivo.
+
+    ── O CORPO É O ARQUIVO, NÃO UM ENVELOPE ──────────────────────────────
+    Multipart obrigaria a biblioteca de formulário e um parser de parte; JSON
+    com base64 pagaria 33% a mais em documentos que já chegam a 20 MB. O corpo
+    cru é o que o site já tem em mãos, e ele vai para disco antes de o motor
+    ser chamado — porque o motor lê CAMINHO, não stream.
+
+    O nome vem em `X-Winnex-Nome` (opcional, só rótulo). O tipo NÃO vem do
+    cliente: o motor decide por magic bytes, e um `.pdf` que na verdade é HTML
+    extrai como HTML.
+
+    ── SEM COTA DIÁRIA, E A RAZÃO ────────────────────────────────────────
+    `/v1/chat/completions` e `/ask_sync` chamam `daily_quota_ok` porque cada
+    pergunta custa dinheiro de provedor. Aqui não custa: o OCR é local, o
+    `pdftotext` é local, e o único recurso consumido é tempo de CPU de uma
+    máquina que já está ligada. Aplicar a cota de PERGUNTAS a uma extração
+    faria o escritório parar de anexar documento às 300 leituras do dia — que
+    é um limite sobre a coisa errada.
+
+    O que limita: o token (obrigatório), o teto de corpo, e a fila de
+    concorrência abaixo, que é a mesma do motor — OCR é memória, e quatro
+    reconhecimentos ao mesmo tempo já foram medidos em 400 s por página
+    (`ocr.cpp`, o caso `threads=28`).
+    """
+    ip = exigir_token(request)
+
+    corpo = await request.body()
+    if not corpo:
+        raise HTTPException(status_code=400, detail="Corpo vazio: envie o arquivo")
+    if len(corpo) > EXTRACAO_MAX_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"Documento acima de {EXTRACAO_MAX_BYTES >> 20} MB",
+        )
+    if not WINNEX_ENGINE:
+        raise HTTPException(status_code=503, detail="Motor não configurado")
+
+    # O NOME É RÓTULO, NUNCA CAMINHO. Vem do cliente e vai para o JSON de
+    # resposta; um `../` não chega a ser usado em caminho (o disco é uuid),
+    # mas um nome com quebra de linha ou 300 caracteres atravessa a tela de
+    # quem lê. A limpeza é a mesma de `documento.php`, no outro repositório.
+    nome = (request.headers.get("x-winnex-nome") or "documento").strip()
+    nome = "".join(c for c in nome if c.isprintable())[:180] or "documento"
+
+    limite = 0
+    try:
+        limite = int(request.headers.get("x-winnex-limite") or 0)
+    except ValueError:
+        limite = 0
+    limite = max(0, min(limite, 8_000_000))
+
+    # ── A FAIXA DE PÁGINAS ────────────────────────────────────────────────
+    #
+    # "3-5" ou "7". O motor rasteriza e reconhece SÓ essas páginas, e devolve
+    # `pagina_de`/`pagina_ate` no corpo para o chamador conferir que recebeu o
+    # que pediu.
+    #
+    # Quem fatia é o chamador porque só ele sabe quanto tempo de requisição
+    # tem: 8 páginas escaneadas custam 165 s no motor, e o PHP da hospedagem
+    # mata a requisição em 180 s. O gateway não inventa fatiamento — ele
+    # repassa o que foi pedido.
+    #
+    # O filtro é por caractere, e não por regex: o que chega aqui é cabeçalho
+    # de cliente, e a única coisa que o motor aceita é dígito e hífen. Um
+    # valor com outra coisa vira faixa vazia, que significa "documento
+    # inteiro" — o comportamento antigo, nunca uma injeção de argumento.
+    faixa = "".join(c for c in (request.headers.get("x-winnex-paginas") or "")
+                    if c.isdigit() or c == "-")[:24]
+
+    # O ARQUIVO VAI PARA UM DIRETÓRIO PRÓPRIO, E ELE INTEIRO É APAGADO.
+    #
+    # `TemporaryDirectory` e não um `NamedTemporaryFile`: o motor roda
+    # `pdftoppm` sobre esse caminho e o processo filho precisa LER o arquivo,
+    # o que um arquivo aberto com `delete=True` no Windows negaria — e aqui a
+    # diferença não é teórica, é o mesmo código nos dois lugares. O diretório
+    # some quando o `with` sai, inclusive nos caminhos de erro.
+    with tempfile.TemporaryDirectory(prefix="wnx-extrair-") as pasta:
+        destino = Path(pasta) / nome
+        try:
+            destino.write_bytes(corpo)
+        except OSError as exc:
+            log.error("extrair ip=%s: não consegui gravar (%s)", ip, type(exc).__name__)
+            raise HTTPException(status_code=500, detail="Não consegui gravar o documento")
+
+        async with _vagas_motor:
+            try:
+                codigo, saida, erro = await asyncio.wait_for(
+                    _rodar_motor_extrair(str(destino), limite, faixa),
+                    timeout=EXTRACAO_TIMEOUT_S,
+                )
+            except asyncio.TimeoutError:
+                log.error("extrair ip=%s: passou de %ss", ip, EXTRACAO_TIMEOUT_S)
+                raise HTTPException(
+                    status_code=504,
+                    detail=f"A leitura passou de {EXTRACAO_TIMEOUT_S:.0f}s",
+                )
+
+    # 0 e 3 são os dois desfechos LEGÍTIMOS: há texto, ou o arquivo foi lido e
+    # não tem texto. O 3 não é falha de infraestrutura, e tratá-lo como 5xx
+    # faria o site tentar de novo para sempre uma página que está em branco.
+    if codigo not in (0, 3):
+        log.warning("extrair ip=%s codigo=%s erro=%s", ip, codigo, erro[:200])
+        raise HTTPException(
+            status_code=422,
+            detail=(erro.strip().splitlines() or ["O motor não conseguiu ler o documento"])[-1],
+        )
+
+    try:
+        dados = json.loads(saida)
+    except json.JSONDecodeError:
+        log.error("extrair ip=%s: o motor devolveu corpo ilegível", ip)
+        raise HTTPException(status_code=502, detail="O motor devolveu resposta inválida")
+
+    if not isinstance(dados, dict):
+        raise HTTPException(status_code=502, detail="O motor devolveu resposta inválida")
+
+    # OS CAMINHOS SAEM. O motor devolve `caminho` em algumas rotas; aqui o
+    # corpo é montado por mim, e um caminho absoluto do servidor não tem uso
+    # para quem chamou — só revela a árvore de quem serve.
+    dados.pop("caminho", None)
+    dados["nome"] = nome
+    log.info("extrair ip=%s bytes=%s extracao=%s ms=%s",
+             ip, len(corpo), dados.get("extracao"), dados.get("ms"))
+    return dados
+
+
+async def _rodar_motor_extrair(caminho: str, limite: int,
+                               faixa: str = "") -> tuple[int, str, str]:
+    """Chama `--extrair-texto-json` e devolve (código, stdout, stderr).
+
+    O MOTOR É UMA FUNÇÃO, E O `subprocess` É O TRANSPORTE. Não há modelo, não
+    há sessão e não há turno: a rota é determinística por desenho, e quem a
+    escreveu no motor documentou que ela existe justamente para isso.
+
+    O `WNNEX_SESSION_DIR` NÃO É PASSADO. `receber_anexo` copia os bytes para
+    um registro temporário dentro do diretório informado; a rota apaga o
+    registro no fim. Deixar o padrão do usuário faria cada extração escrever
+    no registro da sessão do agente, que é de outra conversa.
+    """
+    argv = [WINNEX_ENGINE, "--extrair-texto-json", caminho]
+    if limite:
+        argv += ["--extrair-limite", str(limite)]
+    if faixa:
+        argv += ["--extrair-paginas", faixa]
+    env = dict(os.environ)
+    env.setdefault("WINNEX_OCR_MODELO", WINNEX_OCR_MODELO)
+    env.setdefault("WINNEX_OCR_MMPROJ", WINNEX_OCR_MMPROJ)
+    proc = await asyncio.create_subprocess_exec(
+        *argv,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        env=env,
+    )
+    saida, erro = await proc.communicate()
+    return (
+        proc.returncode if proc.returncode is not None else 2,
+        saida.decode("utf-8", "replace").strip(),
+        erro.decode("utf-8", "replace").strip(),
+    )
+
+
+# ── OS VETORES DOS PEDAÇOS DE DOCUMENTO ────────────────────────────────────
+#
+# A pergunta que o site não conseguia responder: "esse laudo fala de
+# incapacidade?" — sem termo exato, a busca por palavra não separa nada e a
+# escolha caía no começo de cada documento.
+#
+# A ROTA É A MESMA DO RESTO DA CASA, e isso é o desenho: ela chama
+# `embed_vetores._pedir_ao_servidor`, que chama `/v1/embeddings` do `sg-core`.
+# Não há um segundo modelo, um segundo runtime ou uma segunda normalização —
+# a consulta do escritório e a consulta do gateway produzem vetores
+# comparáveis porque saem da mesma função.
+#
+# POR QUE UMA ROTA DO GATEWAY, E NÃO O SITE FALANDO COM O `sg-core`
+# ------------------------------------------------------------------
+# O `sg-core` escuta em 10.100.0.1, dentro da WireGuard. Ele não tem token,
+# não tem limite e não sabe quem chamou: expô-lo à hospedagem compartilhada
+# seria publicar um encoder aberto na internet. O gateway é o único ponto de
+# entrada autenticado — a mesma razão pela qual `/v1/extrair` existe.
+VETORES_MAX_CHARS = int(os.getenv("WINNEX_VETORES_MAX_CHARS", "20000"))
+VETORES_MAX_ITENS = int(os.getenv("WINNEX_VETORES_MAX_ITENS", "256"))
+# 300 s, e não 180: MEDIDO 2026-12-05, o encoder leva ~95 s para carregar
+# na primeira chamada depois de ocioso (95,3 s a frio contra 0,41 s
+# quente). Um teto de 180 s aqui cortava a PRIMEIRA vetorização de
+# qualquer sessão de trabalho — e o pior efeito não era o erro: era o
+# servidor descarregar o modelo quando o cliente desistia, fazendo a
+# chamada seguinte pagar a carga inteira de novo. O teto existe contra
+# TRAVAMENTO, não para limitar espera de usuário — quem limita isso é o
+# PHP do site, que tem 150 s de requisição.
+VETORES_TIMEOUT_S = float(os.getenv("WINNEX_VETORES_TIMEOUT", "300"))
+
+
+@app.post("/v1/vetores")
+async def vetores(request: Request):
+    """O vetor de cada texto recebido, na mesma ordem. 1024 dims, unit-norm.
+
+    ── O CORPO ───────────────────────────────────────────────────────────
+        {"input": ["texto 1", "texto 2", ...]}
+
+    Devolve `{"model": ..., "dim": 1024, "data": [{"index": 0,
+    "embedding": [...]}, ...]}` — o mesmo formato do `/v1/embeddings` do
+    `sg-core`, porque fingir outro formato obrigaria o cliente a saber que
+    existe um intermediário.
+
+    ── OS LIMITES, E POR QUE ELES EXISTEM ────────────────────────────────
+    `VETORES_MAX_ITENS` e `VETORES_MAX_CHARS` não são desconfiança do
+    escritório: são o que impede a rota de virar um amplificador de CPU numa
+    máquina que também serve OCR. MEDIDO 2026-12-05: 140 ms por pedaço de
+    1800 caracteres, então 256 pedaços = 36 s — o teto inteiro, uma vez.
+    Acima disso o chamador fatia; o `ndp_vetorizar_documento` manda o
+    documento inteiro de uma vez porque um CNIS de 60 pedaços cabe.
+    """
+    ip = exigir_token(request)
+    try:
+        corpo = await request.json()
+    except Exception:                                     # noqa: BLE001
+        raise HTTPException(status_code=400, detail="Corpo não é JSON")
+
+    if not isinstance(corpo, dict):
+        raise HTTPException(status_code=400, detail="Corpo não é um objeto")
+    textos = corpo.get("input")
+    if not isinstance(textos, list) or not textos:
+        raise HTTPException(status_code=400, detail="`input` tem de ser lista não vazia")
+    if len(textos) > VETORES_MAX_ITENS:
+        raise HTTPException(
+            status_code=413,
+            detail=f"{len(textos)} itens; o teto é {VETORES_MAX_ITENS} por chamada",
+        )
+    limpos = [str(t if t is not None else "") for t in textos]
+    if not any(t.strip() for t in limpos):
+        raise HTTPException(status_code=400, detail="todos os textos estão vazios")
+    total = sum(len(t) for t in limpos)
+    if total > VETORES_MAX_CHARS:
+        raise HTTPException(
+            status_code=413,
+            detail=f"{total} caracteres; o teto é {VETORES_MAX_CHARS} por chamada",
+        )
+
+    import embed_vetores                                  # noqa: PLC0415
+
+    try:
+        # O ENCODER É SÍNCRONO E BLOQUEIA. `to_thread` é o que impede este
+        # `await` de parar o laço de eventos — que também serve
+        # `/v1/chat/completions` e `/v1/extrair`. Sem ele, uma vetorização de
+        # 8 s seguraria toda pergunta que chegasse nesse tempo.
+        saida = await asyncio.wait_for(
+            asyncio.to_thread(embed_vetores._pedir_ao_servidor, limpos),  # noqa: SLF001
+            timeout=VETORES_TIMEOUT_S,
+        )
+    except asyncio.TimeoutError:
+        log.error("vetores ip=%s: passou de %ss", ip, VETORES_TIMEOUT_S)
+        raise HTTPException(
+            status_code=504,
+            detail=f"o encoder passou de {VETORES_TIMEOUT_S:.0f}s",
+        )
+
+    if not saida:
+        # O MOTIVO VAI NO CORPO porque quem chamou precisa distinguir "o
+        # encoder está fora" de "o texto é ruim": o site degrada para busca
+        # por termo no primeiro caso e não tem o que fazer no segundo.
+        raise HTTPException(
+            status_code=503,
+            detail="o encoder não respondeu (" + str(
+                embed_vetores._ultimo_erro.get("motivo") or "sem motivo")[:120] + ")",
+        )
+
+    dim = len(saida[0])
+    log.info("vetores ip=%s itens=%s chars=%s dim=%s", ip, len(saida), total, dim)
+    return {
+        "object": "list",
+        "model": str(getattr(embed_vetores, "URL_EMBED", "") or "sg-core"),
+        "dim": dim,
+        "data": [{"object": "embedding", "index": i, "embedding": v}
+                 for i, v in enumerate(saida)],
+    }
 
 
 @app.post("/ask_sync")

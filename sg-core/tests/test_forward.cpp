@@ -31,11 +31,13 @@
 // transformers é outra e vive em parity_gate.py.
 #include "winnex_nano/forward.hpp"
 #include "winnex_nano/safetensors.hpp"
+#include "winnex_nano/wnxf.hpp"
 
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <fstream>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -255,8 +257,38 @@ int main(int argc, char** argv) {
 
     try {
         ModelConfig cfg = load_config(dir + "/config.json");
-        Safetensors st(dir + "/model.safetensors");
-        ForwardEngine fe(cfg, st);
+        // ── O FORMATO DE PRODUÇÃO ENTRA AQUI (2026-12-02) ──────────────
+        //
+        // Este harness só abria `model.safetensors`, e o `Safetensors(path)`
+        // COPIA o payload inteiro. MEDIDO tentando rodar o WebWorld-14B:
+        //
+        //     Killed  sg_forward_check   (SIGKILL pedindo 29,5 GB de cópia)
+        //
+        // O formato de produção é `.wnxf`, e o leitor dele é `mmap`: o mesmo
+        // 14B custa 55 MB de RSS anônimo. Este harness é justamente o que
+        // consegue dizer se um modelo de 14 GB tem a álgebra certa — e era o
+        // único que não abria o formato próprio.
+        //
+        // A escolha é a MESMA de `serve.cpp`: se `model.wnxf` existe, ele é o
+        // modelo. Sem fallback silencioso para outro arquivo.
+        std::unique_ptr<Wnxf> pesos_wnxf;
+        std::unique_ptr<Safetensors> pesos_st;
+        const winnex_nano::Pesos* pesos = nullptr;
+        {
+            const std::string caminho_wnxf = dir + "/model.wnxf";
+            std::ifstream teste(caminho_wnxf);
+            if (teste.good()) {
+                pesos_wnxf = std::make_unique<Wnxf>(caminho_wnxf);
+                pesos = pesos_wnxf.get();
+                printf("pesos: %s (wnxf, %zu tensores)\n", caminho_wnxf.c_str(),
+                       pesos_wnxf->count());
+            } else {
+                pesos_st = std::make_unique<Safetensors>(dir + "/model.safetensors");
+                pesos = pesos_st.get();
+                printf("pesos: %s/model.safetensors\n", dir.c_str());
+            }
+        }
+        ForwardEngine fe(cfg, *pesos);
 
         const int V = cfg.vocab_size;
         const int n_prompt = 24;

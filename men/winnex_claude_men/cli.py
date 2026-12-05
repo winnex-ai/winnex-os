@@ -38,6 +38,23 @@ def cmd_build(args) -> int:
         include_observations=not args.no_observations,
         include_prompts=not args.no_prompts,
         include_transcripts=args.transcripts,
+        # ── A FONTE QUE SUBSTITUI O `claude-mem.db` NÃO ERA CHAMADA ────────
+        #
+        # MEDIDO 2026-12-02: `men build --transcripts` nesta máquina deu 337
+        # documentos e APAGOU um índice de 5.641. A causa não é o `--transcripts`:
+        # é esta chamada não pedir `include_human_prompts`.
+        #
+        # `include_prompts` lê `~/.claude-mem/claude-mem.db`, que NÃO existe
+        # aqui (o plugin nunca foi instalado; `find /` não o acha). Já
+        # `read_human_prompts` lê os NOSSOS transcripts — é ele que o próprio
+        # módulo documenta como "a substituição dos 4.550 prompts": 1.615
+        # documentos nesta máquina, medidos hoje.
+        #
+        # O resultado era o pior tipo de falha: uma reconstrução que "dá certo",
+        # devolve código 0, e entrega 17% do corpus — com a memória antiga já
+        # sobrescrita. Ligado por padrão porque é o default são: quem quiser o
+        # comportamento antigo passa `--no-human-prompts`.
+        include_human_prompts=not args.no_human_prompts,
         directories=dirs,
     )
     if not docs:
@@ -57,8 +74,41 @@ def cmd_build(args) -> int:
                 file=sys.stderr,
             )
         return 1
+    # ── A RECONSTRUÇÃO PODE ENCOLHER O CORPUS, E NÃO AVISAVA ───────────────
+    #
+    # MEDIDO 2026-12-02: `mem build` trocou 5.641 documentos por 337 e
+    # devolveu SUCESSO. O servidor até imprime um aviso no resultado — mas
+    # depois de já ter sobrescrito o índice, e um aviso que chega depois do
+    # dano não é um aviso.
+    #
+    # O que tornava isto perigoso era a combinação: a fonte que sumiu
+    # (`claude-mem.db`) não é reconstruível — foi embora do disco —, então a
+    # perda é PERMANENTE, e o índice antigo era a única cópia. Quem roda uma
+    # reconstrução "para atualizar" perde a memória que não volta.
+    #
+    # A guarda é a mesma do `os.replace` que o gateway usa para o histórico:
+    # a troca é atômica ou não acontece. Reconstruir para MENOS é quase sempre
+    # um erro de fonte, não uma decisão.
+    #
+    # ── E ELA MUDOU DE LUGAR NO MESMO DIA ─────────────────────────────────
+    #
+    # A primeira versão disto ficava AQUI, imprimindo na saída de erro. Estava
+    # no lugar errado, e o erro foi medido: às 14:08 de 02/12 um `python -`
+    # qualquer estava reconstruindo o índice lendo documentos de um pipe. Ele
+    # não chamava `cmd_build`, não passava por esta função, e teria escrito por
+    # cima do índice do mesmo jeito — enquanto o CLI, que tem a guarda, dormia.
+    #
+    # A guarda que protege um arquivo pertence a quem ESCREVE o arquivo, não a
+    # quem costuma chamá-lo. Ela vive agora em `Store._guarda_de_encolhimento`,
+    # e vale para `build`, `build_from_vectors` e para qualquer caminho futuro.
+    # Esta função só repassa a decisão do usuário (`--force`).
     store = Store(args.index, policy=args.policy or "balanced")
-    store.build(docs, model=args.model, policy=args.policy)
+    try:
+        store.build(docs, model=args.model, policy=args.policy,
+                    force=getattr(args, "force", False))
+    except (RuntimeError, ValueError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
     return 0
 
 
@@ -717,12 +767,25 @@ def main(argv: list[str] | None = None) -> int:
     b.add_argument("--no-prompts", action="store_true")
     b.add_argument("--no-observations", action="store_true")
     b.add_argument(
+        "--no-human-prompts",
+        action="store_true",
+        help="skip the user's own turns in the Claude Code transcripts "
+        "(the source that REPLACES claude-mem.db on machines that never ran it)",
+    )
+    b.add_argument(
         "--path",
         action="append",
         metavar="DIR",
         help="index a directory of your own files (repeatable). This is what "
         "makes the tool work without the claude-mem plugin: any folder of "
         "notes, docs or source becomes a corpus.",
+    )
+    b.add_argument(
+        "--force",
+        action="store_true",
+        help="rebuild even when the new corpus is SMALLER than the current "
+        "index (otherwise the build refuses: shrinking usually means a source "
+        "disappeared, and the loss is permanent)",
     )
     b.set_defaults(func=cmd_build)
 

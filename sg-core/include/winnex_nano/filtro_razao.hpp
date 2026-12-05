@@ -95,6 +95,33 @@ public:
     bool viu_razao() const { return viu_razao_; }
 
 private:
+    //: Devolve o maior `n' que NÃO parte um caractere UTF-8 ao meio.
+    //:
+    //: MEDIDO 2026-12-02, no demo público, e é a causa das palavras
+    //: embaralhadas ("mensagens ecas", "recursos avanos", "O Gmais"):
+    //:
+    //:   [utf8] peca-alta   2 bytes: c3 b3     <- o texto do token: "ó"
+    //:   [utf8] emitir-alta 2 bytes: 74 c3     <- o que ESTE filtro deixou sair
+    //:   [utf8] emitir-alta 3 bytes: b3 70 69  <- e o resto, em outro pedaço
+    //:
+    //: A retenção abaixo é contada em BYTES (`abre_.size() - 1`), e o ponto de
+    //: corte `bruto_.size() - guardar` cai em qualquer offset — inclusive
+    //: dentro dos dois bytes de um `ó`. O pedaço que sai termina em `C3` sem o
+    //: `B3` que o completa, e cada metade vira um evento SSE com UTF-8
+    //: inválido. O cliente que decodifica por conta própria descarta o byte
+    //: solto, e a palavra sai outra.
+    //:
+    //: A retenção pode ser MAIOR que `guardar`: o que ela protege é a marca de
+    //: abertura partida entre pedaços, e segurar alguns bytes a mais só adia a
+    //: emissão. Segurar de menos é o que quebra.
+    static std::size_t fronteira_utf8(const std::string& s, std::size_t n) {
+        while (n > 0 && n < s.size() &&
+               ((static_cast<unsigned char>(s[n]) & 0xC0) == 0x80)) {
+            --n;
+        }
+        return n;
+    }
+
     std::string consumir(bool fim) {
         std::string saida;
         for (;;) {
@@ -106,8 +133,15 @@ private:
                     // sufixo que pode ser o começo dele.
                     const std::size_t guardar =
                         fim ? 0 : std::min(bruto_.size(), fecha_.size() - 1);
-                    descartados_ += bruto_.size() - guardar;
-                    bruto_.erase(0, bruto_.size() - guardar);
+                    // O PONTO DE DESCARTE TAMBÉM É CORTE. Ele cai em qualquer
+                    // byte, e um descarte que começa no meio de um caractere
+                    // deixa o RESTANTE começando num byte de continuação —
+                    // que depois seria emitido sozinho. Descartar menos (até a
+                    // fronteira) só mantém alguns bytes a mais no buffer.
+                    const std::size_t corte =
+                        fronteira_utf8(bruto_, bruto_.size() - guardar);
+                    descartados_ += corte;
+                    bruto_.erase(0, corte);
                     return saida;
                 }
                 descartados_ += p + fecha_.size();
@@ -125,8 +159,15 @@ private:
                 // zero e emitir o resto é o que devolve o que foi retido.
                 const std::size_t guardar =
                     fim ? 0 : std::min(bruto_.size(), abre_.size() - 1);
-                saida.append(bruto_, 0, bruto_.size() - guardar);
-                bruto_.erase(0, bruto_.size() - guardar);
+                // AQUI ESTÁ O DEFEITO MEDIDO EM 2026-12-02. `bruto_.size() -
+                // guardar` é um offset de BYTE, e `saida.append` copia até
+                // ele — partindo o caractere que estiver naquela posição. A
+                // fronteira desce até o começo do caractere; os bytes que
+                // sobram ficam para o próximo pedaço, que os completa.
+                const std::size_t corte =
+                    fronteira_utf8(bruto_, bruto_.size() - guardar);
+                saida.append(bruto_, 0, corte);
+                bruto_.erase(0, corte);
                 return saida;
             }
             // Antes da marca pode haver texto legítimo: emite e continua,

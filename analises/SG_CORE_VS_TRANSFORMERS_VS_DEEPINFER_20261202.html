@@ -1,0 +1,224 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>sg-core · transformers · DeepInfer</title>
+<style>
+:root{
+  --bg:#0d1117; --fg:#e6edf3; --dim:#8b949e; --line:#21262d;
+  --card:#161b22; --accent:#58a6ff; --ok:#3fb950; --warn:#d29922; --bad:#f85149;
+  --sg:#58a6ff; --tf:#bc8cff; --di:#3fb950;
+}
+@media(prefers-color-scheme:light){
+  :root:not([data-theme="dark"]){
+    --bg:#f6f8fa; --fg:#1f2328; --dim:#656d76; --line:#d0d7de;
+    --card:#ffffff; --accent:#0969da; --ok:#1a7f37; --warn:#9a6700; --bad:#cf222e;
+    --sg:#0969da; --tf:#8250df; --di:#1a7f37;
+  }
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);
+  font:16px/1.6 ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;
+  padding:32px 16px}
+.wrap{max-width:1080px;margin:0 auto}
+h1{font-size:clamp(26px,4vw,40px);line-height:1.15;margin:0 0 8px;letter-spacing:-.02em}
+.sub{color:var(--dim);font-size:17px;margin:0 0 28px}
+h2{font-size:22px;margin:44px 0 14px;padding-bottom:8px;border-bottom:1px solid var(--line)}
+h3{font-size:17px;margin:26px 0 8px;color:var(--fg)}
+p{margin:0 0 14px}
+code{font:13px/1.5 ui-monospace,SFMono-Regular,"SF Mono",Menlo,monospace;
+  background:var(--card);border:1px solid var(--line);border-radius:4px;padding:1px 5px}
+pre{background:var(--card);border:1px solid var(--line);border-radius:8px;
+  padding:14px 16px;overflow-x:auto;font:13px/1.55 ui-monospace,Menlo,monospace;margin:0 0 18px}
+pre code{background:none;border:0;padding:0}
+table{width:100%;border-collapse:collapse;margin:0 0 20px;font-size:14.5px}
+th,td{text-align:left;padding:9px 10px;border-bottom:1px solid var(--line);vertical-align:top}
+th{color:var(--dim);font-weight:600;font-size:13px;text-transform:uppercase;letter-spacing:.04em}
+td:first-child{font-weight:600}
+.three{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin:0 0 24px}
+@media(max-width:720px){.three{grid-template-columns:1fr}}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:16px}
+.card .nome{font-weight:700;font-size:15px;margin-bottom:6px}
+.card.sg .nome{color:var(--sg)} .card.tf .nome{color:var(--tf)} .card.di .nome{color:var(--di)}
+.card .desc{color:var(--dim);font-size:13.5px;line-height:1.5}
+.tag{display:inline-block;font-size:11.5px;padding:2px 7px;border-radius:99px;
+  border:1px solid var(--line);color:var(--dim);margin:2px 3px 2px 0}
+.tag.ok{color:var(--ok);border-color:var(--ok)}
+.tag.no{color:var(--bad);border-color:var(--bad)}
+.tag.me{color:var(--warn);border-color:var(--warn)}
+blockquote{margin:0 0 18px;padding:12px 16px;border-left:3px solid var(--accent);
+  background:var(--card);border-radius:0 8px 8px 0;color:var(--dim);font-size:14.5px}
+blockquote strong{color:var(--fg)}
+.note{font-size:13.5px;color:var(--dim)}
+hr{border:0;border-top:1px solid var(--line);margin:40px 0}
+.dim{color:var(--dim)}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<h1>sg-core · transformers · DeepInfer</h1>
+<p class="sub">Três arquiteturas de inferência, o que cada uma resolve, e onde o sg-core se posiciona depois de medido.</p>
+
+<div class="three">
+  <div class="card sg"><div class="nome">sg-core</div>
+    <div class="desc">Motor nativo em C++/OpenCL da árvore. 35 mil linhas. Binário de 875 KB, uma dependência externa (<code>libgomp</code>).</div></div>
+  <div class="card tf"><div class="nome">transformers 5.16</div>
+    <div class="desc">Implementação de referência em Python. 511 modelos registrados. É o oráculo contra o qual o sg-core mede paridade.</div></div>
+  <div class="card di"><div class="nome">DeepInfer</div>
+    <div class="desc">Framework de produção da DeepSeek. CUDA 13.2, um modelo (V4.1-Flash), MoE com paralelismo.</div></div>
+</div>
+
+<h2>O que cada um é, em uma frase</h2>
+
+<table>
+<tr><th>Projeto</th><th>O que é</th><th>Para quem</th></tr>
+<tr><td>sg-core</td><td>Um motor de inferência <em>embutível</em>: roda um modelo denso numa máquina sem CUDA, atrás de HTTP, com o mesmo binário em NVIDIA/AMD/Intel/CPU.</td><td>Uma árvore que precisa se sustentar em hardware que não escolhe.</td></tr>
+<tr><td>transformers</td><td>A biblioteca de <em>referência</em>: legível, correta, universal, lenta.</td><td>Pesquisa, treino, e — neste projeto — ser o oráculo de paridade.</td></tr>
+<tr><td>DeepInfer</td><td>Um framework de <em>serving em escala</em> para um modelo específico da DeepSeek, em cluster.</td><td>Datacenter NVIDIA SM100 ou Ascend 950.</td></tr>
+</table>
+
+<h2>A comparação que decide</h2>
+
+<p class="note">Cada linha abaixo foi lida no código das três bases, não inferida do README. Caminhos no fim do documento.</p>
+
+<table>
+<tr><th>Eixo</th><th>sg-core</th><th>transformers</th><th>DeepInfer</th></tr>
+
+<tr><td>Linguagem</td>
+<td>C++17, 35 mil linhas</td>
+<td>Python, ~400 mil linhas</td>
+<td>Python + CUDA/TileLang</td></tr>
+
+<tr><td>Dependência de hardware</td>
+<td><span class="tag ok">OpenCL portátil</span><span class="tag ok">CPU f32</span>NVIDIA, AMD, Intel, PoCL</td>
+<td>torch: CUDA, ROCm, MPS, CPU</td>
+<td><span class="tag no">CUDA 13.2</span><span class="tag no">SM100 / Ascend 950</span>Só.</td></tr>
+
+<tr><td>Binário / instalação</td>
+<td>875 KB, <code>libgomp</code> e nada mais</td>
+<td>torch (~3 GB) + 20 deps</td>
+<td>torch cu132 + flash-attn-4 + 6 submódulos git</td></tr>
+
+<tr><td>Modelos</td>
+<td>5 densos (qwen2/3, qwen3vl, llama, mistral). <strong>Recusa</strong> MoE, MLA, GeGLU — em vez de rodar errado</td>
+<td>511 arquiteturas</td>
+<td>1: DeepSeek-V4.1-Flash</td></tr>
+
+<tr><td>Precisão dos pesos no device</td>
+<td>bf16 (padrão) ou f32</td>
+<td>o que o checkpoint declara</td>
+<td>FP8, int16/int32 com escalas UE8M0</td></tr>
+
+<tr><td>Batch</td>
+<td><span class="tag no">Nenhum</span>1 conexão por vez, fila no SO</td>
+<td>estático, em Python</td>
+<td><span class="tag ok">Scheduler assíncrono zero-overhead</span></td></tr>
+
+<tr><td>Amostragem</td>
+<td><span class="tag no">argmax apenas</span><code>temperature</code> existe na API e não é lida pelo servidor</td>
+<td>completa: top-k, top-p, min-p, beam</td>
+<td>determinística, batch-invariant, saída estruturada (xgrammar)</td></tr>
+
+<tr><td>Paralelismo</td>
+<td>nenhum (é uma máquina)</td>
+<td>device_map, sharding</td>
+<td>DP, CP, EP + EPLB (balanceador de experts)</td></tr>
+
+<tr><td>Kernels</td>
+<td>GEMM/GEMV/atenção escritos à mão em OpenCL C (2 raw strings, 615 linhas) + <code>tensor_ops.cpp</code> em CPU</td>
+<td>delega a torch/SDPA/flash-attn</td>
+<td>FlashMLA, DeepGEMM, DeepEP, TileKernels — todos externos, por submódulo</td></tr>
+
+<tr><td>Paridade numérica</td>
+<td><span class="tag ok">medida: max|d| = 0.000e+00</span>CPU vs GPU, 512 tokens, 151.936 logits</td>
+<td>é a referência</td>
+<td>batch-invariant por construção</td></tr>
+
+<tr><td>Tokenizador</td>
+<td>BPE próprio + espectral + atribuição por Madhava com certificado</td>
+<td>tokenizers (Rust)</td>
+<td>tokenizers 0.21</td></tr>
+
+<tr><td>Cache de prefixo</td>
+<td><span class="tag ok">por sessão, 16 sessões</span>prefill 1.900→120 tokens: 41 s→2,6 s</td>
+<td>manual (<code>past_key_values</code>)</td>
+<td>desagregação prefill/decode + SWA bounded replay</td></tr>
+
+<tr><td>O que só ele tem</td>
+<td>X-factor (base do manifold dos embeddings por eigendecomposição, sem treino), OCR nativo via ONNX, ASR, execução sem CUDA</td>
+<td>tudo, como referência</td>
+<td>desempenho de produção em MoE em escala</td></tr>
+</table>
+
+<h2>Onde o sg-core ganha — e é medido</h2>
+
+<blockquote>
+<strong>Paridade exata.</strong> O teste <code>sg_gpu_paridade</code> roda 512 tokens pelos dois caminhos do mesmo binário — CPU (f32) e GPU (OpenCL) — e compara os 151.936 logits um a um:
+<code>max|d| = 0.000e+00</code>, 151.936 não-zero em ambos, <code>OK</code>.
+</blockquote>
+
+<p>Nenhuma das outras duas oferece essa garantia no mesmo binário: o transformers não tem um segundo caminho para comparar; o DeepInfer compara contra um kernel de referência, mas dentro de um stack CUDA único.</p>
+
+<p>E o sg-core chega lá sem a pilha: <code>ldd</code> no binário devolve <code>libgomp</code> e as bibliotecas do sistema. O DeepInfer exige <code>torch 2.13.0+cu132</code>, <code>flash-attn-4[cu13]</code> e seis submódulos que trazem FlashMLA, DeepGEMM, DeepEP, DeepSelect.</p>
+
+<h2>Onde o sg-core perde — e é o que trava o produto hoje</h2>
+
+<h3>1. Uma conexão por vez, por construção</h3>
+<pre><code>// serve.cpp:1975
+// Um atendimento por vez: o KV cache do motor e' unico e um segundo
+// forward concorrente o corromperia. A fila e' do sistema operacional.</code></pre>
+<p>Isso é honesto e é o teto. Sem batch, a taxa do motor <em>é</em> a taxa do produto — e o gateway já reencaminha para cá todo turno do demo. O DeepInfer existe, em boa parte, para resolver exatamente isto: sobrepor o escalonamento de CPU com a execução no device.</p>
+
+<h3>2. Sem amostragem</h3>
+<p><code>serve.cpp</code> chama <code>forward-&gt;argmax(logits)</code> no laço de decode. <code>sample_greedy</code> é declarado em <code>winnex_nano.hpp</code> e <strong>nunca é chamado</strong>. O corpo HTTP não lê <code>temperature</code> nem <code>top_p</code> — um cliente que os envie é ignorado em silêncio. Para um chat com base determinística isso pode ser aceitável ou até desejável; para qualquer outra coisa, não é.</p>
+
+<h3>3. Cinco arquiteturas, e o gate que recusa o resto</h3>
+<p>A recusa é a decisão certa — <code>forward.cpp:138</code> lista por que MoE precisa de um router top-k que o motor não tem, e MLA precisa de atenção latente. Mas significa que o DeepSeek-V4.1-Flash que o DeepInfer serve <em>não roda aqui</em>, e os modelos MoE que dominam o custo por token hoje também não.</p>
+
+<h2>O que o DeepInfer tem que valeria copiar (sem o CUDA)</h2>
+
+<table>
+<tr><th>Ideia</th><th>O que ela resolve</th><th>Custo no sg-core</th></tr>
+<tr><td>Packing de sequências (<code>cu_seqlens</code>)</td><td>Vetorização em lote sem padding: N sequências de tamanhos diferentes numa passada só</td><td>É exatamente o §178.4 — 149 tok/s, 5,4 min por documento. O <code>prefill_hidden</code> já existe e aceita N posições</td></tr>
+<tr><td>Scheduler assíncrono</td><td>Sobrepor o escalonamento de CPU com o device</td><td>Hoje o decode espera o device a cada token; o <code>NAO_MEDIDO</code> de 1,2 ms/camada é isso</td></tr>
+<tr><td>Batch-invariant / amostragem determinística</td><td>O mesmo resultado independente da composição do lote</td><td>Já é determinístico por construção (argmax). Ganha de graça no dia em que houver batch</td></tr>
+<tr><td>SWA bounded replay</td><td>Prefill só do sufixo relevante</td><td>O sg-core recusa <code>sliding_window</code> hoje; modelos que o declaram não entram</td></tr>
+</table>
+
+<p class="note">O que <em>não</em> vale copiar: FlashMLA, DeepGEMM e DeepEP são CUDA/Ascend e não têm caminho OpenCL. A ideia do packing não precisa deles — é uma mudança de forma de tensor, não de kernel.</p>
+
+<h2>O que o transformers dá que nenhum dos dois dá</h2>
+
+<p>O transformers não é um concorrente do sg-core; é a régua. A árvore já o usa assim, e o registro está no código:</p>
+
+<pre><code>// forward.cpp:1558 — a assinatura do vazamento de futuro
+//   n=1 corr 1.000000 | n=2 corr 0.970 | n=3 corr 0.369 | n=4 0.609
+// — exatamente a assinatura de vazamento, e sumiu com o `lim`.
+
+// forward.cpp:1283 — paridade do KV residente
+//   cos=1.0 contra transformers, PPL 48,0367 vs 48,0341
+
+// forward.hpp:108 — o rope_scaling do Llama-3.2
+//   ignorá-lo fazia o motor rodar OUTRO modelo: 8,1 rad de erro em pos=8192</code></pre>
+
+<p>Esse é o uso certo. O transformers é lento e pesado, e é exatamente por isso que serve de oráculo: se os dois concordam, o rápido está certo.</p>
+
+<h2>O veredito por camada</h2>
+
+<table>
+<tr><th>Se a pergunta for…</th><th>A resposta é</th><th>Porque</th></tr>
+<tr><td>"este número está certo?"</td><td>transformers</td><td>é a referência; a árvore já mede contra ele</td></tr>
+<tr><td>"isto roda nesta máquina?"</td><td>sg-core</td><td>único que roda sem CUDA, e recusa em vez de fingir</td></tr>
+<tr><td>"isto atende N usuários?"</td><td>DeepInfer</td><td>único com scheduler, batch e paralelismo</td></tr>
+<tr><td>"este modelo (MoE/MLA) roda?"</td><td>DeepInfer ou transformers</td><td>sg-core recusa por decisão</td></tr>
+<tr><td>"dá para auditar cada resposta?"</td><td>sg-core</td><td>recibo AAR com cadeia de hash por busca — nenhum dos outros tem</td></tr>
+</table>
+
+<hr>
+<p class="note">Fontes lidas: <code>sg-core/src/{forward,forward_gpu,serve,tensor_ops}.cpp</code>, <code>include/winnex_nano/forward.hpp</code>, <code>tests/test_gpu_paridade.cpp</code>; <code>/tmp/deepinfer/{README.md,requirements*.txt,.gitmodules}</code>; <code>transformers 5.16.1</code> instalado. Paridade medida em 02/12/2026 no RTX 5060 Ti, Qwen3-4B, 512 tokens.</p>
+
+</div>
+</body>
+</html>

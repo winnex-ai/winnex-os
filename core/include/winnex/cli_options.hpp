@@ -168,6 +168,36 @@ struct Options {
     //: por uma execução de agente custaria turnos para uma operação determinística.
     std::string extrair_texto;
 
+    //: `--extrair-texto-json <arquivo>`: o mesmo, com a ORIGEM da extração.
+    //:
+    //: POR QUE UMA SEGUNDA ROTA, E NÃO UM MODO DA PRIMEIRA
+    //: ---------------------------------------------------
+    //: `--extrair-texto` escreve o texto CRU em stdout, porque o consumidor
+    //: dele é a fila de vetorização — que quer os bytes do documento, não um
+    //: envelope JSON em volta deles. Um chamador que precisa saber DE ONDE o
+    //: texto veio (camada do PDF, OCR, `strings`) lê isso em stderr, que é
+    //: frágil por construção: stderr também carrega aviso, nota e erro, e
+    //: separar um do outro é adivinhação.
+    //:
+    //: Esta rota devolve os dois num corpo só, com o estado explícito. Quem
+    //: precisa do campo é justamente quem vai MOSTRAR ao usuário o quanto
+    //: confiar no número — ver `site/app/escritorio.php` no outro repositório.
+    //:
+    //: O `limite` existe porque um PDF de 400 páginas lido por OCR custa
+    //: minutos; o chamador que só quer os primeiros parágrafos o diz aqui.
+    std::string extrair_texto_json;
+    //: Teto de caracteres para `--extrair-texto-json`. 0 = sem teto (32 MB de
+    //: sanidade, o mesmo limite de documento do motor).
+    std::size_t extrair_texto_json_limite = 0;
+
+    //: `--extrair-paginas A-B`: o intervalo 1-based a reconhecer.
+    //:
+    //: Zero em `extrair_pagina_de` significa "o documento inteiro". O
+    //: chamador fatia porque é ele que sabe quanto tempo de requisição tem —
+    //: ver o comentário da flag em `cli_options.cpp`.
+    int extrair_pagina_de = 0;
+    int extrair_pagina_ate = 0;
+
     // --- prompt -----------------------------------------------------------
     std::string system_prompt;
     std::string append_prompt;

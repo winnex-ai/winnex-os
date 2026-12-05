@@ -71,6 +71,7 @@
 #define WINNEX_NANO_WNXF_HPP
 
 #include <cstdint>
+#include <memory>
 #include <map>
 #include <string>
 #include <vector>
@@ -104,17 +105,38 @@ struct WnxfEntrada {
 class Wnxf : public Pesos {
 public:
     explicit Wnxf(const std::string& caminho);
+    // ── MOVE-ONLY DESDE O §198 ────────────────────────────────────────
+    //
+    // O payload passou a ser um `mmap` guardado por `unique_ptr`. Copiar um
+    // `Wnxf` copiaria o mapa — e o mapa é dono de um `fd` e de um intervalo
+    // de endereços. Um dos dois fecharia o que o outro ainda usa. Quem
+    // precisa de dois, abre o arquivo duas vezes; o custo é um `open`.
+    Wnxf(const Wnxf&) = delete;
+    Wnxf& operator=(const Wnxf&) = delete;
+    Wnxf(Wnxf&&) = default;
+    Wnxf& operator=(Wnxf&&) = default;
 
     bool has(const std::string& nome) const override;
     FormaTensor pesos_de(const std::string& nome) const override;
     std::vector<float> to_float_interface(const FormaTensor& t) const override;
     std::vector<float> read_rows_interface(const FormaTensor& t, int inicio, int n) const override;
+    // Devolve os bytes INT8 do próprio payload, sem copiar (§199).
+    Int8Emprestado int8_emprestado(const std::string& nome) const override;
+    // Copia um tensor INT8 para o layout [out][in] que `dense_matmul_int8`
+    // consome. Existe porque o escritor grava TRANSPOSTO (o comentário do
+    // `converter.cpp` explica por quê) e o kernel quer linha contínua: um dos
+    // dois tem de transpor, e o kernel é o que roda 280 vezes por token.
+    //
+    // MEDIDO 2026-12-02, no 14B: uma camada são 71 MB de bytes INT8; a
+    // transposição custa ~10 ms e a conversão para f32 que ela substitui
+    // custava 2,2 s por camada.
+    std::vector<int8_t> int8_transposto(const std::string& nome) const override;
 
     uint32_t versao() const { return versao_; }
     const std::string& caminho() const { return caminho_; }
     size_t count() const { return entradas_.size(); }
     const std::map<std::string, WnxfEntrada>& entradas() const { return entradas_; }
-    size_t tamanho_payload() const { return payload_.size(); }
+    size_t tamanho_payload() const { return tam_payload_; }
 
     // Diagnóstico: quantos tensores passaram na verificação Golay.
     size_t tensores_corrompidos() const { return corrompidos_; }
@@ -124,10 +146,34 @@ private:
     void ler_arquivo(const std::string& caminho);
     const WnxfEntrada& exigir(const std::string& nome) const;
 
+    //: O arquivo mapeado. O payload é lido DELE; não há cópia.
+    //:
+    //: MEDIDO 2026-12-02 (§198): a primeira versão guardava o payload num
+    //: `vector<uint8_t>` alimentado por uma leitura do arquivo inteiro. Para
+    //: o 4B (4,03 GB) o pico de 8 GB cabia; para o 14B (14,78 GB) o processo
+    //: morria com `anon-rss:24.3GB`. O mapa deixa o kernel paginar.
+    class MapaArquivo {
+    public:
+        explicit MapaArquivo(const std::string& caminho);
+        ~MapaArquivo();
+        MapaArquivo(const MapaArquivo&) = delete;
+        MapaArquivo& operator=(const MapaArquivo&) = delete;
+        const uint8_t* base() const { return base_; }
+        size_t tamanho() const { return tam_; }
+
+    private:
+        int fd_ = -1;
+        const uint8_t* base_ = nullptr;
+        size_t tam_ = 0;
+    };
+
     std::string caminho_;
     uint32_t versao_ = 0;
     std::map<std::string, WnxfEntrada> entradas_;
-    std::vector<uint8_t> payload_;
+    std::unique_ptr<MapaArquivo> mapa_;
+    //: Ponteiro para dentro do mapa, já deslocado do índice.
+    const uint8_t* payload_ = nullptr;
+    size_t tam_payload_ = 0;
     size_t corrompidos_ = 0;
     size_t bits_corrigidos_ = 0;
 };

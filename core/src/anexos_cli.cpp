@@ -22,12 +22,15 @@
 
 #include <cstdint>
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <sstream>
 #include <string>
+#include <system_error>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -798,6 +801,189 @@ int rota_extrair_texto(const Options& options) {
     return 0;
 }
 
+//: `--extrair-texto-json <arquivo>`: o texto E a origem, num corpo só.
+//:
+//: ── POR QUE ESTA ROTA EXISTE, E O QUE A DISTINGUE DA DE CIMA ────────────
+//:
+//: `--extrair-texto` devolve o texto cru em stdout e a origem em STDERR. Isso
+//: serve à fila de vetorização, que quer os bytes do documento e descarta o
+//: resto. Não serve a quem vai MOSTRAR ao usuário de onde o texto veio — e é
+//: esse o caso do escritório, que precisa dizer "lido por OCR" em vez de
+//: "lido", porque os dois têm modos de falha diferentes.
+//:
+//: Ler stderr seria adivinhação: pelo mesmo cano viajam aviso, nota e erro do
+//: motor, e o consumidor teria de saber a ordem em que aparecem. Um contrato
+//: que se apoia na ordem de linhas de log não é contrato.
+//:
+//: ── O QUE O CORPO DIZ ───────────────────────────────────────────────────
+//:
+//:   ok        a leitura produziu texto (não é "o arquivo existe")
+//:   texto     o texto, já validado em UTF-8
+//:   extracao  DE ONDE ele veio: texto | pdf_nativo | ocr | ocr-nativo |
+//:             ilegivel | binario
+//:   media_type  o tipo decidido pelo CONTEÚDO, não pela extensão
+//:   chars / bytes / ms / limite
+//:
+//: ── O CÓDIGO DE SAÍDA ───────────────────────────────────────────────────
+//:
+//: 0 há texto; 3 o arquivo foi lido e não tem texto (uma foto sem OCR lida
+//: com a biblioteca ausente); 2 falha de leitura. O 3 é o mesmo de
+//: `rota_extrair_texto`, e a distinção importa: "não tem texto" e "não
+//: consegui ler" levam a decisões diferentes de quem consome.
+//:
+//: O JSON SAI SEMPRE, inclusive nos códigos != 0. Um consumidor que recebe
+//: vazio com 3 não sabe se o OCR não estava lá ou se a página estava em
+//: branco; o corpo responde, e o código de saída continua servindo a scripts.
+int rota_extrair_texto_json(const Options& options) {
+    const std::string& caminho = options.extrair_texto_json;
+    const auto inicio = std::chrono::steady_clock::now();
+    auto ms = [&inicio]() {
+        return std::chrono::duration<double, std::milli>(
+                   std::chrono::steady_clock::now() - inicio).count();
+    };
+
+    json saida{
+        {"ok", false}, {"texto", ""}, {"extracao", ""}, {"media_type", ""},
+        {"chars", 0}, {"bytes", 0}, {"paginas", 0}, {"ms", 0.0},
+        {"limite", static_cast<double>(options.extrair_texto_json_limite)},
+    };
+
+    std::error_code ec;
+    if (!fs::is_regular_file(caminho, ec)) {
+        saida["erro"] = "não é um arquivo: " + caminho;
+        saida["ms"] = ms();
+        emitir(saida);
+        return 2;
+    }
+    saida["bytes"] = static_cast<double>(fs::file_size(caminho, ec));
+
+    // O TIPO VEM DO CONTEÚDO — a mesma regra de `rota_extrair_texto`, e pelo
+    // mesmo motivo: um `.pdf` que é HTML extrai como HTML. Um rótulo errado
+    // aqui vira um "isto é PDF" mentiroso na tela do advogado.
+    std::string media_type = sniff_media_type(caminho);
+    if (media_type.empty()) {
+        std::ifstream amostra(caminho, std::ios::binary);
+        std::string bytes(4096, '\0');
+        amostra.read(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+        bytes.resize(static_cast<std::size_t>(amostra.gcount()));
+        if (!bytes.empty() && parece_texto(bytes)) {
+            media_type = "text/plain";
+        } else {
+            saida["erro"] = "não consegui identificar o tipo de " + caminho;
+            saida["ms"] = ms();
+            emitir(saida);
+            return 2;
+        }
+    }
+    saida["media_type"] = media_type;
+
+    // O CAMINHO É O DO REGISTRO DE ANEXOS, E NÃO O DO `--extrair-texto`.
+    //
+    // `texto_extraido_cacheado`/`texto_extraido` cobrem PDF, Office, ZIP e
+    // texto — e NÃO a imagem, que naquela função vai para um endpoint HTTP do
+    // sg-core. A imagem é justamente o caso que esta rota existe para servir.
+    //
+    // `receber_anexo` é a porta única que decide o que o arquivo É (por magic
+    // bytes) e já aplica a cadeia de leitura inteira: PDF nativo, `pdftotext`,
+    // OCR em processo, e o rótulo honesto quando nenhum funciona.
+    winnex::AnexoPedido pedido;
+    pedido.nome = fs::path(caminho).filename().string();
+    pedido.base_anexos = fs::path(caminho).parent_path().string();
+    {
+        std::ifstream entrada(caminho, std::ios::binary);
+        std::ostringstream buffer;
+        buffer << entrada.rdbuf();
+        pedido.bytes = buffer.str();
+    }
+    if (pedido.bytes.empty()) {
+        saida["erro"] = "arquivo vazio: " + caminho;
+        saida["ms"] = ms();
+        emitir(saida);
+        return 2;
+    }
+
+    // O LIMITE É DO CHAMADOR, E É APLICADO AQUI — NÃO NA EXTRAÇÃO.
+    //
+    // Cortar durante a extração pouparia trabalho e custaria a resposta certa:
+    // quem pediu 200 caracteres e recebeu o começo de um CNIS não sabe se o
+    // documento tem uma página ou quarenta. O documento é lido inteiro e o
+    // corte é explícito, com o tamanho original no corpo.
+    const auto recebido = winnex::receber_anexo(pedido);
+    if (!recebido.ok) {
+        saida["erro"] = recebido.erro.empty() ? "não consegui ler o arquivo" : recebido.erro;
+        saida["extracao"] = "ilegivel";
+        saida["ms"] = ms();
+        emitir(saida);
+        return 3;
+    }
+
+    // ── O TEXTO VEM DO REGISTRO, E O REGISTRO JÁ O LEU ─────────────────
+    //
+    // `receber_anexo` NÃO extrai: ele identifica e copia. A extração mora em
+    // `RegistroAnexos::adicionar`, que é quem aplica a cadeia de leitura. Usar
+    // a mesma porta garante que esta rota e a conversa leiam o documento do
+    // MESMO jeito — duas cadeias de leitura divergiriam no primeiro conserto
+    // aplicado a uma só.
+    const std::string registro_tmp =
+        (fs::temp_directory_path(ec) / ("winnex-extrair-" + std::to_string(::getpid()) +
+                                        ".jsonl")).string();
+    std::string texto;
+    std::string extracao;
+    {
+        RegistroAnexos registro(registro_tmp);
+        // `adicionar` devolve false quando o sha256 já estava no registro. Num
+        // registro temporário isso não acontece; se acontecer, o texto vem de
+        // `todos()` logo abaixo de qualquer forma.
+        registro.adicionar(recebido, 1, options.extrair_pagina_de,
+                           options.extrair_pagina_ate);
+        const auto& todos = registro.todos();
+        if (!todos.empty()) {
+            texto = todos.back().texto_extraido;
+            extracao = todos.back().extracao;
+        }
+    }
+    std::error_code remover_ec;
+    fs::remove(registro_tmp, remover_ec);
+
+    // O REGISTRO É TEMPORÁRIO, E O ARQUIVO NÃO É APAGADO.
+    //
+    // `receber_anexo` grava os bytes embaixo de `base_anexos`, que aqui é o
+    // diretório do arquivo original. Quem chamou entregou o caminho e continua
+    // dono dele: apagar o que o motor copiou para um diretório alheio seria
+    // surpresa. O registro jsonl sai; os bytes ficam.
+    if (!recebido.caminho.empty() && recebido.caminho != caminho) {
+        std::error_code apagar_ec;
+        fs::remove(recebido.caminho, apagar_ec);
+    }
+
+    saida["extracao"] = extracao.empty() ? "ilegivel" : extracao;
+    saida["paginas"] = 0;
+    saida["pagina_de"] = options.extrair_pagina_de;
+    saida["pagina_ate"] = options.extrair_pagina_ate;
+    if (media_type == "application/pdf") {
+        // A contagem de páginas pela rota que já existe. `pdfinfo` responde
+        // sem extrair byte, e um PDF de 400 páginas custa o mesmo que um de 1.
+        // Fora do bloco de erro: não ter `pdfinfo` não impede ler o texto.
+        saida["paginas"] = paginas_do_pdf(caminho);
+    }
+
+    const std::size_t limite = options.extrair_texto_json_limite;
+    const std::size_t total = texto.size();
+    if (limite > 0 && total > limite) texto.resize(limite);
+
+    saida["ok"] = !texto.empty();
+    saida["texto"] = utf8_validado_publico(texto);
+    saida["chars"] = static_cast<double>(texto.size());
+    saida["chars_total"] = static_cast<double>(total);
+    saida["truncado"] = limite > 0 && total > limite;
+    saida["ms"] = ms();
+    emitir(saida);
+    // 3 = "li e não tem texto": a mesma distinção de `rota_extrair_texto`,
+    // e a que evita o consumidor tratar uma página em branco como falha de
+    // infraestrutura.
+    return texto.empty() ? 3 : 0;
+}
+
 //: `--orcamento-anexo`: quantos caracteres de anexo entram no prompt.
 //:
 //: ── O NÚMERO TEM UM DONO, E ESTA ROTA É COMO OS OUTROS O PERGUNTAM ─────
@@ -1046,6 +1232,7 @@ int run_anexos_diagnostics(const Options& options) {
     // `--extrair-texto` PRIMEIRO: é a rota que a ingestão da memória usa, e ela
     // não depende de sessão nem de registro — só do arquivo.
     if (!options.extrair_texto.empty()) return rota_extrair_texto(options);
+    if (!options.extrair_texto_json.empty()) return rota_extrair_texto_json(options);
     if (options.listar_anexos) return rota_listar_anexos();
     if (options.resumo_anexos) return rota_resumo_anexos();
     if (options.medir_atribuicao) return rota_medir_atribuicao(options);

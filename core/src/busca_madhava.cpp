@@ -55,11 +55,8 @@ double cota_superior_na_bola(const std::vector<float>& centro,
     // No uncertainty: the document is a point and there is nothing to raise.
     if (!(raio > 0.0)) return cos_centro;
 
-    // A ball of radius >= 2 about a unit vector contains the origin, so every
-    // direction is reachable and no exclusion is possible. Saying 1.0 here is
-    // what stops the bound from excluding a document on the strength of a
-    // reading that could have been anything.
-    if (raio >= 2.0) return 1.0;
+    const double norma = std::sqrt(std::max(cc, 0.0));
+    if (norma <= 1e-12) return 1.0;      // centre at the origin: every direction reachable
 
     // THE MAXIMUM, FOR THE WORST READING.
     //
@@ -67,42 +64,73 @@ double cota_superior_na_bola(const std::vector<float>& centro,
     // we could not read put this document in the top-K?". If yes, it cannot be
     // excluded — so the ceiling is taken over the whole ball.
     //
-    // THE ARITHMETIC, in the form that is actually correct.
+    // THE ARITHMETIC.
     //
-    // With A^ = A/|A| the centre's direction, and v the true vector (unit,
-    // with ||v - A|| <= radius), write:
+    // With A^ = A/|A| the centre's direction, and v the true vector (UNIT, with
+    // ||v - A|| <= raio), write:
     //
-    //     u = <v, A^>     the reachable component, in [|A| - r, |A| + r]
+    //     u = <v, A^>     the reachable component
     //     P = <q, A^>     the query's alignment with the centre
     //
-    //     cos(q, v) = P*u + sqrt(1 - P^2)*sqrt(1 - u^2)  =  cos(a - b)
+    //     cos(q, v) = P*u + sqrt(1 - P^2)*sqrt(1 - u^2)  =  cos(alpha - beta)
     //
-    // which is maximised when u equals P. So the ceiling is that expression
-    // evaluated at u = P clamped to what the ball can actually reach. No
-    // auxiliary constants, no caps: the geometry states the answer directly.
+    // which is maximised at u = P. So the ceiling is that expression evaluated
+    // at u = P clamped to the interval the ball can actually reach.
     //
-    // Measured 2026-11-16, twice, and both failures are the reason this
-    // comment exists. The first version capped the result with `1 - r/2` and
-    // returned 0.0 for a document IDENTICAL to the query at r = 0.05. The
-    // second normalised by an unreachable norm and returned 0.0 for an
-    // orthogonal document at every radius. A ceiling below the centre's own
-    // score would let the bound exclude the one document the arithmetic says is
-    // right — the single outcome this design exists to prevent — so the final
-    // `max` below is not defensive padding, it is the invariant.
-    const double norma = std::sqrt(std::max(cc, 0.0));
-    if (norma <= 1e-12) return 1.0;
-
+    // That interval is where this function has been wrong TWICE, and the two
+    // errors were the same error: writing down the reachable range of u from
+    // the geometry of the CENTRE instead of from the geometry of the BALL
+    // intersected with the unit sphere.
+    //
+    // u is not simply in [|A| - r, |A| + r]. v is unit, so the ball contributes
+    // its constraint to a vector that is already constrained to |v| = 1. Both
+    // at once:
+    //
+    //     |v - A|^2 <= r^2   and   |v| = 1
+    //  => 1 + |A|^2 - 2|A|u <= r^2
+    //  => u >= (1 + |A|^2 - r^2) / (2|A|)
+    //
+    // That lower bound goes NEGATIVE as soon as r^2 > 1 + |A|^2 — the ball
+    // reaches past the dominant eigenvector into the opposite hemisphere. A
+    // `max(0, ...)` here claims the true vector can never be more than 90° from
+    // the centre, which is false for every r beyond sqrt(1 + |A|^2), and in
+    // that whole region the ceiling comes out too LOW — which is the one
+    // direction that matters. A ceiling below what is attainable certifies an
+    // exclusion that is not true.
+    //
+    // Measured 2026-12-02 against brute-force enumeration over the sphere:
+    // with |A| = 1, q = -A and r = 1.5, the previous form returned 0.0000 while
+    // the ball provably reaches 0.1250. Swept over 60,000 random cases on the
+    // unit sphere, 11.58% were unsound, every one of them with r in
+    // (sqrt(1+|A|^2), 2). The old saturation test at r = 2 missed all of it,
+    // because a bound sampled only at the endpoint of a region reports on that
+    // endpoint and not on the region.
+    //
+    // The three prior corrections in this file each fixed one formula. This one
+    // fixes the derivation: u_min is the intersection of the ball with the
+    // sphere, not an interval read off the centre.
     const double P = std::clamp(cq / (norma * std::sqrt(qq)), -1.0, 1.0);
 
-    // What the ball can reach along A^. A unit vector within r of A has its
-    // projection in that interval, and |u| <= 1 because the true vector is unit.
-    const double u_min = std::max(0.0, std::min(norma, 1.0) - raio);
-    const double u_max = std::min(1.0, norma + raio);
-    const double u = std::clamp(P, u_min, std::max(u_min, u_max));
+    // u >= this, from |v - A| <= r together with |v| = 1. May be negative, and
+    // must be allowed to be: that is the ball crossing into the far hemisphere.
+    const double u_min = std::max(-1.0, (1.0 + norma * norma - raio * raio) / (2.0 * norma));
+
+    // The ball misses the unit sphere entirely (its farthest point is still
+    // shorter than 1). No unit vector is consistent with the stated radius, so
+    // the premise of the bound does not hold and the safe answer is to refuse
+    // exclusion. Returning 1.0 rather than a number derived from a set that
+    // does not contain the document is what keeps this sound at the premise's
+    // own boundary.
+    if (u_min > 1.0) return 1.0;
+
+    const double u = std::clamp(P, u_min, 1.0);
 
     const double teto = P * u + std::sqrt(std::max(0.0, 1.0 - P * P)) *
                                      std::sqrt(std::max(0.0, 1.0 - u * u));
 
+    // The invariant: never below the centre's own score. Not defensive padding
+    // — without it a formula correct in form but wrong in range excludes the
+    // very document its centre already places.
     return std::clamp(std::max(teto, cos_centro), 0.0, 1.0);
 }
 

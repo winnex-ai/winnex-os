@@ -162,7 +162,48 @@ class Embedder:
             self.dim = len(sonda[0])
             return
 
-        from sentence_transformers import SentenceTransformer
+        # ── A ÁRVORE NÃO USA CUDA: SEM A URL, ELA RECUSA (TREE §56) ───────
+        #
+        # MEDIDO 2026-12-02: este pacote é `men/winnex_claude_men`, DENTRO da
+        # árvore, e o `winnex-men-observer` o importa. Ele tinha um caminho
+        # vivo até CUDA:
+        #
+        #     WNNEX_MEN_EMBED_URL ausente  ->  sentence_transformers  ->  torch
+        #                                  ->  resolve_device() escolhe `cuda`
+        #
+        # O TREE §56 diz "a stack não usa CUDA em lugar nenhum", e o §68 já
+        # havia achado três violações vivas depois de a regra estar escrita.
+        # Esta é a quarta, e ela sobreviveu porque o guarda `sem_cuda.py` do
+        # `gateway/` não era importado por este pacote: quem importava era o
+        # `observar.py` e os módulos do `gateway`, nunca o `men` sozinho.
+        #
+        # ── POR QUE RECUSAR, E NÃO CAIR EM CPU ────────────────────────────
+        #
+        # `WNNX_MEN_DEVICE=cpu` ("se o caminho torch for alcançado por
+        # qualquer motivo, ele roda sem CUDA") é a segunda barreira, e ela
+        # depende de alguém definir a variável. O §36.8 desta árvore é
+        # explícito: "uma afirmação sem gate não é uma afirmação". Rodar em
+        # CPU pelo torch custa 17,3 s de carga (import 1,1 + sentence_
+        # transformers 2,9 + pesos 13,3) para chegar ao MESMO embedding que a
+        # rota `/v1/embeddings` do sg-core serve em C++, com cosseno 0,99987
+        # medido. Um plano B que é mais lento E esconde a causa não é um
+        # plano B.
+        #
+        # O comportamento é o mesmo do `gateway/embed_vetores.py` desde o
+        # §56.2: sem a URL, o processo RECUSA subir e diz o que fazer.
+        raise RuntimeError(
+            "WNNEX_MEN_EMBED_URL nao configurada. Este processo e' a PONTE "
+            "para o encoder; sem ele nao ha caminho.\n"
+            "O plano B que existia aqui carregava torch e escolhia CUDA — o "
+            "TREE §56 proibe as duas coisas nesta arvore.\n"
+            "Aponte para o sg-core: "
+            "WNNEX_MEN_EMBED_URL=http://10.100.0.1:30001\n"
+            "(O `men-nano/memory.py` define este padrao antes de importar "
+            "qualquer coisa; se esta mensagem aparece, o import veio de um "
+            "caminho que pulou aquele modulo.)"
+        )
+
+        from sentence_transformers import SentenceTransformer  # noqa: F401  (documenta o caminho removido)
 
         warnings.filterwarnings("ignore")
         # Decide the device *before* loading weights. The previous code passed

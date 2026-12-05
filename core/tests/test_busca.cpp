@@ -247,29 +247,86 @@ int main() {
         check(nunca_abaixo, "the ceiling is never below the centre's score");
 
         // Uncertainty RAISES the ceiling of a document pointed away from the
-        // query. Its worst-case reading could be the query itself.
+        // query — the ball can rotate toward q, so a worse reading is possible
+        // than the one we got. It does NOT reach 0.5 at this radius, and the
+        // earlier form of this test asserted that it did. That assertion was
+        // not a property of the geometry: it was a property of the bug.
+        //
+        // For |A| = 1 and r = 0.5 the ball subtends at most 2·asin(0.25) =
+        // 28.96°, so the best direction from an orthogonal centre sits 61.04°
+        // from q, giving 0.4841 — below the centre's 0.5, and correctly so:
+        // the ball geometrically cannot reach the query from there.
         winnex::DocumentoBusca longe;
         longe.vetor = axis_vector(8, 5);          // orthogonal to the query
         const double teto_longe = winnex::cota_superior_na_bola(longe.vetor, q, 0.5);
-        check(teto_longe > 0.5,
+        check(teto_longe > winnex::cota_superior_na_bola(longe.vetor, q, 0.1),
               "an orthogonal document's ceiling rises with its uncertainty");
+        check(std::abs(teto_longe - 0.4841) < 1e-3,
+              "and rises by exactly as much as a 28.96-degree cap allows");
 
-        // A ball wide enough to contain the origin can reach ANY direction, so
-        // no exclusion is possible and the ceiling must be 1. Reporting less
-        // would let the bound discard a document on the strength of a reading
-        // that could have been anything.
+        // A ball wide enough to contain the whole unit sphere can reach ANY
+        // direction, so no exclusion is possible and the ceiling must be 1.
+        // The radius that does it is |A| + 1; for a unit centre it is 2.
         check(std::abs(winnex::cota_superior_na_bola(longe.vetor, q, 2.0) - 1.0) < 1e-9,
               "a ball of radius 2 reaches every direction");
+        check(std::abs(winnex::cota_superior_na_bola(longe.vetor, q, 1.4143) - 1.0) < 1e-3,
+              "and it reaches them all before 2, from sqrt(2) onward");
 
-        // Monotonic: more uncertainty never lowers the ceiling.
+        // THE CASE THAT EXPOSED THE BUG, 2026-12-02.
+        //
+        // The centre points AWAY from the query (P = -1) and the ball is wide
+        // enough to cross into the far hemisphere. The old lower end was
+        // max(0, min(|A|,1) - r), which clamped to 0 and made the ceiling 0.0000
+        // for every radius past sqrt(2) — a ceiling that says "this document is
+        // certainly irrelevant" when the ball provably reaches 0.1250.
+        //
+        // |A| = 1, q = -A:
+        //   r = 1.5  ->  true maximum 0.1250
+        //   r = 1.9  ->  true maximum 0.8050
+
+        winnex::DocumentoBusca afastado;
+        afastado.vetor = axis_vector(8, 0);
+        std::vector<float> q_negativo(8, 0.0f);
+        q_negativo[0] = -1.0f;
+
+        const double r15 = winnex::cota_superior_na_bola(afastado.vetor, q_negativo, 1.5);
+        check(r15 > 0.11,
+              "a ball past sqrt(2) around an opposed centre reaches past zero");
+
+        const double r19 = winnex::cota_superior_na_bola(afastado.vetor, q_negativo, 1.9);
+        check(r19 > 0.78,
+              "at r = 1.9 an opposed document's ceiling is well above zero");
+
+        // And it must NEVER report less than the ball can actually reach. For
+        // |A| = 1 and P = -1 the reference is closed-form: the ball is a cap
+        // around A of half-angle t with 2·sin(t/2) = r, so the smallest
+        // attainable cos(v, A) is cos(t) = 1 − r²/2. Since q = −A, the largest
+        // attainable cos(q, v) is therefore
+        //
+        //     r²/2 − 1          (and 1 once r ≥ 2, when the cap covers the sphere)
+        //
+        // The earlier check used a different expression that happened to pass
+        // against the buggy bound, which is how a wrong test protects a wrong
+        // function: both were wrong in the same direction.
+        bool nunca_abaixo_do_alcancavel = true;
+        for (double raio = 0.05; raio < 2.5; raio += 0.05) {
+            const double teto = winnex::cota_superior_na_bola(afastado.vetor, q_negativo, raio);
+            const double alcancavel = (raio >= 2.0) ? 1.0 : (raio * raio / 2.0 - 1.0);
+            if (teto < alcancavel - 1e-9) nunca_abaixo_do_alcancavel = false;
+        }
+        check(nunca_abaixo_do_alcancavel,
+              "the ceiling is never below what the ball provably reaches");
+
+        // Monotonic: more uncertainty never lowers the ceiling. Over the FULL
+        // range now, including past sqrt(2) where the old form went flat at 0.
         bool monotonica = true;
-        double anterior = winnex::cota_superior_na_bola(longe.vetor, q, 0.0);
-        for (double raio : {0.1, 0.3, 0.6, 0.9}) {
-            const double atual = winnex::cota_superior_na_bola(longe.vetor, q, raio);
+        double anterior = winnex::cota_superior_na_bola(afastado.vetor, q_negativo, 0.0);
+        for (double raio = 0.05; raio <= 3.0; raio += 0.05) {
+            const double atual = winnex::cota_superior_na_bola(afastado.vetor, q_negativo, raio);
             if (atual < anterior - 1e-9) monotonica = false;
             anterior = atual;
         }
-        check(monotonica, "more uncertainty never lowers the ceiling");
+        check(monotonica, "more uncertainty never lowers the ceiling, at any radius");
 
         // A degenerate input returns the plain cosine rather than inventing a
         // bound: no vectors, no ceiling.
@@ -278,10 +335,13 @@ int main() {
         check(winnex::cota_superior_na_bola(axis_vector(4, 0), q, 0.5) == 0.0,
               "a dimension mismatch yields no ceiling, not a fabricated one");
 
-        // A CAPPED CEILING: 1 - r/2 is the smallest cosine a point on the
-        // sphere of radius r can reach. At r = 1.5 it is 0.25, so a document
-        // with that much uncertainty cannot be proven irrelevant by a cut at
-        // 0.3 — the code must not claim otherwise.
+        // A DOCUMENT THIS NOISY KEEPS A CEILING THAT FORBIDS EXCLUSION. The
+        // claim used to be justified by the cap 1 - r/2, which is the smallest
+        // cosine a point on the sphere of radius r can reach — and which is
+        // itself one of the disclaimed constructions, since it falls below the
+        // centre's own score for a document identical to the query. The reason
+        // the claim holds now is the geometry: at r = 1.5 the ball already
+        // reaches past the origin, so the ceiling is high for the real reason.
         const double muito_ruido = winnex::cota_superior_na_bola(longe.vetor, q, 1.5);
         check(muito_ruido >= 0.25 - 1e-9,
               "a document this noisy keeps a ceiling that forbids exclusion");

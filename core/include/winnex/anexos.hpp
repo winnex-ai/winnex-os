@@ -193,7 +193,11 @@ public:
     //: registry every turn so the measurement has a vector per attachment, and
     //: because the memory write did not deduplicate, four lines accumulated
     //: for two attachments, and the model read the same fact twice.
-    bool adicionar(const ResultadoAnexo& anexo, int turno);
+    //: `pagina_de`/`pagina_ate` recortam o OCR de um PDF (1-based, fechado).
+    //: Zero significa o documento inteiro — ver `AnexoPedido` em `anexo.hpp`
+    //: para por que o chamador fatia em vez de esperar.
+    bool adicionar(const ResultadoAnexo& anexo, int turno,
+                   int pagina_de = 0, int pagina_ate = 0);
 
     //: The conversation rule. Called once per turn, with the question.
     void atualizar_pesos(const std::string& pergunta);

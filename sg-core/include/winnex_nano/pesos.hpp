@@ -92,6 +92,47 @@ public:
     // linha (o comentário do `forward.cpp` registra a medição).
     virtual std::vector<float> read_rows_interface(const FormaTensor& t, int inicio, int n) const = 0;
 
+    // ── O ATALHO INT8, QUANDO O ARQUIVO JÁ ESTÁ EM INT8 (§199) ─────────
+    //
+    // MEDIDO 2026-12-02, WebWorld-14B (14,78 GB .wnxf, tudo INT8 exceto normas
+    // e o embedding): prefill de 9 tokens em 99,4 s, dos quais
+    //
+    //     load=88736 ms   mlp=6875 ms   proj=1965 ms   oproj=686 ms
+    //
+    // isto é, 89,3% do tempo era `load_layer` fazendo INT8 -> f32 -> INT8. O
+    // `.wnxf` guarda exatamente o quantizado que o `dense_matmul_int8` quer, e
+    // o motor desfazia e refazia a mesma conta a cada token, 40 camadas x 7
+    // projeções.
+    //
+    // Este método é OPCIONAL e tem implementação padrão que devolve falso: um
+    // `Pesos` que não guarda INT8 (`Safetensors`, `PesosGguf`) apenas não
+    // responde, e o motor cai no caminho de sempre. A interface não ganha uma
+    // obrigação nova; ganha a possibilidade de evitar a conversão quando o
+    // formato já pagou por ela.
+    //
+    // O RETORNO É EMPRESTADO, e com razão: no `.wnxf` o payload é um `mmap`, e
+    // copiar 71 MB por projeção por token seria trocar a conversão por uma
+    // cópia. O ponteiro vale enquanto a implementação viver.
+    struct Int8Emprestado {
+        const int8_t* q = nullptr;       // out_dim linhas de in_dim valores
+        const float* escalas = nullptr;  // uma por linha, out_dim
+        int out_dim = 0;
+        int in_dim = 0;
+        bool linha_continua = true;      // `q` já está como [out][in]
+        explicit operator bool() const { return q != nullptr; }
+    };
+    virtual Int8Emprestado int8_emprestado(const std::string& /*nome*/) const {
+        return {};
+    }
+
+    // A versão copiada para [out][in], que é o layout do `dense_matmul_int8`.
+    // Separada de `int8_emprestado` porque o custo é diferente da consulta: a
+    // consulta é aritmética de ponteiro, esta aloca e move a matriz inteira.
+    // Quem chama uma vez por camada não quer pagar pela outra.
+    virtual std::vector<int8_t> int8_transposto(const std::string& /*nome*/) const {
+        return {};
+    }
+
     // Conveniências que toda implementação teria de repetir de qualquer forma.
     std::vector<float> to_float(const std::string& nome) const {
         return to_float_interface(pesos_de(nome));

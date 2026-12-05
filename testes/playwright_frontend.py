@@ -456,6 +456,78 @@ def caso_16(pag, ctx):
 
 
 # ---------------------------------------------------------------------------
+# 17 — o menu da aba (um <details>) abre e o item responde
+# ---------------------------------------------------------------------------
+@caso(17, "o menu da aba abre pelo summary e o item é clicável")
+def caso_17(pag, ctx):
+    # MEDIDO 2026-12-02: um varredor de "elemento coberto" acusou os 2 botões
+    # do menu da aba como cobertos pelo `#scroll`. Era FALSO POSITIVO: o menu
+    # é um <details> e, FECHADO, todo filho tem rect zero — o que o heurístico
+    # lia como sobreposição. Fechado ele não é clicável por projeto; o que
+    # precisa valer é: abriu pelo summary -> os itens aparecem -> o clique
+    # chega. Este caso existe para a falsa acusação não voltar como "conserto".
+    criar_conta_pela_interface(pag, f"fe17.{uuid.uuid4().hex[:8]}@exemplo.com",
+                               "FrontEndDeTeste123")
+    time.sleep(3)
+    antes = pag.evaluate("""() => {
+        const d = document.querySelector('.menu-aba');
+        return {tag: d ? d.tagName : null, aberto: d ? d.hasAttribute('open') : null};
+    }""")
+    exigir(antes["tag"] == "DETAILS", f"o menu da aba não é <details>: {antes}")
+    exigir(antes["aberto"] is False, f"o menu da aba já nasce aberto: {antes}")
+    pag.locator(".menu-aba summary").first.click()
+    time.sleep(0.6)
+    depois = pag.evaluate("""() => {
+        const d = document.querySelector('.menu-aba');
+        const b = [...document.querySelectorAll('.menu-aba button')];
+        return {aberto: d.hasAttribute('open'), botoes: b.length,
+                largura: b.length ? Math.round(b[0].getBoundingClientRect().width) : 0};
+    }""")
+    exigir(depois["aberto"], "o menu não abriu ao clicar no summary")
+    exigir(depois["botoes"] >= 2,
+           f"o menu aberto tem {depois['botoes']} item(ns); esperava ao menos 2")
+    exigir(depois["largura"] > 0, "o item do menu aberto tem largura zero")
+    pag.locator(".menu-aba button").first.click(timeout=5000)
+    exigir(True, "")
+
+
+# ---------------------------------------------------------------------------
+# 18 — o explorador diz ONDE a pessoa está, e o pacote tem o mesmo nome
+# ---------------------------------------------------------------------------
+@caso(18, "o explorador mostra a raiz legível e o pacote .zip tem o mesmo nome")
+def caso_18(pag, ctx):
+    # MEDIDO 2026-12-02, na página de uma conta nova: a trilha do explorador
+    # abria em `5ce8bd6a883910fb`, e o .zip da raiz salvava com esse mesmo
+    # nome. O diretório da conta É o sha256 do e-mail (ver
+    # `workspace_da_conta`) — e isso está certo no DISCO; errado é o visitante
+    # ler um hash onde devia ler onde está.
+    email = f"fe18.{uuid.uuid4().hex[:8]}@exemplo.com"
+    criar_conta_pela_interface(pag, email, "FrontEndDeTeste123")
+    time.sleep(3)
+    pag.click("#explorador-abrir")
+    time.sleep(2)
+    r = pag.evaluate("""async () => {
+        const e = document.getElementById('explorador');
+        const a = await (await fetch('/demo/arquivos?caminho=',
+                         {credentials: 'same-origin'})).json();
+        const dir = await fetch('/demo/baixar/diretorio?caminho=',
+                                {credentials: 'same-origin'});
+        return {trilha: e.querySelector('.trilha').textContent.trim(),
+                raiz: a.raiz, pacote: a.nome_pacote,
+                disposicao: dir.headers.get('content-disposition') || '',
+                status: dir.status};
+    }""")
+    exigir(r["status"] == 200, f"o pacote da raiz respondeu {r['status']}")
+    exigir(not any(c.isdigit() for c in r["raiz"]),
+           f"o rótulo da raiz na trilha é um hash: {r['raiz']!r}")
+    exigir(r["trilha"] == r["raiz"],
+           f"a trilha mostra {r['trilha']!r} e o payload diz {r['raiz']!r}")
+    exigir(r["pacote"] in r["disposicao"],
+           f"a página anuncia {r['pacote']!r} e o servidor manda "
+           f"{r['disposicao']!r}")
+
+
+# ---------------------------------------------------------------------------
 # O executor
 # ---------------------------------------------------------------------------
 def rodar(so: set[int] | None, ativo: bool) -> int:

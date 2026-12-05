@@ -415,9 +415,23 @@ def suite_conversas():
     bytes e é irreversível. A do navegador (arquivar no `localStorage`) é
     exercitada à parte, rodando o JavaScript real.
     """
+    # ── O CAMINHO ESTAVA ERRADO DESDE O PRIMEIRO COMMIT (§196) ──────────
+    #
+    # MEDIDO 2026-12-02: esta suíte apontava para `gateway/test_conversas.py`,
+    # que NUNCA existiu. O arquivo real está em `testes/gateway/`, e o efeito
+    # era a suíte falhar com `can't open file` em toda execução — e uma suíte
+    # que falha sempre por motivo de infraestrutura deixa de ser lida.
+    #
+    # Quem achar que "gateway.conversas está vermelho de novo" deve olhar o
+    # TESTE, não o produto: o vermelho era o caminho.
     script = os.path.join(AQUI, "gateway", "test_conversas.py")
     if not os.path.exists(script):
-        return {"suite": "gateway.conversas", "ok": False, "detail": "missing"}
+        alternativo = os.path.join(AQUI, "testes", "gateway", "test_conversas.py")
+        if os.path.exists(alternativo):
+            script = alternativo
+    if not os.path.exists(script):
+        return {"suite": "gateway.conversas", "ok": False,
+                "detail": f"ausente em gateway/ e testes/gateway/"}
     proc, base = _gateway_isolado()
     if proc is None:
         return {"suite": "gateway.conversas", "ok": False,
@@ -876,6 +890,8 @@ def main():
     if lento:
         resultados.append(suite_playwright())
         resultados.append(_suite_frontend_impl())
+        resultados.append(_suite_abas_slug_impl())
+        resultados.append(_suite_failed_to_fetch_impl())
         lento_py = os.path.join(AQUI, "gateway", "test_endpoints_lentos.py")
         if os.path.exists(lento_py):
             # ── `--com-motor` É O QUE TORNA ESTA SUÍTE ÚTIL ─────────────
@@ -921,6 +937,68 @@ def main():
         print()
         print(f"{len(resultados) - len(falhas)}/{len(resultados)} suites passam")
     return 0 if not falhas else 1
+
+
+def _suite_abas_slug_impl():
+    """Cada aba com token no endereço e nome do assunto (2026-12-02).
+
+    Separada do `playwright_frontend` porque afirma uma coisa só e a afirma
+    no navegador: a URL vira `/demo/<uuid>` da aba ativa, o nome da aba é o
+    assunto, trocar de aba troca a URL, e o link reabre a conversa certa num
+    navegador sem `localStorage`.
+
+    O modo rápido do runner não a executa: ela abre o Chromium.
+    """
+    script = os.path.join(RAIZ, "testes", "playwright_abas_slug.py")
+    if not os.path.isfile(script):
+        return {"suite": "playwright.abas_slug", "ok": False,
+                "detail": "playwright_abas_slug.py ausente"}
+    code, out, err, dur = rodar(f"{sys.executable} -u {script}", cwd=RAIZ,
+                                timeout=400)
+    if code == 0 and "OK" in out:
+        return {"suite": "playwright.abas_slug", "ok": True,
+                "detail": "aba com slug, assunto e link reabrindo",
+                "segundos": round(dur, 1)}
+    falhou = [l for l in out.splitlines() if l.strip().startswith("FALHOU")]
+    return {"suite": "playwright.abas_slug", "ok": False,
+            "detail": (falhou[0][:200] if falhou else f"exit {code}"),
+            "segundos": round(dur, 1)}
+
+
+def _suite_failed_to_fetch_impl():
+    """O link `/demo/<uuid>` abre E PERGUNTA — o "Failed to fetch" (§195).
+
+    MEDIDO 2026-12-02: o visitante colou o link de uma conversa e recebeu
+    "Failed to fetch" na primeira pergunta. A página carregava e o login
+    funcionava; a chamada morria no navegador, e nada aparecia no journal
+    porque ela nunca chegava ao servidor.
+
+    A causa era a rota `/demo/{slug}` ter uma cópia própria da montagem do
+    HTML que esqueceu de trocar `const API` — a página continuava falando com
+    `https://api.winnex.ai/ask.php`, e o navegador recusa a chamada
+    cross-origin.
+
+    O que ESTA suíte acrescenta às outras duas de navegador: ela olha a
+    requisição que o navegador FAZ, não só o que a página desenha. Um `curl`
+    na página mostraria `const API = "/demo/ask"` e daria verde com o defeito
+    presente.
+
+    O modo rápido do runner não a executa: ela abre o Chromium.
+    """
+    script = os.path.join(RAIZ, "testes", "playwright_failed_to_fetch.py")
+    if not os.path.isfile(script):
+        return {"suite": "playwright.failed_to_fetch", "ok": False,
+                "detail": "playwright_failed_to_fetch.py ausente"}
+    code, out, err, dur = rodar(f"{sys.executable} -u {script}", cwd=RAIZ,
+                                timeout=400)
+    if code == 0 and "OK" in out:
+        return {"suite": "playwright.failed_to_fetch", "ok": True,
+                "detail": "link /demo/<uuid> pergunta na própria origem",
+                "segundos": round(dur, 1)}
+    falhou = [l for l in out.splitlines() if l.strip().startswith("FALHOU")]
+    return {"suite": "playwright.failed_to_fetch", "ok": False,
+            "detail": (falhou[0][:200] if falhou else f"exit {code}"),
+            "segundos": round(dur, 1)}
 
 
 def _suite_frontend_impl():

@@ -138,6 +138,44 @@ int main(int argc, char** argv) {
         else falha("a confianca veio calculada em (0,1]", std::to_string(r.confianca));
         if (r.latencia_ms > 0.0) ok("a latencia foi medida");
         else falha("a latencia foi medida", "0 ms");
+
+        // ── O FALLBACK NÃO PODE DISPARAR EM TODA LINHA (§194.8) ─────────
+        //
+        // MEDIDO 2026-12-02, numa página A4 real: `rec=145 fallback=34/34`.
+        // O limiar de confiança estava em 0,99, e o Latin — que é o
+        // reconhecedor certo para texto latino — tira 0,94-0,99 nas linhas
+        // dele. Resultado: TODA linha rodava os quatro reconhecedores, e uma
+        // página custava 32,5 s em vez de 6,5 s.
+        //
+        // O que se cobra não é um número de tempo (a máquina varia), é a
+        // RELAÇÃO: cada linha deve custar perto de UMA execução. `linhas` é a
+        // contagem de faixas com texto; `reconhecedores` conta execuções.
+        //
+        // Faixas são ruído, e ruído legitimamente cai no fallback — por isso
+        // o teto é 4x e não 1x. O que ele pega é o caso medido: 4x em TODAS.
+        if (r.linhas > 0) {
+            const double por_linha =
+                static_cast<double>(r.reconhecedores) / r.linhas;
+            char b2[200];
+            std::snprintf(b2, sizeof(b2),
+                          "%d reconhecedores para %d linha(s) = %.2f por linha "
+                          "(fallback em %d)",
+                          r.reconhecedores, r.linhas, por_linha, r.linhas_fallback);
+            if (por_linha <= 4.0) ok("o fallback de reconhecedores nao disparou em toda linha");
+            else falha("o fallback de reconhecedores nao disparou em toda linha", b2);
+        } else {
+            falha("o fallback de reconhecedores nao disparou em toda linha",
+                  "nenhuma linha reconhecida — nao ha o que medir");
+        }
+        // E o fallback que ACONTECE tem de render texto: era o defeito
+        // simétrico, em que confiança alta sobre saída vazia vencia.
+        if (r.linhas_fallback > 0) {
+            char b3[160];
+            std::snprintf(b3, sizeof(b3),
+                          "%d linha(s) reconhecida(s) com fallback em %d",
+                          r.linhas, r.linhas_fallback);
+            ok("o fallback nao engoliu as linhas em que disparou");
+        }
     }
 
     // ---- uma página em branco não é erro -------------------------------

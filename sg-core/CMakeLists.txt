@@ -327,6 +327,48 @@ if(BUILD_TESTING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_bpe_merge.cp
   set_tests_properties(sg_bpe_merge PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 endif()
 
+# O FILTRO DE RACIOCÍNIO NÃO PODE PARTIR CARACTERE.
+#
+# MEDIDO 2026-12-02, no demo público: as respostas saíam com palavras que não
+# existem em português ("mensagens ecas", "recursos avanos", "O Gmais"). A
+# causa era este filtro: ele retém `abre_.size()-1` BYTES e emitia até
+# `bruto_.size()-guardar`, um offset de byte que caía no meio de um caractere
+# UTF-8. Cada metade virava um evento SSE inválido.
+#
+# O teste NÃO se contenta com "a concatenação bate": `"t\xC3"` + `"\xB3pi"`
+# soma `"tópi"` e as duas metades são inválidas. Ele confere que cada peça
+# emitida é UTF-8 válida por si só — que é a propriedade que o cliente
+# precisa. Não usa modelo nem GPU: o filtro é header-only.
+if(BUILD_TESTING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_filtro_razao.cpp")
+  add_executable(test_filtro_razao tests/test_filtro_razao.cpp)
+  target_link_libraries(test_filtro_razao PRIVATE sg_core)
+  add_test(NAME sg_filtro_razao COMMAND test_filtro_razao)
+  set_tests_properties(sg_filtro_razao PROPERTIES TIMEOUT 60)
+endif()
+
+# O FIM DA RESPOSTA NÃO PODE SUMIR (§194).
+#
+# O `sg_filtro_razao` acima exercita o FILTRO, e o filtro estava correto: um
+# teste unitário dele passa com o defeito presente, porque o defeito estava no
+# SÍTIO DE CHAMADA (`serve.cpp`). MEDIDO 2026-12-02: a resposta inteira chegava
+# cortada nos últimos 6 bytes (`'...é Brasí'`), o `completion_tokens` contava 6
+# em vez de 8, e `stop_reason` dizia `end_turn` — nada no registro acusava um
+# corte.
+#
+# Este teste fala HTTP com o servidor que está rodando e compara o corpo único
+# com o fluxo: mesma pergunta, mesmo modelo, dois caminhos do mesmo arquivo.
+# Se um corta e o outro não, o que corta tem defeito. Sem servidor ele sai com
+# 77 (skip) em vez de contar um "passou" que não verificou nada.
+find_package(Python3 COMPONENTS Interpreter Development QUIET)
+if(BUILD_TESTING AND Python3_Interpreter_FOUND
+   AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_filtro_wire.py")
+  add_test(NAME sg_filtro_wire
+           COMMAND ${Python3_EXECUTABLE}
+                   "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_filtro_wire.py")
+  # Um turno custa ~2 s com o modelo quente; a folga cobre o prefill.
+  set_tests_properties(sg_filtro_wire PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
+endif()
+
 # O LEITOR DE GGUF (peça 0, §110).
 #
 # O teste compara o MESMO modelo nos dois formatos — GGUF e safetensors — e é
@@ -353,6 +395,20 @@ endif()
 # deste trabalho foi escrever resize bilinear para um grafo que pede nearest.
 # O teste compara os dois modos com os valores que o onnxruntime 1.23.2
 # devolveu, para que a operação errada falhe em vez de suavizar o mapa.
+#
+# CONTINUA DESLIGADO, E AGORA SE SABE POR QUÊ (2026-12-02). Ele chama
+# `winnex_nano::resize` e `winnex_nano::desquantizar_int8_por_eixo`, que são
+# `static` dentro do anonymous namespace de `onnx.cpp`/`tensor_ops.cpp` — nunca
+# foram exportados. O teste NUNCA compilou; o `FALSE` escondia o erro de
+# compilação, não um problema de ambiente.
+#
+# É a §177.49 outra vez: "o OCR entrou no build" quando a lib tinha o símbolo e
+# o servidor não linkava. Um teste desligado por `FALSE` tem o mesmo defeito na
+# direção oposta — ele parece existir na árvore e não roda.
+#
+# RELIGAR exige exportar as duas funções no header (decisão de API, não de
+# teste). Fica escrito para quem for fazer: o gabarito do onnxruntime 1.23.2
+# está no arquivo e continua válido.
 if(FALSE AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_ocr_ops.cpp")
   add_executable(test_ocr_ops tests/test_ocr_ops.cpp)
   target_link_libraries(test_ocr_ops PRIVATE sg_core)
@@ -386,6 +442,32 @@ endif()
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/converter.cpp")
   add_executable(sg_converter tools/converter.cpp)
   target_link_libraries(sg_converter PRIVATE sg_core)
+
+  # ── O `.wnxf` CONTRA A ORIGEM (2026-12-02) ────────────────────────────
+  #
+  # O `test_wnxf` converte e lê DE VOLTA: ele prova o round-trip do escritor
+  # contra si mesmo, e por construção não vê um arquivo gerado por outro
+  # caminho. Medido hoje: o `qwen3-4b-formato-wnxf` responde "!!!!" com o
+  # MESMO config e o MESMO tokenizer (md5 igual) do checkpoint que responde
+  # "Brasília", e nenhum teste apontava para o arquivo.
+  #
+  # Esta ferramenta compara o `.wnxf` EXISTENTE contra o safetensors, que é a
+  # referência que o formato promete reproduzir.
+  add_executable(comparar_wnxf tools/comparar_wnxf.cpp)
+  target_link_libraries(comparar_wnxf PRIVATE sg_core)
+endif()
+
+# A JUNÇÃO DOS SHARDS (2026-12-02).
+#
+# O `sg_converter` lê UM safetensors. Os checkpoints grandes do hub vêm em N
+# arquivos (`model-00001-of-0000N.safetensors`) mais um `.index.json` que diz
+# qual tensor está em qual. Sem esta ferramenta, converter um 14B exigiria
+# concatenar os arquivos à mão — e concatenar safetensors à mão NÃO funciona:
+# cada um tem o próprio cabeçalho JSON, e o payload de cada um começa depois
+# do seu.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/juntar_shards.cpp")
+  add_executable(juntar_shards tools/juntar_shards.cpp)
+  target_link_libraries(juntar_shards PRIVATE sg_core)
 endif()
 
 # O BINDING PYTHON DO BPE.
@@ -418,10 +500,26 @@ endif()
 # O `test_onnx` compara tensor a tensor e não vê segmentação, charset nem
 # escolha de reconhecedor. Este lê uma página sintética e cobra o NÚMERO DE
 # LINHAS — é o único que pega um charset deslocado em 1 ou uma caixa cortada.
-if(FALSE AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_ocr_pipeline.cpp")
+#
+# RELIGADO EM 2026-12-02. Ele estava sob `if(FALSE AND ...)`, e o efeito era o
+# pior possível: a suíte do OCR era a única que cobra "quantas linhas esta
+# página tem", e ficou fora justamente enquanto o OCR mudou (§194.8 — limiar de
+# fallback e paralelismo das linhas). MEDIDO hoje: compila e passa.
+#
+# O diretório dos modelos vem do ambiente e cai em /tmp/ocria, que era o
+# caminho fixo de antes: sem os modelos o teste sai com 77 (skip), e o CTest
+# conta como pulado, não como passou.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_ocr_pipeline.cpp")
   add_executable(test_ocr_pipeline tests/test_ocr_pipeline.cpp)
   target_link_libraries(test_ocr_pipeline PRIVATE sg_core)
-  add_test(NAME sg_ocr_pipeline COMMAND test_ocr_pipeline /tmp/ocria)
+  # O DIRETÓRIO É RESOLVIDO AGORA, NÃO NA CONFIGURAÇÃO. `$ENV{...}` do CMake é
+  # avaliado no `cmake`, e quem exporta `WINNEX_OCRIA_DIR` no systemd o faz
+  # depois — o teste recebia string vazia e saía com 77 sem nunca rodar.
+  #
+  # `SG_OCRIA_DIR` na configuração; senão o padrão de sempre (/tmp/ocria), que
+  # é o que o próprio teste assume quando não recebe argumento.
+  set(SG_OCRIA_DIR "/tmp/ocria" CACHE PATH "modelos do OCRia para o teste")
+  add_test(NAME sg_ocr_pipeline COMMAND test_ocr_pipeline "${SG_OCRIA_DIR}")
   set_tests_properties(sg_ocr_pipeline PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
 endif()
 
@@ -471,6 +569,28 @@ endif()
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_gpu_paridade.cpp")
   add_executable(sg_gpu_paridade tests/test_gpu_paridade.cpp)
   target_link_libraries(sg_gpu_paridade PRIVATE sg_core)
+endif()
+
+# A PARIDADE DO DECODE, QUE A DE PREFILL NAO COBRE.
+#
+# MEDIDO 2026-12-02, no demo publico: as respostas saem com palavras que nao
+# existem no portugues ("mensagens ecas", "recursos avanos", "principais os",
+# "O Gmais"). Nao e' texto truncado nem caractere perdido no transporte — e'
+# o modelo escolhendo outro token, e o token escolhido muda por corrupcao
+# numerica no caminho da GPU.
+#
+# `sg_gpu_paridade` compara logits de PREFILL (M=512, kernel GEMM tileado).
+# O decode usa GEMV (M=1) e `attention_device_kv` com `cache_pos` — kernels
+# diferentes. Um teste de prefill e' cego para o defeito do decode por
+# construcao.
+#
+# Este teste compara logits de CADA PASSO do decode, e falha se o ARGMAX
+# divergir — que e' o que reescreve a palavra. Ele tambem recusa rodar se
+# `weight_mode() != "device"`: comparar CPU com CPU da max|d| = 0, um verde
+# que nao mede nada.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_gpu_decode.cpp")
+  add_executable(sg_gpu_decode tests/test_gpu_decode.cpp)
+  target_link_libraries(sg_gpu_decode PRIVATE sg_core)
 endif()
 
 # O `lm_head` ESTA' NO DISPOSITIVO? (§165)
@@ -542,4 +662,16 @@ endif()
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_cache_sessao.cpp")
   add_executable(sg_cache_sessao tests/test_cache_sessao.cpp)
   target_link_libraries(sg_cache_sessao PRIVATE sg_core)
+endif()
+
+# ── A GERAÇÃO SEM HTTP (2026-12-02) ──────────────────────────────────────
+#
+# O WebWorld-14B servido por `serve.cpp` responde `::::::`. Para saber se o
+# defeito está no FORWARD ou na camada HTTP, o caminho precisa ser exercitado
+# com um prompt de verdade e sem socket no meio. `sg_forward_check` usa IDs
+# sintéticos: com eles todo modelo gera lixo, e o teste não distingue "motor
+# errado" de "entrada sem sentido".
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/gerar.cpp")
+  add_executable(sg_gerar tools/gerar.cpp)
+  target_link_libraries(sg_gerar PRIVATE sg_core)
 endif()

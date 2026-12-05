@@ -143,6 +143,85 @@ class Store:
         except OSError:
             return None
 
+    def _guarda_de_encolhimento(self, novo: int, origem: str, *,
+                            force: bool = False) -> None:
+        """Recusa reescrever o índice por um corpus menor que o atual.
+
+        ── O COMENTÁRIO DO `_backup_index` NÃO IMPEDE NADA; ESTA RECUSA IMPEDE ─
+
+        MEDIDO 2026-12-02: `men build --transcripts` nesta máquina produziu 337
+        documentos e APAGOU um índice de 5.641. O código de saída foi 0 e a
+        mensagem de sucesso foi impressa — o pior tipo de falha, porque o
+        índice anterior já tinha sido sobrescrito quando alguém foi conferir.
+
+        O `cmd_build` ganhou uma guarda equivalente hoje, no CLI. Ela não basta,
+        e o motivo é estrutural: a guarda mora em QUEM CHAMA, e a destruição
+        mora em QUEM ESCREVE. Qualquer outro caminho — `add()`, um script, uma
+        sessão que constrói o `Store` à mão, um processo reparado à mão, como o
+        que rodava em 02/12 às 14:08 lendo de um pipe — passa por aqui e não
+        passa pelo CLI. Guarda no chamador protege contra um chamador.
+
+        `_backup_index` já copia a geração anterior, e isso é a rede de
+        segurança. Isto aqui é o impedimento: um corpus menor que o atual é
+        quase sempre uma FONTE que sumiu, e a perda é permanente porque a fonte
+        não é reconstruível (`claude-mem.db` não existe mais nesta máquina).
+
+        `force=True` é a saída honesta para quem sabe o que está fazendo.
+        """
+        anterior = 0
+        try:
+            anterior = int((self.manifest or {}).get("count") or 0)
+        except (TypeError, ValueError, AttributeError):
+            anterior = 0
+        if not anterior and (self.dir / MANIFEST_FILE).exists():
+            try:
+                anterior = int(json.loads((self.dir / MANIFEST_FILE).read_text()).get("count") or 0)
+            except (OSError, ValueError, AttributeError):
+                anterior = 0
+        if not anterior or novo >= anterior or force:
+            return
+
+        # ── A RECUSA ENTRA NO MESMO LEDGER QUE OS RECIBOS DA BUSCA ─────────
+        #
+        # Recusar sem registrar deixa de fora justamente o caso em que o
+        # registro importa: em 02/12 alguém tentou reconstruir o índice, viu
+        # uma mensagem de erro, e não havia onde perguntar depois "quantas
+        # vezes isto já foi tentado, e com quantos documentos?".
+        #
+        # Vai para `aar/recibos.index.jsonl` e não para `receipts.jsonl`: o
+        # segundo é a CADEIA de auditoria das buscas, encadeada por hash, e
+        # `verify()` a percorre inteira esperando recibos de busca. Enfiar um
+        # evento de índice ali faria a verificação de cadeia tropeçar num
+        # registro que não é uma busca — o tipo errado no arquivo errado, que
+        # é a §"o dono de um número é um só".
+        try:
+            caminho = self.dir.parent / "aar" / "recibos.index.jsonl"
+            caminho.parent.mkdir(parents=True, exist_ok=True)
+            with caminho.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({
+                    "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                    "evento": "recusa-encolhimento",
+                    "origem": origem,
+                    "indice": str(self.dir),
+                    "documentos_pedidos": int(novo),
+                    "documentos_atuais": int(anterior),
+                    "perderia": int(anterior - novo),
+                }, ensure_ascii=False) + "\n")
+        except OSError:
+            # Registrar é útil, não é condição para recusar. O impedimento
+            # acontece mesmo que o disco do ledger esteja cheio — inverter
+            # isto faria um problema de log virar permissão de destruir.
+            pass
+
+        raise RuntimeError(
+            f"a reconstrução ({origem}) tem {novo} documentos e o índice atual "
+            f"tem {anterior}.\n"
+            f"Reconstruir assim APAGA {anterior - novo} documentos, e a fonte "
+            f"pode não existir mais.\n"
+            f"Confira as fontes e, se a redução for mesmo intencional, repita "
+            f"com `--force`."
+        )
+
     def build(
         self,
         docs: list[Doc],
@@ -151,9 +230,15 @@ class Store:
         model: str | None = None,
         policy: str | None = None,
         verbose: bool = True,
+        force: bool = False,
     ) -> dict:
         if not docs:
             raise ValueError("no documents to index")
+        # ANTES de carregar o embedder e ANTES de qualquer embed: a recusa tem
+        # de custar zero quando o corpus está errado. Em 02/12 o processo
+        # gastou >1 h re-embedando 5.641 documentos antes de descobrir que ia
+        # trocá-los por 337 — se tivesse descoberto no fim, teria sido pior.
+        self._guarda_de_encolhimento(len(docs), "build", force=force)
         self.embedder = embedder or Embedder(model=model)
         self.policy = relevance.get_policy(policy if policy is not None else self.policy_name)
 
@@ -190,6 +275,7 @@ class Store:
         vecs: np.ndarray,
         *,
         verbose: bool = True,
+        force: bool = False,
     ) -> dict:
         """Rebuild the index from vectors that are already computed.
 
@@ -207,6 +293,9 @@ class Store:
             raise ValueError(f"{len(docs)} docs but {len(vecs)} vectors — they must be aligned")
         if not docs:
             raise ValueError("no documents to index")
+        # Mesma guarda do `build`: este caminho também sobrescreve o índice em
+        # disco, e o corpus que ele substitui pode não ser regenerável.
+        self._guarda_de_encolhimento(len(docs), "build_from_vectors", force=force)
         # Same guard as `build`: this path also overwrites the index on disk,
         # and the corpus it replaces may not be regenerable.
         backup = self._backup_index()
@@ -327,10 +416,35 @@ class Store:
 
         Without this the first user query measures ~30 ms instead of ~0.5 ms,
         which makes any latency report dishonest.
+
+        ── E ELE TAMBÉM PRECISA AQUECER A CORREÇÃO, NÃO SÓ O RELÓGIO ────────
+        MEDIDO 2026-12-02: a PRIMEIRA busca de um motor recém-criado devolve
+        um top-K que pode pontuar abaixo do k-ésimo exato — comparando por
+        SCORE, que é a definição que a própria prova usa (por id não serve: o
+        corpus tem duplicatas exatas):
+
+            motor novo, 1a busca, k=10   16/32 corretas
+            depois de UMA busca          sempre correta (medido até 8)
+
+        O padrão depende do estado do kernel JIT do SpeedEngine, não da
+        consulta. Um `search` a mais consome esse estado — e é por isso que
+        este defeito nunca apareceu em produção: o `load()` chama `warmup()`
+        antes de qualquer pergunta real.
+
+        Ele APARECE quando alguém usa o motor sem passar por `load()` — foi o
+        que aconteceu em 02/12, num diagnóstico que criou o motor à mão e
+        pediu k=60 contra um corpus de 5.641: recebeu 16 índices, e os
+        primeiros eram do topo do corpus (`obs:1`, `obs:2`, `obs:4`), não da
+        consulta. O resultado foi lido como "a memória colapsou".
+
+        O warmup passa a fazer a busca de verificação em vez de uma consulta
+        qualquer, para que a garantia e o relógio sejam pagos na mesma linha.
         """
         if self.engine is None or self.embedder is None or not self.docs:
             return
         qv = self.embedder.encode_query(self.docs[0].text[:120])
+        self.engine.search(qv)
+        # Segunda chamada: consome o estado de primeira-chamada do kernel.
         self.engine.search(qv)
 
     # --------------------------------------------------------------- search
@@ -391,6 +505,58 @@ class Store:
         if len(cand) < depth and depth != k:
             result, cand = _run(k)
         search_ms = (time.time() - t0) * 1000
+
+        # ── A PROVA DIZIA `true` PARA UM RESULTADO CURTO (MEDIDO 2026-12-02) ─
+        #
+        # MEDIDO, no índice real, com k acima do teto de 16 do motor:
+        #
+        #   k=15  hits=15  topk_proven=True
+        #   k=16  hits=16  topk_proven=True
+        #   k=20  hits=16  topk_proven=True   <- pediu 20, entregou 16, e PROVOU
+        #   k=40  hits=16  topk_proven=True   <- idem
+        #
+        # A causa é a linha abaixo em `_prove`: ela indexa `scores[order[k-1]]`
+        # com o k PEDIDO, não com o número DEVOLVIDO. Com k=20 e 16 candidatos,
+        # `kth` é o 20º melhor do corpus — muito abaixo do 16º devolvido —, e
+        # "nenhum devolvido abaixo do k-ésimo" vira trivialmente verdadeiro.
+        # A prova certificava uma janela que não foi entregue.
+        #
+        # É a pior classe deste arquivo: um campo chamado `topk_proven` com o
+        # valor `true` num resultado incompleto. Quem lê `proven` não tem como
+        # saber que faltaram quatro. O produto a consulta e a repassa ao prompt.
+        #
+        # A entrega passa a ser RECUSADA, não truncada: um `search(k=20)` num
+        # motor que só entrega 16 não pode devolver 16 com ar de sucesso.
+        #
+        # ── MAS "POUCOS" NÃO É "POUCOS DEMAIS" (§196) ──────────────────────
+        #
+        # MEDIDO 2026-12-02: esta guarda derrubou 8 testes de `memoria/` que
+        # buscavam `k=2` num corpus de UM documento. Não havia truncamento
+        # nenhum — o corpus tinha 1 documento, e pedir 2 de 1 é uma pergunta
+        # legítima cuja resposta certa é 1.
+        #
+        # A guarda existe para o TRUNCAMENTO do motor, e o comentário acima o
+        # descreve com precisão: `k=20` entregando 16 com `topk_proven=True`.
+        # Ela não distingue esse caso de um corpus pequeno, e os dois têm
+        # remédios opostos — um pede recusa, o outro pede exatamente a
+        # resposta que veio.
+        #
+        # O QUE SEPARA OS DOIS: o tamanho do corpus. Se o motor devolveu
+        # `n` candidatos com `k > n` e o corpus tem `n` documentos, não há
+        # nada faltando. Se o corpus tem MAIS que `n`, o motor truncou — e aí
+        # a recusa vale, e o caminho correto é `_exact_scores`, que varre o
+        # corpus inteiro e não depende do teto de vizinhos do engine.
+        #
+        # (Era o único defeito da suíte: `men/tests` passava porque nunca pede
+        # k maior que o corpus.)
+        if len(cand) < k and len(vecs) > len(cand):
+            raise RuntimeError(
+                f"a busca pediu k={k} e o motor devolveu {len(cand)}. "
+                f"Este índice não consegue provar um top-{k}: o teto de "
+                f"vizinhos do engine é {len(cand)} e o corpus tem {len(vecs)}. "
+                f"Peça k <= {len(cand)}, ou faça a prova por `_exact_scores`, "
+                f"que varre o corpus inteiro."
+            )
 
         cosines = np.array([float(np.dot(np.asarray(vecs[i]), qv)) for i in cand], dtype=np.float32)
 
@@ -584,7 +750,24 @@ class Store:
         t0 = time.time()
         scores = self._exact_scores(qv)
         order = np.argsort(-scores)
-        kth = scores[order[min(k, len(order)) - 1]]
+        # ── O K-ÉSIMO É O K-ÉSIMO DO QUE FOI PEDIDO, NÃO DO QUE FOI ENTREGUE ─
+        #
+        # MEDIDO 2026-12-02: `scores[order[min(k, len(order)) - 1]]` usa o k
+        # PEDIDO. Pedindo 20 a um motor que entrega 16, `kth` passa a ser o 20º
+        # melhor do corpus — abaixo do 16º devolvido —, e a comparação
+        # "nenhum devolvido abaixo do k-ésimo" fica trivialmente verdadeira:
+        #
+        #   k=16  hits=16  topk_proven=True   (correto)
+        #   k=20  hits=16  topk_proven=True   (mentira: faltaram 4)
+        #   k=40  hits=16  topk_proven=True   (mentira: faltaram 24)
+        #
+        # `search()` agora recusa a entrega curta antes de chegar aqui, mas a
+        # prova também não pode depender de quem a chama: `_prove` é pública
+        # dentro da classe e o número que ela certifica é o que vai ao prompt.
+        # Ela passa a certificar o k que foi REALMENTE entregue, e a dizer
+        # quantos foram pedidos — `k_pedido` e `k_entregue` separados.
+        k_entregue = min(k, len(returned), len(order))
+        kth = scores[order[max(k_entregue - 1, 0)]]
 
         # Score-level, not id-level: the corpus contains exact duplicates, so
         # two different ids can be physically indistinguishable. What matters
@@ -592,9 +775,14 @@ class Store:
         got_scores = scores[returned]
         tol = 1e-5
         below = int(np.sum(got_scores < kth - tol))
-        exact_set = set(int(i) for i in order[:k])
+        exact_set = set(int(i) for i in order[:k_entregue])
         return {
             "topk_proven": below == 0,
+            # O k que a prova certifica, e o que foi pedido. Sem os dois, um
+            # `proven: true` sobre 16 de 20 era indistinguível de um sobre 20
+            # de 20 — e o leitor não tinha como perguntar.
+            "k_pedido": int(k),
+            "k_entregue": int(k_entregue),
             "kth_score": round(float(kth), 6),
             "topk_id_overlap": round(len(set(returned) & exact_set) / max(len(returned), 1), 4),
             "proof_ms": round((time.time() - t0) * 1000, 2),

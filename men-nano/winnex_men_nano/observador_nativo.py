@@ -209,7 +209,31 @@ def _pedir(prompt: str, max_novos: int, url: str) -> Resposta:
 
     fio = threading.Thread(target=_executar, daemon=True)
     fio.start()
-    fio.join(TETO_S)          # prazo de PAREDE, não de socket
+    # ── UM JOIN LONGO É UM STOP QUE NÃO ACONTECE (§189, MEDIDO 2026-12-02) ──
+    #
+    # `join(TETO_S)` com `TETO_S = 900` bloqueia a thread principal por até
+    # quinze minutos. `signal.signal()` só roda no thread PRINCIPAL do Python,
+    # e o `watch()` do daemon põe o `running = False` no handler — que não
+    # executa enquanto o `join` está no ar.
+    #
+    # O resultado medido:
+    #
+    #   systemctl --user restart winnex-men-observer
+    #     -> "Killing process with signal SIGKILL"
+    #     -> "Failed with result 'timeout'"
+    #     -> o serviço NUNCA para limpo
+    #
+    # Ele acontecia a cada restart, e o `TimeoutStopSec=60` só mudou o número
+    # de segundos até o SIGKILL. Aumentar o prazo da unit não conserta um
+    # `join` de 900 s: a conta certa é o `join` em FATIAS, para que o handler
+    # tenha onde rodar entre elas.
+    #
+    # O prazo de PAREDE continua sendo `TETO_S` — o que muda é que ele passa a
+    # ser conferido em pedaços. `fio.join(0.5)` numa fatia devolve o controle
+    # ao interpretador, que então executa o handler pendente.
+    _prazo = time.time() + TETO_S
+    while fio.is_alive() and time.time() < _prazo:
+        fio.join(0.5)
     if fio.is_alive():
         # O socket fecha quando o `daemon` da thread percebe que o processo
         # saiu (é `daemon=True`). O `sg-core` descobre pela sonda dele, no

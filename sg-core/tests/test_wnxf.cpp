@@ -115,5 +115,50 @@ int main(int argc, char** argv) {
     }
     std::printf("linhas (elemento a elemento): %d ok, %d falhas\n", linhas_ok, linhas_falhas);
     falhas += linhas_falhas;
+
+    // ── O ATALHO INT8 (§199): a transposição, elemento a elemento ────────
+    //
+    // O motor passou a consumir o payload INT8 DIRETO (`int8_transposto`), sem
+    // passar por f32. Isso põe uma segunda implementação da mesma leitura ao
+    // lado da primeira — e a árvore já registrou o que acontece quando duas
+    // descrições do mesmo layout divergem (§123.27, sete versões erradas).
+    //
+    // A verificação é a única que fecha as duas pontas: o produto INT8 tem de
+    // bater com o `to_float` do MESMO tensor, elemento a elemento. Se a
+    // transposição inverter, o resultado aqui é ruído, e no motor seria ruído
+    // também — só que aparecendo como "o modelo responde pior".
+    int q8_ok = 0, q8_falhas = 0;
+    for (const auto& [nome, orig] : dados) {
+        const auto emp = w.int8_emprestado(nome);
+        if (!emp) continue;                      // bf16/f32: não é o alvo
+        const auto forma = w.pesos_de(nome);
+        const int L = (int)forma.shape[0], C = (int)forma.shape[1];
+        const auto q = w.int8_transposto(nome);
+        if ((int)q.size() != L * C) {
+            std::printf("[FAIL] q8 %s: %zu bytes, esperado %d\n",
+                        nome.c_str(), q.size(), L * C);
+            ++q8_falhas; continue;
+        }
+        const auto ref = w.to_float_interface(forma);
+        double pior = 0;
+        for (int o = 0; o < L; o += std::max(1, L / 17)) {
+            const float s = emp.escalas[o];
+            for (int k = 0; k < C; k += std::max(1, C / 23)) {
+                const double a = s * (double)q[(size_t)o * C + (size_t)k];
+                const double b = (double)ref[(size_t)o * C + (size_t)k];
+                pior = std::max(pior, std::fabs(a - b));
+            }
+        }
+        if (pior > 1e-4) {   // mesma ordem de grandeza do teste de linha
+            ++q8_falhas;
+            std::printf("[FAIL] q8 %-44s pior=%.2e (transposicao errada?)\n",
+                        nome.c_str(), pior);
+        } else {
+            ++q8_ok;
+        }
+    }
+    std::printf("int8 direto: %d ok, %d falhas\n", q8_ok, q8_falhas);
+    falhas += q8_falhas;
+
     return falhas == 0 ? 0 : 1;
 }

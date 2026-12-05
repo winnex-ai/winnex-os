@@ -33,6 +33,11 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <fstream>
 #include <stdexcept>
 
@@ -160,6 +165,37 @@ uint32_t golay24_decodificar(uint32_t recebido, int* erros) {
 
 Wnxf::Wnxf(const std::string& caminho) { ler_arquivo(caminho); }
 
+// ── O MAPA DO ARQUIVO (§198) ─────────────────────────────────────────────
+//
+// Vive no `.cpp` porque `mmap`/`munmap` não têm o que fazer num header, e
+// porque o `unique_ptr` do membro só precisa do tipo COMPLETO onde ele é
+// destruído — que é aqui.
+Wnxf::MapaArquivo::MapaArquivo(const std::string& caminho) {
+    fd_ = ::open(caminho.c_str(), O_RDONLY);
+    if (fd_ < 0) throw std::runtime_error("wnxf: nao abriu " + caminho);
+    struct stat st {};
+    if (::fstat(fd_, &st) != 0) {
+        ::close(fd_);
+        throw std::runtime_error("wnxf: fstat falhou em " + caminho);
+    }
+    tam_ = static_cast<size_t>(st.st_size);
+    if (tam_ < 16) {
+        ::close(fd_);
+        throw std::runtime_error("wnxf: " + caminho + " e' pequeno demais");
+    }
+    void* p = ::mmap(nullptr, tam_, PROT_READ, MAP_PRIVATE, fd_, 0);
+    if (p == MAP_FAILED) {
+        ::close(fd_);
+        throw std::runtime_error("wnxf: mmap falhou em " + caminho);
+    }
+    base_ = static_cast<const uint8_t*>(p);
+}
+
+Wnxf::MapaArquivo::~MapaArquivo() {
+    if (base_ != nullptr) ::munmap(const_cast<uint8_t*>(base_), tam_);
+    if (fd_ >= 0) ::close(fd_);
+}
+
 namespace {
 
 uint32_t u32_em(const std::vector<uint8_t>& b, size_t p) {
@@ -197,16 +233,73 @@ void Wnxf::ler_arquivo(const std::string& caminho) {
     f.seekg(0, std::ios::end);
     const std::streamoff total = f.tellg();
     if (total < 16) throw std::runtime_error("wnxf: " + caminho + " e' pequeno demais");
+
+    // ── LÊ O CABEÇALHO E O ÍNDICE APENAS, DEPOIS MAPEIA (§198) ─────────
+    //
+    // MEDIDO 2026-12-02, abrindo o WebWorld-14B (14,78 GB convertidos para
+    // INT8): o processo morreu com
+    //
+    //   oom-kill: task=sg-core anon-rss:24.3GB
+    //
+    // A causa era esta função carregar o ARQUIVO INTEIRO num `vector<uint8_t>`
+    // e, na linha seguinte, `payload_.assign(bytes.begin() + inicio_payload,
+    // bytes.end())` — uma SEGUNDA cópia completa, alocada ANTES de `bytes`
+    // morrer no fim do escopo. O pico é 2× o arquivo:
+    //
+    //     vector bytes        14,78 GB
+    //     payload_.assign()   14,78 GB    <- as duas vivas ao mesmo tempo
+    //     PICO                29,56 GB    <- medido 24,3 + o que já rodava
+    //
+    // Para o 4B (4,03 GB convertidos) o pico de 8 GB passava. Para o 14B, não
+    // — e o `.wnxf` existia para caber.
+    //
+    // O QUE MUDA: o cabeçalho e o índice (KB) são lidos para um buffer
+    // pequeno, e o PAYLOAD passa a ser um `mmap` do arquivo, não uma cópia.
+    // As páginas entram no page cache conforme são tocadas e o kernel pode
+    // descartá-las — RSS deixa de acompanhar o tamanho do modelo.
+    //
+    // Os checksums de abertura (CRC + Golay por tensor) continuam sendo
+    // verificados: eles LÊEM o payload, e ler através do mapa é o mesmo
+    // custo de página que a cópia pagava, sem o espaço.
+    // ── SÓ O ÍNDICE: 16 BYTES + n REGISTROS, NUNCA O ARQUIVO ──────────
+    //
+    // O `n` (quantos tensores) está nos bytes 8..11. Lido ele, o tamanho do
+    // índice é aritmética — não é preciso ler o resto do arquivo para saber
+    // onde ele termina.
+    //
+    // ── A CONTA É COM O REGISTRO v2, QUE É O MAIOR DOS DOIS (§198) ─────
+    //
+    // O `bytes` é dimensionado por `kTamEntrada` (112) independentemente da
+    // versão gravada: um v1 tem registros de 104, então `bytes` fica sobrando
+    // 8 bytes por tensor e a leitura abaixo toca um pedaço a mais do payload.
+    // São 3,5 KB em 443 tensores — e o desperdício é o preço de não precisar
+    // reler o arquivo depois de descobrir a versão.
+    std::vector<uint8_t> cabeca(16);
     f.seekg(0, std::ios::beg);
-    std::vector<uint8_t> bytes((size_t)total);
-    f.read(reinterpret_cast<char*>(bytes.data()), total);
-    if ((std::streamsize)f.gcount() != total) {
-        throw std::runtime_error("wnxf: leitura incompleta de " + caminho);
+    f.read(reinterpret_cast<char*>(cabeca.data()), 16);
+    if ((std::streamsize)f.gcount() != 16)
+        throw std::runtime_error("wnxf: leitura incompleta do cabecalho de " + caminho);
+    if (std::memcmp(cabeca.data(), kMagic, 4) != 0)
+        throw std::runtime_error("wnxf: " + caminho + " nao comeca com 'WNXF'");
+
+    const uint32_t n_tensores = u32_em(cabeca, 8);
+    // O índice é pequeno por construção (112 bytes por tensor): 443 tensores
+    // no 14B dão 49 KB. Ler só ele é o que evita o pico de 2x o arquivo.
+    const size_t limite_indice = (size_t)total - 16;
+    const size_t tam_indice_previsto =
+        (size_t)n_tensores * kTamEntrada;          // v2 é o maior dos dois
+    if (tam_indice_previsto > limite_indice) {
+        throw std::runtime_error("wnxf: " + caminho +
+                                 " diz ter " + std::to_string(n_tensores) +
+                                 " tensores, que nao cabem no arquivo");
+    }
+    std::vector<uint8_t> bytes(16 + tam_indice_previsto);
+    f.seekg(0, std::ios::beg);
+    f.read(reinterpret_cast<char*>(bytes.data()), (std::streamsize)bytes.size());
+    if (f.gcount() != (std::streamsize)bytes.size()) {
+        throw std::runtime_error("wnxf: leitura incompleta do indice de " + caminho);
     }
 
-    if (std::memcmp(bytes.data(), kMagic, 4) != 0) {
-        throw std::runtime_error("wnxf: " + caminho + " nao comeca com 'WNXF'");
-    }
     versao_ = u32_em(bytes, 4);
     // ── O LEITOR ACEITA v1 E v2 (§141) ──────────────────────────────────
     //
@@ -227,19 +320,53 @@ void Wnxf::ler_arquivo(const std::string& caminho) {
     const bool v1 = (versao_ == kV1);
     const size_t passo_entrada = v1 ? kTamEntradaV1 : kTamEntrada;
     const size_t max_dims = v1 ? 3 : 4;
-    const uint32_t n = u32_em(bytes, 8);
+    const uint32_t n = n_tensores;
 
     const size_t inicio_indice = 16;
     const size_t tam_indice = (size_t)n * passo_entrada;
     if (inicio_indice + tam_indice > bytes.size()) {
         throw std::runtime_error("wnxf: indice passa do fim do arquivo");
     }
+    // ── ESTA CONTA É COM O ARQUIVO, NÃO COM O BUFFER (§198) ────────────
+    //
+    // MEDIDO 2026-12-02, carregando o WebWorld-14B depois do mapa entrar: abort
+    // com `wnxf: .../model.wnxf truncado no indice`, RC=134. O 4B abria.
+    //
+    // A causa: `bytes` deixou de ser o arquivo inteiro e passou a ser só o
+    // índice, mas esta comparação continuou sendo `inicio_payload > bytes.size()`.
+    // `inicio_payload` é `alinhar(16 + n*passo)` — alinhado a 64, logo
+    // 0..63 bytes MAIOR que o índice cru. Contra um buffer do tamanho exato do
+    // índice ela era sempre verdadeira.
+    //
+    // Por que o 4B parecia passar: não passava por aqui. Ele respondeu antes
+    // desta edição; depois dela, esta mesma conta o recusaria também, porque a
+    // folga do alinhamento existe em qualquer contagem de tensores. Quem
+    // decidia era o `if`, e não o modelo.
+    //
+    // O limite certo é o TAMANHO DO ARQUIVO: `inicio_payload` é um offset
+    // absoluto a partir do byte 0, e o que ele não pode passar é `total`.
     const size_t inicio_payload = alinhar(inicio_indice + tam_indice);
-    if (inicio_payload > bytes.size()) {
+    if (inicio_payload > (size_t)total) {
         throw std::runtime_error("wnxf: " + caminho + " truncado no indice");
     }
 
-    payload_.assign(bytes.begin() + (std::streamoff)inicio_payload, bytes.end());
+    // ── O PAYLOAD É UM MAPA, NÃO UMA CÓPIA (§198) ─────────────────────
+    //
+    // Era `payload_.assign(bytes.begin() + inicio_payload, bytes.end())`: uma
+    // segunda cópia completa do arquivo, viva ao mesmo tempo que `bytes`.
+    //
+    // Com o mapa, ler um tensor é tocar a página daquele tensor. O kernel
+    // traz do disco o que é usado e pode descartar o resto sob pressão — que
+    // é exatamente o comportamento que se quer de um `.wnxf` de 14,78 GB
+    // numa máquina de 31 GB.
+    mapa_ = std::make_unique<MapaArquivo>(caminho);
+    if (mapa_->tamanho() != (size_t)total) {
+        throw std::runtime_error("wnxf: " + caminho +
+                                 " mudou de tamanho durante a abertura");
+    }
+    payload_ = mapa_->base() + inicio_payload;
+    tam_payload_ = (size_t)total - inicio_payload;
+    // `bytes` (só o índice) morre aqui; o payload não estava nele.
 
     for (uint32_t i = 0; i < n; ++i) {
         const size_t p = inicio_indice + (size_t)i * passo_entrada;
@@ -268,12 +395,12 @@ void Wnxf::ler_arquivo(const std::string& caminho) {
         e.n_bytes = u32_em(bytes, p + kTamNome + (v1 ? 40 : 48));
         e.golay   = u32_em(bytes, p + kTamNome + (v1 ? 44 : 52));
 
-        if ((size_t)e.offset + (size_t)e.n_bytes > payload_.size()) {
+        if ((size_t)e.offset + (size_t)e.n_bytes > tam_payload_) {
             throw std::runtime_error("wnxf: tensor '" + e.nome + "' passa do payload");
         }
 
         // A INTEGRIDADE: recalcula o CRC e verifica o codeword de Golay.
-        const uint32_t crc = crc12(payload_.data() + e.offset, e.n_bytes);
+        const uint32_t crc = crc12(payload_ + e.offset, e.n_bytes);
         int corrigidos = 0;
         const uint32_t cw = golay24_decodificar(e.golay, &corrigidos);
         if (corrigidos < 0) {
@@ -334,7 +461,7 @@ FormaTensor Wnxf::pesos_de(const std::string& nome) const {
 
 std::vector<float> Wnxf::to_float_interface(const FormaTensor& t) const {
     const WnxfEntrada& e = exigir(t.nome);
-    const uint8_t* src = payload_.data() + e.offset;
+    const uint8_t* src = payload_ + e.offset;
 
     size_t n = 1;
     for (int64_t d : e.shape) n *= (size_t)d;
@@ -446,7 +573,7 @@ std::vector<float> Wnxf::read_rows_interface(const FormaTensor& t, int inicio, i
     }
 
     std::vector<float> out((size_t)n * (size_t)largura);
-    const uint8_t* base = payload_.data() + e.offset;
+    const uint8_t* base = payload_ + e.offset;
     switch (e.tipo) {
         case WnxfTipo::F32: {
             std::memcpy(out.data(),
@@ -472,6 +599,79 @@ std::vector<float> Wnxf::read_rows_interface(const FormaTensor& t, int inicio, i
                 }
             }
             break;
+        }
+    }
+    return out;
+}
+
+// ── O ATALHO INT8 (§199) ──────────────────────────────────────────────────
+//
+// O QUE ELE SUBSTITUI, MEDIDO
+// ---------------------------
+// 2026-12-02, WebWorld-14B servido de `.wnxf` (14,78 GB, INT8 com escala por
+// linha), prefill de 9 tokens:
+//
+//     [prefill] 9 tokens em 99402.9 ms (0.1 tok/s)
+//     load=88736  mlp=6875  proj=1965  oproj=686  norm=130
+//
+// 89,3% do tempo em `load_layer`. A causa não era I/O — o payload é `mmap` e
+// as páginas já estavam quentes. Era a IDA E VOLTA:
+//
+//   `to_float_interface`  desquantiza INT8 -> f32    (71 MB -> 330 MB)
+//   `quantize_int8`       re-quantiza f32 -> INT8    (330 MB -> 71 MB)
+//
+// O arquivo JÁ GUARDA o resultado da segunda etapa. O motor desfazia para
+// refazer, 40 camadas x 7 projeções, a cada token.
+//
+// POR QUE O RETORNO DE `int8_emprestado` NÃO É `[out][in]`
+// -------------------------------------------------------
+// O escritor grava transposto (`t[k*linhas + o]`), e é o que esta função
+// devolve — o payload, cru, emprestado. Transpor aqui seria copiar 71 MB por
+// projeção para servir um chamador que talvez nem queira; quem decide é
+// `int8_transposto`, que o motor chama uma vez por camada.
+Wnxf::Int8Emprestado Wnxf::int8_emprestado(const std::string& nome) const {
+    const WnxfEntrada& e = exigir(nome);
+    if (e.tipo != WnxfTipo::INT8 || e.shape.size() != 2) return {};
+    Int8Emprestado r;
+    const uint8_t* src = payload_ + e.offset;
+    const size_t n = (size_t)e.shape[0] * (size_t)e.shape[1];
+    r.q = reinterpret_cast<const int8_t*>(src);
+    r.escalas = reinterpret_cast<const float*>(src + n);
+    r.out_dim = (int)e.shape[0];
+    r.in_dim = (int)e.shape[1];
+    r.linha_continua = false;   // o payload é [k][o]; ver o comentário acima
+    return r;
+}
+
+std::vector<int8_t> Wnxf::int8_transposto(const std::string& nome) const {
+    const WnxfEntrada& e = exigir(nome);
+    if (e.tipo != WnxfTipo::INT8 || e.shape.size() != 2) return {};
+    const int linhas  = (int)e.shape[0];
+    const int largura = (int)e.shape[1];
+    const uint8_t* src = payload_ + e.offset;
+    const int8_t* t = reinterpret_cast<const int8_t*>(src);
+
+    std::vector<int8_t> out((size_t)linhas * (size_t)largura);
+    // A transposição é a inversa exata do que o `converter.cpp` escreveu:
+    //     escrito:  t[k*linhas + o] = q[o*largura + k]
+    //     aqui:     out[o*largura + k] = t[k*linhas + o]
+    //
+    // Em blocos, para o cache: percorrer `o` por fora com `k` contíguo na
+    // SAÍDA e passo `linhas` na ENTRADA lê uma coluna por vez. Blocar em 64
+    // mantém 64 linhas da entrada quentes enquanto 64 colunas da saída são
+    // preenchidas — sem isto a transposição de 71 MB custa mais que a
+    // conversão que ela veio substituir.
+    constexpr int kB = 64;
+    for (int o0 = 0; o0 < linhas; o0 += kB) {
+        const int o1 = std::min(o0 + kB, linhas);
+        for (int k0 = 0; k0 < largura; k0 += kB) {
+            const int k1 = std::min(k0 + kB, largura);
+            for (int k = k0; k < k1; ++k) {
+                const int8_t* col = t + (size_t)k * (size_t)linhas;
+                for (int o = o0; o < o1; ++o) {
+                    out[(size_t)o * (size_t)largura + (size_t)k] = col[o];
+                }
+            }
         }
     }
     return out;

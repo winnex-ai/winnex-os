@@ -408,12 +408,31 @@ struct Motor {
     // corrida: um pedido por vez escreve e lê este campo.
     int prefixo_reaproveitado = 0;
 
+    //: Por que a ÚLTIMA geração parou: `"end_turn"` ou `"max_tokens"`.
+    //:
+    //: MEDIDO 2026-12-02: o `stop_reason` das duas rotas era a CONSTANTE
+    //: `"end_turn"` (`finish_reason: "stop"` no formato OpenAI), escrita no
+    //: corpo da resposta sem consultar nada. Uma resposta cortada ao meio e
+    //: uma resposta que o modelo encerrou saíam IDÊNTICAS — e o registro do
+    //: turno, que lê este campo para classificar a saúde do produto, contava
+    //: os cortes como sucesso.
+    //:
+    //: Enquanto o corte de "Brasília" existia, este é o campo que faltava
+    //: para achá-lo: `gerar()` gerou 8 tokens e o texto saiu com 6, e nada no
+    //: corpo dizia que a conta não fechava. O `end_turn` fixo era a razão de
+    //: o defeito parecer comportamento normal do modelo.
+    //:
+    //: O padrão é `end_turn` porque é o desfecho comum; o laço sobrescreve
+    //: quando o fim foi outro.
+    std::string motivo_parada = "end_turn";
+
     std::string gerar(const std::vector<int>& entrada, int max_novos,
                       const std::function<void(const std::string&)>* ao_token = nullptr,
                       const std::atomic<bool>* cancelar = nullptr,
                       const std::string& sessao = std::string()) {
         std::lock_guard<std::mutex> trava(uso);
         prefixo_reaproveitado = 0;
+        motivo_parada = "end_turn";
 
         // ── ENTRADA VAZIA: FALHAR AQUI, NÃO NO KERNEL ────────────────────
         //
@@ -522,6 +541,41 @@ struct Motor {
         // cresce sozinho e para no `<|im_end|>`, que é o fim real.
         std::vector<int> saida;
         const int teto = std::min(max_novos, kTetoSaidaPadrao());
+        // ── UM TOKEN NÃO É UM CARACTERE ──────────────────────────────────
+        //
+        // `bpe->decode({prox})` decodifica UM token isolado. Um token é uma
+        // sequência de BYTES, e a fronteira entre dois tokens pode cair no
+        // meio de um caractere UTF-8. Emitir cada `decode({prox})` direto
+        // entrega ao cliente peças de UTF-8 inválido, que só formam texto
+        // quando coladas — e quem as recebe separadas (cada delta é um evento
+        // SSE) descarta o byte solto.
+        //
+        // A guarda: `pendente` acumula e só emite até a última fronteira de
+        // caractere. O resto fica para o token seguinte, que o completa.
+        //
+        // NOTA DE 2026-12-02: ao investigar palavras embaralhadas no demo,
+        // esta guarda foi escrita primeiro como a CORREÇÃO — e não mudou nada.
+        // A causa medida estava adiante, no `FiltroRazao`, que também cortava
+        // em offset de byte (`include/winnex_nano/filtro_razao.hpp`); foi lá
+        // que o `ó` de "tópicos" se partiu. Esta guarda continua de pé porque
+        // o problema que ela cobre é real e independente — mas ela NÃO era o
+        // defeito do demo.
+        std::string pendente;
+        auto comprimento_completo = [](const std::string& s) -> size_t {
+            size_t i = 0;
+            while (i < s.size()) {
+                const unsigned char c = (unsigned char)s[i];
+                size_t largura = 1;
+                if ((c & 0x80) == 0x00) largura = 1;
+                else if ((c & 0xE0) == 0xC0) largura = 2;
+                else if ((c & 0xF0) == 0xE0) largura = 3;
+                else if ((c & 0xF8) == 0xF0) largura = 4;
+                else return i;            // byte de continuação solto: corta aqui
+                if (i + largura > s.size()) return i;   // caractere incompleto
+                i += largura;
+            }
+            return i;
+        };
         for (int i = 0; i < teto; ++i) {
             // A DESCONEXAO DO CLIENTE PARA A GERACAO.
             //
@@ -534,14 +588,72 @@ struct Motor {
                 break;
             }
             const int prox = forward->argmax(logits);
-            if (prox == eos || prox == fim_turno) break;
+            if (prox == eos || prox == fim_turno) {
+                // ── QUEM DECIDIU O FIM: O MODELO OU O CÓDIGO? ─────────────
+                //
+                // MEDIDO 2026-12-02, ao investigar respostas cortadas no demo
+                // ("A capital do Brasil é **Brasí"). A primeira suspeita foi
+                // ruído numérico: um EOS vencendo o segundo colocado por 1e-3
+                // seria o motor cortando a frase, não o modelo terminando.
+                //
+                // A margem existe para responder isso e fica: quando uma
+                // resposta vier cortada de novo, esta linha diz na hora se o
+                // modelo quis parar (margem grande) ou se dois tokens
+                // empataram (margem ~0) — e o segundo caso é defeito nosso,
+                // não do modelo. Sem ela, "veio cortado" e "o modelo parou"
+                // são indistinguíveis no journal, e foi essa confusão que
+                // fez o defeito do `FiltroRazao` parecer problema do modelo.
+                //
+                // O custo é uma passada nos logits, UMA vez por turno, no
+                // token que encerra. O laço de decodificação não paga nada.
+                int segundo = -1;
+                float v1 = -3.4e38f, v2 = -3.4e38f;
+                int i1 = -1;
+                for (size_t k = 0; k < logits.size(); ++k) {
+                    if (k == (size_t)prox) continue;
+                    if (logits[k] > v1) { v2 = v1; segundo = i1; v1 = logits[k]; i1 = (int)k; }
+                    else if (logits[k] > v2) { v2 = logits[k]; segundo = (int)k; }
+                }
+                const float v_eos = logits[(size_t)prox];
+                const std::string fim_texto = bpe->decode(saida);
+                std::fprintf(stderr,
+                    "[eos] token %d em %d saida=%zu margem=%.4f (2o=%d, %.4f)"
+                    " | texto='%s'\n",
+                    prox, i, saida.size(), v_eos - v1, segundo, v1,
+                    fim_texto.substr(fim_texto.size() > 60 ? fim_texto.size() - 60 : 0)
+                        .c_str());
+                std::fflush(stderr);
+                // O MODELO PEDIU PARA PARAR. É este o caso que merece
+                // `end_turn` — e, até 2026-12-02, era o único que o servidor
+                // sabia reportar, mesmo quando não era o que tinha acontecido.
+                motivo_parada = "end_turn";
+                break;
+            }
             saida.push_back(prox);
             if (ao_token != nullptr) {
-                const std::string peca = bpe->decode({prox});
-                if (!peca.empty()) (*ao_token)(peca);
+                pendente += bpe->decode({prox});
+                const size_t corte = comprimento_completo(pendente);
+                if (corte > 0) {
+                    const std::string pronto = pendente.substr(0, corte);
+                    pendente.erase(0, corte);
+                    (*ao_token)(pronto);
+                }
             }
             logits = forward->step(prox);
+            // O TETO É UM FIM, E NÃO É O MESMO FIM.
+            //
+            // O laço pode terminar de três maneiras: o modelo emitiu o token
+            // de fim (acima), o cliente desconectou (acima), ou o contador
+            // chegou ao teto. As duas primeiras já estão tratadas no ponto em
+            // que acontecem; esta é a terceira, e ela precisa dizer o que é.
+            //
+            // Sem esta linha, `motivo_parada` ficava no padrão e um corte por
+            // teto saía como `end_turn` — foi assim que uma resposta cortada
+            // no meio de "Brasília" passou por resposta completa (§194).
+            if (i + 1 >= teto) motivo_parada = "max_tokens";
         }
+        // O RESTO SAI NO FIM, mesmo que incompleto: não há próximo token.
+        if (ao_token != nullptr && !pendente.empty()) (*ao_token)(pendente);
         return bpe->decode(saida);
     }
 };
@@ -900,8 +1012,10 @@ void atender(int fd, Motor* motor, const std::string& nome_modelo) {
              std::to_string(r.confianca) + ",\"latencia_ms\":" + num;
         if (!r.erro.empty()) j += ",\"erro\":\"" + json_escape(r.erro) + "\"";
         j += "}";
-        std::fprintf(stderr, "[sg-core] ocr %zux%zu -> %d linhas, %d chars, %s ms%s\n",
+        std::fprintf(stderr, "[sg-core] ocr %zux%zu -> %d linhas, %d chars, %s ms"
+                             " (rec=%d fallback=%d/%d)%s\n",
                      largura, altura, r.linhas, r.caracteres, num,
+                     r.reconhecedores, r.linhas_fallback, r.linhas,
                      r.ok ? "" : " (FALHOU)");
         std::fflush(stderr);
         responder(fd, r.ok ? 200 : 422, j);
@@ -1672,15 +1786,86 @@ void atender(int fd, Motor* motor, const std::string& nome_modelo) {
             // partido entre tokens. No fim da geração não há próximo pedaço:
             // `finalizar()` devolve o que era texto legítimo e descarta o que
             // estava dentro do raciocínio.
+            //
+            // ── E NÃO PODE PASSAR PELO `filtrar()` DE NOVO (§194) ───────
+            //
+            // MEDIDO 2026-12-02: a primeira correção foi `emitir(resto)`, e
+            // o fim da resposta continuou sumindo. `resto` é o que
+            // `finalizar()` JÁ devolveu, isto é, texto filtrado e pronto
+            // para o cliente. Passá-lo por `emitir()` chama `filtrar()` de
+            // novo, que RETÉM os mesmos `abre_.size()-1` bytes — agora para
+            // um "próximo pedaço" que não existe mais, porque `finalizar()`
+            // já foi chamado.
+            //
+            //   finalizar()      -> "ília."            (6 bytes)
+            //   filtrar("ília.") -> ""  (retém os 6)
+            //
+            // O evento `content_block_delta` tem de sair direto. Daí o
+            // `evento(...)` explícito abaixo, em vez de `emitir(resto)`.
             const std::string resto = filtro.finalizar();
-            if (!resto.empty()) emitir(resto);
+            if (!resto.empty()) {
+                ja_enviou = true;
+                geracao_comecou.store(true);
+                ultimo_token_ms.store(agora_ms());
+                evento("content_block_delta",
+                       "{\"type\":\"content_block_delta\",\"index\":0,"
+                       "\"delta\":{\"type\":\"text_delta\",\"text\":\"" +
+                           json_escape(resto) + "\"}}");
+            }
             // O `texto` inteiro também sai filtrado: é ele que vai para o
             // `usage` e para o que o chamador guarda. Sem isto, o raciocínio
             // continuaria entrando no histórico do turno seguinte — que é o
             // custo de 70% que o filtro existe para evitar.
-            texto = winnex_nano::FiltroRazao(motor->forward->marca_razao_abre(),
-                                             motor->forward->marca_razao_fecha())
-                        .filtrar(texto);
+            //
+            // ── SEM `finalizar()` AQUI, O FIM DA RESPOSTA SE PERDIA ─────
+            //
+            // MEDIDO 2026-12-02, no demo público e depois no motor cru:
+            //
+            //   [eos] ... texto='A capital do Brasil é Brasília.'   <- 32 bytes
+            //   [texto] apos filtro: 27 bytes | fim='A capital do Brasil é Bras'
+            //
+            // A resposta chegava ao visitante cortada em "Brasí" (o caso
+            // relatado), e `completion_tokens` contava 6 em vez de 8. O
+            // `stop_reason` dizia `end_turn`, então nada no registro acusava
+            // um corte — o turno parecia ter terminado normalmente.
+            //
+            // O `filtrar` RETÉM um sufixo: os últimos `abre_.size() - 1` bytes
+            // podem ser o começo de uma marca partida entre dois pedaços. No
+            // 4B as marcas são `<think>`/`</think>`, então a retenção é de 6
+            // bytes — e "ília." mede exatamente 6. Sem `finalizar()`, esses
+            // bytes nunca voltam: `filtrar` guarda para um "próximo pedaço"
+            // que não existe, porque o texto inteiro é passado de uma vez.
+            //
+            // O caminho de corpo único (não-stream, logo abaixo) sempre teve
+            // `+ f.finalizar()`; este não tinha. É o MESMO filtro usado de
+            // duas maneiras, e a diferença de uma chamada custou o final de
+            // toda resposta em fluxo.
+            winnex_nano::FiltroRazao ftexto(motor->forward->marca_razao_abre(),
+                                            motor->forward->marca_razao_fecha());
+            //
+            // ── A ORDEM DOS OPERANDOS NÃO É ESPECIFICADA EM C++ ─────────
+            //
+            // MEDIDO 2026-12-02 (`g++ -std=c++17`, esta máquina):
+            //
+            //   std::string limpo = f.filtrar(t) + f.finalizar();
+            //   -> 27 bytes     (perde "ília.")
+            //
+            //   std::string a = f.filtrar(t);
+            //   std::string limpo = a + f.finalizar();
+            //   -> 33 bytes     (correto)
+            //
+            // `filtrar` e `finalizar` são ambos chamadas de função, e a ordem
+            // em que os dois operandos de `+` são avaliados é NÃO ESPECIFICADA
+            // (C++17 [expr.add]/[intro.execution]). O g++ avalia da DIREITA
+            // para a esquerda aqui: `finalizar()` roda primeiro, sobre um
+            // buffer ainda vazio, devolve `""`, e só depois `filtrar()` retém
+            // o sufixo para um "próximo pedaço" que nunca existirá.
+            //
+            // Escrever as duas chamadas em instruções separadas elimina a
+            // questão: não há ordem a especificar quando a sequência é o
+            // próprio texto do programa.
+            std::string filtrado = ftexto.filtrar(texto);
+            texto = filtrado + ftexto.finalizar();
             if (filtro.viu_razao()) {
                 std::fprintf(stderr,
                     "[sg-core] raciocinio removido: %zu chars (marca %s do modelo)\n",
@@ -1697,7 +1882,8 @@ void atender(int fd, Motor* motor, const std::string& nome_modelo) {
         // O `cached_tokens` VAI TAMBÉM NO CAMINHO SSE (§148.3). É por aqui
         // que o demo e o agente falam — o corpo não-streaming é o outro.
         evento("message_delta",
-               "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\","
+               "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"" +
+                   json_escape(motor->motivo_parada) + "\","
                "\"stop_sequence\":null},\"usage\":{\"output_tokens\":" +
                    std::to_string(motor->bpe->encode(texto).size()) +
                    ",\"cache_read_input_tokens\":" +
@@ -1768,7 +1954,15 @@ void atender(int fd, Motor* motor, const std::string& nome_modelo) {
         {
             winnex_nano::FiltroRazao f(motor->forward->marca_razao_abre(),
                                        motor->forward->marca_razao_fecha());
-            std::string limpo = f.filtrar(texto) + f.finalizar();
+            // ── DUAS INSTRUÇÕES, NÃO UMA (§194) ─────────────────────────
+            //
+            // `f.filtrar(texto) + f.finalizar()` numa expressão só perdia o
+            // fim de TODA resposta: a ordem dos operandos de `+` é não
+            // especificada, e o g++ avalia da direita para a esquerda —
+            // `finalizar()` sobre o buffer vazio, `filtrar()` depois. Medido
+            // aqui: 27 bytes na forma de uma expressão, 33 na de duas.
+            std::string filtrado = f.filtrar(texto);
+            std::string limpo = filtrado + f.finalizar();
             if (f.viu_razao()) {
                 std::fprintf(stderr,
                     "[sg-core] raciocinio removido: %zu chars (marca %s do modelo)\n",
@@ -1837,12 +2031,20 @@ void atender(int fd, Motor* motor, const std::string& nome_modelo) {
             // Um bloco de TEXTO, nunca vazio: `content: []` com `stop_reason`
             // preenchido também seria recusado por um leitor que exige texto.
             "\"content\":[{\"type\":\"text\",\"text\":\"" + json_escape(texto) + "\"}],"
-            "\"stop_reason\":\"end_turn\",\"stop_sequence\":null," + uso_a + "}";
+            "\"stop_reason\":\"" + json_escape(motor->motivo_parada) + "\","
+            "\"stop_sequence\":null," + uso_a + "}";
     } else {
+        // `finish_reason` É O NOME OPENAI DO MESMO MOTIVO. `"length"` quando o
+        // teto de tokens encerrou a geração, `"stop"` quando o modelo emitiu o
+        // token de fim. Antes era `"stop"` sempre, e um corte por teto se
+        // apresentava como resposta completa (§194).
+        const std::string fim_openai =
+            motor->motivo_parada == "max_tokens" ? "length" : "stop";
         j = "{\"id\":\"sgcore\",\"object\":\"chat.completion\",\"created\":0,"
             "\"model\":\"" + json_escape(nome_modelo) + "\","
             "\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"" +
-            json_escape(texto) + "\"},\"finish_reason\":\"stop\"}]," + uso + "}";
+            json_escape(texto) + "\"},\"finish_reason\":\"" + fim_openai + "\"}]," +
+            uso + "}";
     }
     std::fprintf(stderr, "[sg-core] %.1fs  prompt=%zu tok  saida=%zu tok\n", segundos,
                  ids.size(), saida_ids.size());

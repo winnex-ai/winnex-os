@@ -242,25 +242,44 @@ VetorDeDocumento colapsar_chunks(const std::vector<std::vector<float>>& chunks,
 //:
 //: THE ARITHMETIC
 //: --------------
-//: With `centro` = A (unit), `pergunta` = q (unit), and the true vector v in
-//: the ball of radius r about A, v normalised:
+//: With `centro` = A, `pergunta` = q (unit), and the true vector v UNIT inside
+//: the ball of radius r about A. Write A^ = A/|A|, P = <q, A^> and u = <v, A^>.
+//: Then
 //:
-//:   cos(q, v) = <q,A>/|<A>| * cos(theta) + sqrt(1 - (<q,A>/|<A>|)^2) * sin(theta)
+//:   cos(q, v) = P*u + sqrt(1 - P^2) * sqrt(1 - u^2)  =  cos(alpha - beta)
 //:
-//: where theta is the angle between v and A. The expression is stationary at
-//: `theta = acos(<q,A>/|<A>|)`, giving
+//: which is maximised at u = P. The ceiling is that expression at u = P clamped
+//: to the range of u the ball can actually reach.
 //:
-//:   max cos = sqrt(1 - (<q,A> / sqrt(<A,A>))^2)
+//: That range is the intersection of the ball with the unit sphere, and it is
+//: NOT the interval [|A| - r, |A| + r]. Two conditions hold at once:
 //:
-//: Inside the ball, |<A,A>| ranges over [(1-r), min(|A|, 1+r)]: the true vector
-//: is unit, so the centre's norm cannot help the document beyond 1+r. The
-//: ceiling is therefore
+//:   |v - A|^2 <= r^2   and   |v| = 1
+//:   =>  u >= (1 + |A|^2 - r^2) / (2|A|)
 //:
-//:   raiz(1 - (<q,A>/|A|_max)^2),   |A|_max = min(|A|, 1 + r)
+//: The lower end is negative whenever r^2 > 1 + |A|^2 — the ball reaches into
+//: the hemisphere opposite A^. Treating it as 0 (or as |A| - r, clipped at 0)
+//: asserts that the true vector is never more than 90 degrees from the centre.
+//: That is false past that radius, and it makes the ceiling too LOW exactly
+//: where the document is hardest to exclude. A ceiling below what the ball can
+//: reach certifies an exclusion that is not true.
 //:
-//: Capped by (1 - r/2), which is the smallest cosine a point on the sphere of
-//: radius r about A can reach: at r >= 2 the ball contains the origin and every
-//: direction is possible, so the ceiling is 1.
+//: So the lower end is kept signed, and the upper end is 1 because |v| = 1.
+//:
+//: SATURATION
+//: ----------
+//: The ceiling reaches 1 — exclusion becomes impossible — at r >= |A| + 1, when
+//: the ball contains the whole unit sphere and every direction is reachable.
+//: For a centre on the unit sphere (|A| = 1) that radius is 2. The value falls
+//: out of the geometry rather than being asserted: at r = |A| + 1 the lower end
+//: of u is exactly -1, every u in [-1, 1] is reachable, and the formula returns
+//: 1 on its own.
+//:
+//: If the ball does not reach the unit sphere at all (its farthest point is
+//: still shorter than 1), no unit vector is consistent with the stated radius.
+//: The premise of the bound is broken and the function returns 1, refusing to
+//: certify anything: a bound derived from a set that does not contain the
+//: document is not a bound about the document.
 //:
 //: WHAT THIS BUYS
 //: --------------

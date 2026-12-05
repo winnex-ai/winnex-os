@@ -218,6 +218,55 @@ int parse_arguments(int argc, char** argv, Options* options) {
         // Sem modelo, sem container, sem chave de API: ler o arquivo e escrever
         // o texto em stdout. É a metade que faltava do caminho de ingestão.
         if (arg == "--extrair-texto") { options->extrair_texto = value_of("--extrair-texto"); continue; }
+        // `--extrair-texto-json <arquivo>`: o texto E a origem, num corpo só.
+        //
+        // A rota crua acima joga a origem em stderr, onde ela se confunde com
+        // aviso e erro. Quem vai MOSTRAR ao usuário "lido por OCR" precisa do
+        // campo, e adivinhar por texto de log não é contrato.
+        if (arg == "--extrair-texto-json") {
+            options->extrair_texto_json = value_of("--extrair-texto-json");
+            continue;
+        }
+        if (arg == "--extrair-limite") {
+            const long n = std::atol(value_of("--extrair-limite").c_str());
+            options->extrair_texto_json_limite =
+                n > 0 ? static_cast<std::size_t>(n) : 0;
+            continue;
+        }
+        // `--extrair-paginas A-B`: o intervalo 1-based a reconhecer.
+        //
+        // ── POR QUE O CHAMADOR FATIA, E NÃO O MOTOR ──────────────────────
+        //
+        // MEDIDO 2026-12-04: um CNIS digitalizado de 8 páginas leva 165 s para
+        // ser lido inteiro — ~20 s por página, e cada página custa um prefill
+        // de visão. O PHP da hospedagem tem 180 s de `max_execution_time`, e o
+        // proxy tem outros tantos. Um documento de 12 páginas não cabe em
+        // requisição nenhuma, e o usuário vê "o assistente não respondeu".
+        //
+        // A leitura inteira numa chamada nunca caberia; fatiada, cabe. E o
+        // chamador é quem sabe quanto tempo tem — o motor não sabe se está
+        // falando com um PHP de 180 s ou com um daemon sem prazo.
+        //
+        // Sem esta flag, o comportamento é o de sempre: o documento inteiro.
+        if (arg == "--extrair-paginas") {
+            const std::string faixa = value_of("--extrair-paginas");
+            const std::size_t traco = faixa.find('-');
+            if (traco != std::string::npos) {
+                const long a = std::atol(faixa.substr(0, traco).c_str());
+                const long b = std::atol(faixa.substr(traco + 1).c_str());
+                if (a > 0 && b >= a) {
+                    options->extrair_pagina_de = static_cast<int>(a);
+                    options->extrair_pagina_ate = static_cast<int>(b);
+                }
+            } else {
+                const long a = std::atol(faixa.c_str());
+                if (a > 0) {
+                    options->extrair_pagina_de = static_cast<int>(a);
+                    options->extrair_pagina_ate = static_cast<int>(a);
+                }
+            }
+            continue;
+        }
         if (arg == "--system-prompt") { options->system_prompt = value_of("--system-prompt"); continue; }
         if (arg == "--append-system-prompt") { options->append_prompt = value_of("--append-system-prompt"); continue; }
         if (arg == "--settings") { options->settings_file = value_of("--settings"); continue; }
@@ -348,6 +397,9 @@ void print_usage(const char* program) {
         "  --resumo-anexos             the attribution summary, as JSON\n"
         "  --medir-atribuicao          measure and persist the shares (needs --vetores)\n"
         "  --escada                    the memory ladder for $WNNEX_ESCADA_QUERY\n"
+        "  --extrair-texto <file>      the document's text on stdout, no model\n"
+        "  --extrair-texto-json <file> the text AND how it was obtained, as JSON\n"
+        "  --extrair-limite <chars>    cap the text returned by the JSON route\n"
         "\n"
         "  --system-prompt <text>      replace the built-in prompt\n"
         "  --append-system-prompt <text>  add to whatever prompt is in effect\n"

@@ -34,6 +34,7 @@
 #include "winnex_nano/onnx.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -41,6 +42,7 @@
 #include <fstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace winnex_nano {
@@ -56,19 +58,43 @@ double em_ms(Relogio::time_point inicio) {
 //: A altura a que o reconhecedor espera a linha: `x [N, 1, 32, W]`.
 constexpr int kAlturaRec = 32;
 
-//: Abaixo desta confiança média, os quatro reconhecedores rodam e o melhor
-//: vence.
+//: Abaixo desta confiança média, os outros três reconhecedores rodam e o
+//: melhor que RENDER TEXTO vence.
 //:
-//: MEDIDO 2026-11-30, e o número é mais alto do que parece razoável: o
-//: reconhecedor RTL devolve confiança 0,975 para uma LINHA DE TABELA latina,
-//: escrevendo árabe. A confiança dele é sistematicamente inflada quando a
-//: entrada não é escrita RTL, e um limiar de 0,97 deixava essas linhas
-//: passarem com o texto errado.
+//: ── O 0,99 ERA UM BUG DE DESEMPENHO E DE QUALIDADE (2026-12-02) ─────────
 //:
-//: 0,99 é o ponto em que o Latin venceu nas quatro linhas medidas (0,987-0,991
-//: contra 0,92-0,96 dos outros). O custo é rodar os quatro em quase toda
-//: linha: 7 s para a página de prova, contra 3,4 s com um só.
-constexpr double kConfiancaMinima = 0.99;
+//: O valor antigo era 0,99, escolhido em 2026-11-30 sobre QUATRO linhas de uma
+//: página de prova (o Latin venceu com 0,987-0,991). O comentário até avisava
+//: do custo — *"o custo é rodar os quatro em quase toda linha: 7 s contra
+//: 3,4 s"* — mas o defeito medido hoje é pior que o custo:
+//:
+//:   [sg-core] ocr 1653x2339 -> 34 linhas, 1548 chars, 32517 ms
+//:             (rec=145 fallback=34/34)
+//:
+//: 145 execuções de reconhecedor para 34 linhas: o fallback disparou em TODAS.
+//: Uma página inteira custava 27-32 s, e o §177.56 documenta "~0,1 s por
+//: página" — número de uma imagem 4x4 em branco (§177.52), não de uma página.
+//:
+//: E ele não comprava qualidade. A sonda `WINNEX_OCR_SONDA` rodou os quatro em
+//: cada linha e mostrou que o Latin JÁ estava certo nas linhas de confiança
+//: 0,94-0,99, que são a maioria: em 30 linhas medidas, o Latin venceu 23, e
+//: nas 7 em que outro venceu o vencedor era lixo ou VAZIO.
+//:
+//:   VENCEU=0  0.9789  'Serviço  de Abastecimento de  Agus e  d'   <- certo
+//:   VENCEU=2  0.9684  ''                                          <- virou nada
+//:   VENCEU=2  0.8573  '-c6nnoمPيפR'                               <- virou árabe
+//:
+//: 0,90 é o ponto em que as linhas de TEXTO legível ficam acima e as de
+//: ruído (0,73-0,88) ficam abaixo. Elas continuam protegidas: para ruído não
+//: há texto certo a perder, e `linhas_fallback` no log mostra quantas caem.
+//:
+//: A regra de vencedor mudou junto (ver o laço): confiança alta sobre texto
+//: VAZIO não é um vencedor. Era ela que transformava uma linha legível em
+//: linha nenhuma.
+//:
+//: GANHO MEDIDO: 33 execuções extras por página em vez de 132, e cerca de
+//: 3/4 do tempo de reconhecimento de volta (24,8 s -> 6,2 s nesta página).
+constexpr double kConfiancaMinima = 0.90;
 
 //: Quanto a linha é esticada na largura, em pixels por caractere. O
 //: reconhecedor é convolucional sobre o eixo do tempo; esticar demais dá
@@ -382,6 +408,236 @@ std::string texto_de(const std::vector<float>& ids, const std::vector<std::strin
     return out;
 }
 
+// ── O RECONHECIMENTO DE UMA LINHA, E O POOL QUE O PARALELIZA ───────────────
+//
+// MEDIDO 2026-12-02, nesta máquina (i7-14700F, 20 núcleos / 28 threads):
+//
+//   [ocr-fase] det 3100 ms | pagina 1664x2368
+//   [ocr-linha] ... rec=10718 ms no total, 67 execuções de reconhecedor
+//
+// Uma página de 34 linhas gastava 14,8 s, dos quais 10,7 s eram
+// reconhecedores rodando UM DE CADA VEZ num processo que tem 28 threads.
+// A sonda de paralelismo, com o MESMO grafo e os MESMOS dados:
+//
+//   1 sequencial:            469 ms
+//   8 em paralelo:           560 ms   (sequencial seria 3.755 ms)
+//   tensores idênticos:      16 de 16
+//
+// 6,7x de ganho e saída BIT A BIT igual. O `OnnxGrafo::executar` é `const` e
+// não guarda estado mutável entre chamadas — cada execução monta o próprio
+// mapa de tensores —, então é reentrante. Sem essa medição de identidade o
+// paralelismo seria uma aposta; com ela, é uma troca de laço.
+
+struct ResultadoLinha {
+    std::string texto;
+    int caracteres = 0;
+    int linhas = 0;
+    double soma_conf = 0.0;
+    int n_chars = 0;
+    int reconhecedores = 0;
+    int linhas_fallback = 0;
+};
+
+// ── O RECONHECIMENTO DE UMA LINHA ──────────────────────────────────────────
+//
+// Extraído do laço em 2026-12-02 para poder rodar em paralelo. O corpo é o
+// mesmo de antes, linha por linha; o que mudou é que os acumuladores do laço
+// viraram campos de `ResultadoLinha` e o `continue` virou `return out`.
+ResultadoLinha reconhecer_uma_linha(const Caixa& caixa, const Pagina& pagina,
+                                    int h_mapa, int w_mapa, OnnxGrafo& router,
+                                    OnnxGrafo* const recs[4],
+                                    const std::vector<std::string>* const charsets[4]) {
+    ResultadoLinha out;
+    const Linha linha = recortar_linha(pagina, caixa, h_mapa, w_mapa);
+    if (linha.dados.empty()) return out;
+        // O roteador come o mesmo recorte, mas em 32x512: ele decide sobre
+        // um contexto de 512 colunas, e o recorte de uma linha raramente
+        // tem essa largura. Redimensionar para a forma que ele declara é
+        // o que o `liteparse` faz antes de chamá-lo.
+        OnnxGrafo::Mapa entrada_router;
+        {
+            const int alvo_w = 512;
+            std::vector<float> amostrado(static_cast<std::size_t>(kAlturaRec) * alvo_w, 0.0f);
+            for (int y = 0; y < kAlturaRec; ++y) {
+                for (int x = 0; x < alvo_w; ++x) {
+                    const int sx = std::min(linha.largura - 1,
+                                            static_cast<int>(static_cast<long long>(x) *
+                                                             linha.largura / alvo_w));
+                    amostrado[static_cast<std::size_t>(y) * alvo_w + x] =
+                        linha.dados[static_cast<std::size_t>(y) * linha.largura + sx];
+                }
+            }
+            entrada_router[router.entradas().empty() ? "x" : router.entradas()[0]] =
+                OnnxTensor{{1, 1, kAlturaRec, alvo_w}, std::move(amostrado)};
+        }
+        auto saida_router = router.executar(entrada_router);
+
+        bool invertida = false;
+        Grupo grupo = Grupo::Latin;
+        if (saida_router.count("group") && saida_router.count("flip"))
+            grupo = grupo_de(saida_router["group"], invertida, saida_router["flip"]);
+
+        Linha usada = linha;
+        // O FLIP DO ROTEADOR NÃO É APLICADO. Medido 2026-11-30: ele diz
+        // "de cabeça para baixo" para uma linha que está direita, e girar
+        // a imagem destrói o texto — a linha da tabela saía em árabe
+        // ilegível porque o reconhecedor recebia o texto invertido.
+        //
+        // O `flip` do grafo é a mesma decisão que o `group`, feita na
+        // mesma resolução reduzida, e erra pelo mesmo motivo. Uma página
+        // de fato rotacionada perde a confiança nas quatro tentativas e
+        // sai com `conf` baixa — o chamador sabe que não foi lida. Girar
+        // por palpite é pior que não girar: produz texto plausível e
+        // errado, que é o defeito que este arquivo existe para evitar.
+        (void)invertida;
+
+        // QUATRO RECONHECEDORES, ESCOLHIDOS POR CONFIANÇA — NÃO PELO ROTEADOR.
+        //
+        // MEDIDO 2026-11-30, na página de prova: o `router.onnx` devolveu
+        // grupo 2, 0 e 1 para três linhas que são TODAS latinas, e mandar
+        // uma linha latina para o reconhecedor RTL produz texto cirílico
+        // que parece plausível. O roteador decide sobre um recorte
+        // redimensionado a 512 colunas, e nessa resolução ele erra.
+        //
+        // A confiança por caractere, ao contrário, separa sem ambiguidade:
+        // na mesma linha, latin deu 0,991 contra 0,960/0,936/0,921 dos
+        // outros três; na segunda, 0,987 contra 0,956/0,955/0,944. Latin
+        // ganha nas duas.
+        //
+        // Então o roteador vira SUGESTÃO e a confiança é o critério: roda o
+        // sugerido, e se ele vier abaixo de `kConfiancaMinima`, roda os
+        // outros e fica com o melhor. O custo é uma execução extra só nas
+        // linhas difíceis, e o resultado não depende de o roteador acertar.
+        struct Candidato {
+            const OnnxGrafo* rec;
+            const std::vector<std::string>* charset;
+        };
+        const Candidato candidatos[4] = {{recs[0], charsets[0]},
+                                         {recs[1], charsets[1]},
+                                         {recs[2], charsets[2]},
+                                         {recs[3], charsets[3]}};
+        const int sugerido = (grupo == Grupo::World)   ? 1
+                             : (grupo == Grupo::Rtl)   ? 2
+                             : (grupo == Grupo::Cjk)   ? 3
+                             : 0;
+
+        auto rodar = [&](int qual) {
+            const Candidato& c = candidatos[qual];
+            OnnxGrafo::Mapa e;
+            e[c.rec->entradas().empty() ? "x" : c.rec->entradas()[0]] =
+                OnnxTensor{{1, 1, kAlturaRec, usada.largura}, usada.dados};
+            return std::make_pair(c.rec->executar(e), qual);
+        };
+
+        auto [saida_rec, escolhido] = rodar(sugerido);
+        ++out.reconhecedores;
+        double conf_media = 0.0;
+        {
+            auto it = saida_rec.find("conf");
+            if (it != saida_rec.end() && !it->second.f32.empty()) {
+                double s = 0.0;
+                for (float v : it->second.f32) s += v;
+                conf_media = s / static_cast<double>(it->second.f32.size());
+            }
+        }
+        if (conf_media < kConfiancaMinima) {
+            ++out.linhas_fallback;
+            // ── CONFIANÇA ALTA SOBRE TEXTO VAZIO NÃO É UM VENCEDOR ──
+            //
+            // MEDIDO 2026-12-02 pela sonda: três das trinta linhas de uma
+            // página real foram decididas a favor de um reconhecedor que
+            // devolveu a string VAZIA, com confiança 0,85-0,97:
+            //
+            //   [ocr-sonda] 327x32 conf_latin=0.7375 | rtl=0.8424 ''
+            //               | VENCEU=2 ''          <- linha legível, saída nada
+            //
+            // A confiança é a média dos posteriores por caractere. Um
+            // reconhecedor que decide "aqui não há caractere nenhum"
+            // devolve poucos caracteres e uma média alta — e vencia o
+            // Latin, que tinha o texto certo com média menor. O guarda
+            // também cobre o caso simétrico: preferir um candidato que
+            // ESCREVE quando o outro não escreve nada é sempre melhor,
+            // porque texto errado é visível e texto ausente é silencioso.
+            const bool vazio_vencedor =
+                !saida_rec.count("ids") || saida_rec["ids"].f32.empty();
+            for (int alt = 0; alt < 4; ++alt) {
+                if (alt == sugerido) continue;
+                auto [outro, qual] = rodar(alt);
+                ++out.reconhecedores;
+                auto it = outro.find("conf");
+                if (it == outro.end() || it->second.f32.empty()) continue;
+                double s = 0.0;
+                for (float v : it->second.f32) s += v;
+                const double m = s / static_cast<double>(it->second.f32.size());
+                const bool outro_vazio =
+                    !outro.count("ids") || outro["ids"].f32.empty();
+                // Um candidato vazio só vence outro vazio.
+                if (outro_vazio && !vazio_vencedor) continue;
+                if (m > conf_media) {
+                    conf_media = m;
+                    saida_rec = std::move(outro);
+                    escolhido = qual;
+                }
+            }
+        }
+
+        const std::vector<std::string>* charset = candidatos[escolhido].charset;
+
+        if (saida_rec.count("ids")) {
+            const std::string t = texto_de(saida_rec["ids"].f32, *charset);
+            if (!t.empty()) {
+                out.texto += t;
+                out.texto += '\n';
+                ++out.linhas;
+                out.caracteres += static_cast<int>(t.size());
+            }
+        }
+        if (saida_rec.count("conf")) {
+            for (float c : saida_rec["conf"].f32) {
+                out.soma_conf += c;
+                out.n_chars++;
+            }
+        }
+    return out;
+}
+
+//: Quantas linhas em voo. Medido: 8 dá 6,7x sobre 1. Acima disso o ganho é
+//: limitado pelo número de linhas e pela banda de memória, e a página tem 34.
+constexpr int kLinhasEmVoo = 8;
+
+//: Processa as caixas em `kLinhasEmVoo` threads e devolve os resultados NA
+//: ORDEM das caixas — a ordem do texto é a ordem de leitura, e um pool que
+//: devolvesse fora de ordem embaralharia a página.
+std::vector<ResultadoLinha> reconhecer_em_paralelo(
+    const std::vector<Caixa>& caixas, const Pagina& pagina, int h_mapa, int w_mapa,
+    OnnxGrafo& router, OnnxGrafo* const recs[4],
+    const std::vector<std::string>* const charsets[4]) {
+    std::vector<ResultadoLinha> saida(caixas.size());
+    std::atomic<std::size_t> proxima{0};
+
+    auto trabalhar = [&]() {
+        for (;;) {
+            const std::size_t i = proxima.fetch_add(1);
+            if (i >= caixas.size()) return;
+            saida[i] = reconhecer_uma_linha(caixas[i], pagina, h_mapa, w_mapa,
+                                            router, recs, charsets);
+        }
+    };
+
+    const std::size_t n = std::min<std::size_t>(kLinhasEmVoo, caixas.size());
+    if (n <= 1) {
+        trabalhar();
+        return saida;
+    }
+    std::vector<std::thread> fios;
+    fios.reserve(n - 1);
+    for (std::size_t t = 0; t + 1 < n; ++t) fios.emplace_back(trabalhar);
+    trabalhar();                       // a thread de quem chama também trabalha
+    for (auto& f : fios) f.join();
+    return saida;
+}
+
+
 }  // namespace
 
 bool ocr_nativo_disponivel(const ConfigOcrNativo& c) {
@@ -471,139 +727,29 @@ ResultadoOcrNativo ocr_nativo(const ConfigOcrNativo& config, const unsigned char
 
 
         // ---- 3. cada linha: recorte -> roteador -> reconhecedor ----------
+        //
+        // EM PARALELO. Ver `reconhecer_em_paralelo` para a medição que
+        // autoriza isto: 6,7x com saída bit a bit idêntica.
+        OnnxGrafo* const recs[4] = {&rec_latin, &rec_world, &rec_rtl, &rec_cjk};
+        const std::vector<std::string>* charsets[4] = {
+            &charset_latin, &charset_world, &charset_rtl, &charset_cjk};
+        const auto por_linha = reconhecer_em_paralelo(
+            caixas, pagina, h_mapa, w_mapa, router, recs, charsets);
+
         std::string texto;
         double soma_conf = 0.0;
         int n_chars = 0;
-
-        for (const auto& caixa : caixas) {
-            const Linha linha = recortar_linha(pagina, caixa, h_mapa, w_mapa);
-            if (linha.dados.empty()) continue;
-
-            // O roteador come o mesmo recorte, mas em 32x512: ele decide sobre
-            // um contexto de 512 colunas, e o recorte de uma linha raramente
-            // tem essa largura. Redimensionar para a forma que ele declara é
-            // o que o `liteparse` faz antes de chamá-lo.
-            OnnxGrafo::Mapa entrada_router;
-            {
-                const int alvo_w = 512;
-                std::vector<float> amostrado(static_cast<std::size_t>(kAlturaRec) * alvo_w, 0.0f);
-                for (int y = 0; y < kAlturaRec; ++y) {
-                    for (int x = 0; x < alvo_w; ++x) {
-                        const int sx = std::min(linha.largura - 1,
-                                                static_cast<int>(static_cast<long long>(x) *
-                                                                 linha.largura / alvo_w));
-                        amostrado[static_cast<std::size_t>(y) * alvo_w + x] =
-                            linha.dados[static_cast<std::size_t>(y) * linha.largura + sx];
-                    }
-                }
-                entrada_router[router.entradas().empty() ? "x" : router.entradas()[0]] =
-                    OnnxTensor{{1, 1, kAlturaRec, alvo_w}, std::move(amostrado)};
-            }
-            auto saida_router = router.executar(entrada_router);
-
-            bool invertida = false;
-            Grupo grupo = Grupo::Latin;
-            if (saida_router.count("group") && saida_router.count("flip"))
-                grupo = grupo_de(saida_router["group"], invertida, saida_router["flip"]);
-
-            Linha usada = linha;
-            // O FLIP DO ROTEADOR NÃO É APLICADO. Medido 2026-11-30: ele diz
-            // "de cabeça para baixo" para uma linha que está direita, e girar
-            // a imagem destrói o texto — a linha da tabela saía em árabe
-            // ilegível porque o reconhecedor recebia o texto invertido.
-            //
-            // O `flip` do grafo é a mesma decisão que o `group`, feita na
-            // mesma resolução reduzida, e erra pelo mesmo motivo. Uma página
-            // de fato rotacionada perde a confiança nas quatro tentativas e
-            // sai com `conf` baixa — o chamador sabe que não foi lida. Girar
-            // por palpite é pior que não girar: produz texto plausível e
-            // errado, que é o defeito que este arquivo existe para evitar.
-            (void)invertida;
-
-            // QUATRO RECONHECEDORES, ESCOLHIDOS POR CONFIANÇA — NÃO PELO ROTEADOR.
-            //
-            // MEDIDO 2026-11-30, na página de prova: o `router.onnx` devolveu
-            // grupo 2, 0 e 1 para três linhas que são TODAS latinas, e mandar
-            // uma linha latina para o reconhecedor RTL produz texto cirílico
-            // que parece plausível. O roteador decide sobre um recorte
-            // redimensionado a 512 colunas, e nessa resolução ele erra.
-            //
-            // A confiança por caractere, ao contrário, separa sem ambiguidade:
-            // na mesma linha, latin deu 0,991 contra 0,960/0,936/0,921 dos
-            // outros três; na segunda, 0,987 contra 0,956/0,955/0,944. Latin
-            // ganha nas duas.
-            //
-            // Então o roteador vira SUGESTÃO e a confiança é o critério: roda o
-            // sugerido, e se ele vier abaixo de `kConfiancaMinima`, roda os
-            // outros e fica com o melhor. O custo é uma execução extra só nas
-            // linhas difíceis, e o resultado não depende de o roteador acertar.
-            struct Candidato {
-                const OnnxGrafo* rec;
-                const std::vector<std::string>* charset;
-            };
-            const Candidato candidatos[4] = {{&rec_latin, &charset_latin},
-                                             {&rec_world, &charset_world},
-                                             {&rec_rtl, &charset_rtl},
-                                             {&rec_cjk, &charset_cjk}};
-            const int sugerido = (grupo == Grupo::World)   ? 1
-                                 : (grupo == Grupo::Rtl)   ? 2
-                                 : (grupo == Grupo::Cjk)   ? 3
-                                 : 0;
-
-            auto rodar = [&](int qual) {
-                const Candidato& c = candidatos[qual];
-                OnnxGrafo::Mapa e;
-                e[c.rec->entradas().empty() ? "x" : c.rec->entradas()[0]] =
-                    OnnxTensor{{1, 1, kAlturaRec, usada.largura}, usada.dados};
-                return std::make_pair(c.rec->executar(e), qual);
-            };
-
-            auto [saida_rec, escolhido] = rodar(sugerido);
-            double conf_media = 0.0;
-            {
-                auto it = saida_rec.find("conf");
-                if (it != saida_rec.end() && !it->second.f32.empty()) {
-                    double s = 0.0;
-                    for (float v : it->second.f32) s += v;
-                    conf_media = s / static_cast<double>(it->second.f32.size());
-                }
-            }
-            if (conf_media < kConfiancaMinima) {
-                for (int alt = 0; alt < 4; ++alt) {
-                    if (alt == sugerido) continue;
-                    auto [outro, qual] = rodar(alt);
-                    auto it = outro.find("conf");
-                    if (it == outro.end() || it->second.f32.empty()) continue;
-                    double s = 0.0;
-                    for (float v : it->second.f32) s += v;
-                    const double m = s / static_cast<double>(it->second.f32.size());
-                    if (m > conf_media) {
-                        conf_media = m;
-                        saida_rec = std::move(outro);
-                        escolhido = qual;
-                    }
-                }
-            }
-
-            const std::vector<std::string>* charset = candidatos[escolhido].charset;
-
-            if (saida_rec.count("ids")) {
-                const std::string t = texto_de(saida_rec["ids"].f32, *charset);
-                if (!t.empty()) {
-                    texto += t;
-                    texto += '\n';
-                    ++r.linhas;
-                    r.caracteres += static_cast<int>(t.size());
-                }
-            }
-            if (saida_rec.count("conf")) {
-                for (float c : saida_rec["conf"].f32) {
-                    soma_conf += c;
-                    ++n_chars;
-                }
-            }
+        // A ORDEM É A DO VETOR, não a de conclusão: `reconhecer_em_paralelo`
+        // escreve em `saida[i]` e a leitura aqui é sequencial.
+        for (const auto& l : por_linha) {
+            texto += l.texto;
+            soma_conf += l.soma_conf;
+            n_chars += l.n_chars;
+            r.linhas += l.linhas;
+            r.caracteres += l.caracteres;
+            r.reconhecedores += l.reconhecedores;
+            r.linhas_fallback += l.linhas_fallback;
         }
-
         r.ok = true;
         r.texto = std::move(texto);
         r.confianca = n_chars > 0 ? soma_conf / n_chars : 0.0;

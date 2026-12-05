@@ -172,7 +172,8 @@ double proporcao_pua(const std::string& texto) {
 //: Returns empty when recognition is unavailable or produced nothing, and the
 //: caller records `ilegivel` rather than presenting a 3-character text layer as
 //: the document.
-std::string texto_por_ocr(const std::string& caminho, const std::string& media_type) {
+std::string texto_por_ocr(const std::string& caminho, const std::string& media_type,
+                            int pagina_de = 0, int pagina_ate = 0) {
     if (media_type != "application/pdf") return "";
     if (!ocr_disponivel()) return "";
 
@@ -218,7 +219,25 @@ std::string texto_por_ocr(const std::string& caminho, const std::string& media_t
     // Rasterise every page at 300 dpi. Below that the small print of a form —
     // a reference number, a tax code — stops being legible to any model.
     const std::string prefixo = "/tmp/winnex-pg-" + std::to_string(::getpid());
-    const auto r = run_command("pdftoppm -r 300 -png " + escapar(caminho) + " " + escapar(prefixo),
+    // ── O INTERVALO VAI PARA O `pdftoppm`, E NÃO PARA UM CORTE DEPOIS ──
+    //
+    // Rasterizar o documento inteiro e reconhecer só as páginas pedidas
+    // pagaria o custo que o intervalo existe para evitar: 8 páginas a 300
+    // dpi são 8 PNGs de ~2 MB no /tmp, escritos e depois jogados fora.
+    // `-f`/`-l` fazem o poppler parar de renderizar onde o chamador
+    // mandou. MEDIDO 2026-12-04: o intervalo não muda o tempo POR página
+    // (~20 s), muda quantas páginas existem — que é o eixo do problema.
+    std::string faixa;
+    if (pagina_de > 0) {
+        faixa = " -f " + std::to_string(pagina_de);
+        // Sem `-l`, o poppler vai do começo até o fim do documento. O
+        // intervalo do chamador é fechado por desenho; uma página acima
+        // dela é trabalho pago e jogado fora.
+        faixa += " -l " + std::to_string(pagina_ate >= pagina_de ? pagina_ate
+                                                                 : pagina_de);
+    }
+    const auto r = run_command("pdftoppm -r 300 -png" + faixa + " " +
+                                   escapar(caminho) + " " + escapar(prefixo),
                                "/", 300, 4096);
     if (r.exit_code != 0) return "";
 
@@ -254,6 +273,27 @@ std::string texto_por_ocr(const std::string& caminho, const std::string& media_t
 
 
 }  // namespace
+
+//: O texto como UTF-8 válido, para quem está FORA deste arquivo.
+//:
+//: ── POR QUE UM ENVOLTÓRIO, E NÃO A FUNÇÃO DIRETO ───────────────────────
+//:
+//: `utf8_validado` mora no anônimo acima, e isso é correto: ela nasceu para o
+//: único chamador que existia, `RegistroAnexos::adicionar`, neste arquivo. A
+//: rota `--extrair-texto-json` (2026-12-04) passou a devolver o texto dentro de
+//: um JSON e precisa da MESMA limpeza — sem ela, um byte inválido vira U+FFFD
+//: no `dump` com `error_handler_t::replace` ou mata o processo sem ele.
+//:
+//: Tirá-la do anônimo mexeria na estrutura do arquivo inteiro; reescrever a
+//: regra no outro arquivo daria duas cópias que divergem no primeiro caso que
+//: uma trata e a outra não. O envoltório é a terceira opção, e é a que esta
+//: árvore já usa para `texto_extraido` (ver a declaração antecipada na linha
+//: 429): uma função pública pequena, que delega à implementação interna.
+//:
+//: `anexos_cli.hpp` declara esta, e não a de dentro.
+std::string utf8_validado_publico(const std::string& entrada) {
+    return utf8_validado(entrada);
+}
 
 namespace fs = std::filesystem;
 
@@ -1336,7 +1376,8 @@ std::string RegistroAnexos::para_linha_json(const AnexoRegistro& a) {
     return j.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
 }
 
-bool RegistroAnexos::adicionar(const ResultadoAnexo& anexo, int turno) {
+bool RegistroAnexos::adicionar(const ResultadoAnexo& anexo, int turno,
+                             int pagina_de, int pagina_ate) {
     // The same content does not enter twice: the hash is the identity.
     // Re-attaching the same file only revives the weight — the visitor does not
     // lose the record they already had.
@@ -1436,7 +1477,8 @@ bool RegistroAnexos::adicionar(const ResultadoAnexo& anexo, int turno) {
             // The recogniser runs IN THIS PROCESS, over libmtmd — no subprocess,
             // no Python, and the per-token probability survives as the
             // document's confidence (see ocr.hpp for why that number matters).
-            const std::string ocr = texto_por_ocr(anexo.caminho, anexo.media_type);
+            const std::string ocr = texto_por_ocr(anexo.caminho, anexo.media_type,
+                                                  pagina_de, pagina_ate);
             if (!ocr.empty()) {
                 registro.texto_extraido = utf8_validado(ocr);
                 registro.extracao = "ocr";

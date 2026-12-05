@@ -186,6 +186,15 @@ struct ResultadoOcrNativo {
     int linhas = 0;
     int caracteres = 0;
     double latencia_ms = 0.0;
+    //: Quantas execuções de reconhecedor o laço fez, no total.
+    //:
+    //: O laço roda UM por linha e só cai no caminho de quatro quando a
+    //: confiança fica abaixo de `kConfiancaMinima` (0,99). MEDIDO 2026-12-02:
+    //: uma página real leva ~29 s, e este número é o que separa "a página tem
+    //: muitas linhas" de "o fallback está disparando em todas".
+    int reconhecedores = 0;
+    //: Quantas linhas caíram no caminho caro dos quatro reconhecedores.
+    int linhas_fallback = 0;
 };
 
 // Reconhece o texto de uma página em RGB (3 bytes por pixel).

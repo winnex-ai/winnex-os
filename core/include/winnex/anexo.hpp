@@ -19,6 +19,22 @@ struct AnexoPedido {
     std::string nome;         // from the client, NOT trusted — sanitised
     std::string bytes;        // the content, exactly as it arrived
     std::string base_anexos;  // receiving directory (outside the project)
+
+    //: 1-based page range to recognise, for a PDF read by OCR.
+    //:
+    //: Zero means the whole document, which is what every caller wanted until
+    //: 2026-12-04. The range exists because a scanned page costs ~20 s of
+    //: vision prefill: an 8-page CNIS took 165 s, and the PHP that asks for it
+    //: has a 180 s request limit. A larger document does not fit in any single
+    //: request, so the caller reads it in slices — and the caller is the only
+    //: one that knows how much time it has.
+    //:
+    //: It travels on the REQUEST and not on the result because it changes what
+    //: work is done, not what was learned: the same bytes asked twice with
+    //: different ranges are two different extractions, and the cache must not
+    //: confuse them.
+    int pagina_de = 0;
+    int pagina_ate = 0;
 };
 
 // What the reception determined. `ok == false` means the file was NOT written

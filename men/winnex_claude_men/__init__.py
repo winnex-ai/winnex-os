@@ -4,6 +4,39 @@ import os as _os
 
 __version__ = "0.1.0"
 
+# --- A REGRA DO §56, INSTALADA ANTES DE QUALQUER IMPORTAÇÃO ----------------
+#
+# Este pacote mora DENTRO da árvore e é importado pelo `winnex-men-observer`.
+# O TREE §56 diz: "a stack não usa CUDA em lugar nenhum". O §68 achou três
+# violações vivas depois de a regra estar escrita, e o §189 achou a quarta:
+# o caminho `sentence_transformers -> torch -> torch.cuda` do `embedder.py`,
+# alcançável sempre que `WNNEX_MEN_EMBED_URL` não estava definida.
+#
+# O guarda `gateway/sem_cuda.py` existia desde 2026-11-27, mas `gateway/` não
+# está no `sys.path` deste pacote — então ele protegia os processos do gateway
+# e deixava este de fora. Uma regra que vale para alguns processos não é uma
+# regra; é um hábito.
+#
+# Aqui ele é instalado na PRIMEIRA linha, no mesmo lugar e pelo mesmo motivo
+# que o teto de threads do BLAS logo abaixo: `__init__` é o único ponto que
+# todo entry point (CLI, servidor MCP, daemon, testes) importa antes de tudo.
+# Se o guarda falhar ao instalar, o processo segue — perder a proteção não
+# pode impedir a memória de funcionar —, mas o motivo vai para stderr.
+try:  # noqa: SIM105 - o try existe para nunca quebrar o import do pacote
+    import sys as _sys
+    from pathlib import Path as _Path
+
+    _raiz = _Path(__file__).resolve().parent.parent.parent
+    if str(_raiz / "gateway") not in _sys.path:
+        _sys.path.insert(0, str(_raiz / "gateway"))
+    import sem_cuda as _sem_cuda  # noqa: F401  (o import é o efeito)
+except Exception as _exc:  # noqa: BLE001 - degradar é melhor que não subir
+    _sys.stderr.write(
+        f"[winnex-men] AVISO: o guarda sem_cuda nao foi instalado ({_exc}). "
+        "A stack nao usa CUDA (TREE §56); este processo nao esta protegido "
+        "por gate.\n"
+    )
+
 # --- Cap the BLAS thread pool before numpy is imported anywhere. -----------
 #
 # Measured 2026-11-10, and it took a while to find because every component

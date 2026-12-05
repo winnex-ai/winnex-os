@@ -87,16 +87,27 @@ def main() -> int:
         (d / "historico.jsonl").write_text('{"q":"oi","a":"ola","ts":1}\n')
         (d / "anexos.jsonl").write_text('{"nome":"x.txt"}\n')
         (d / "metodo.txt").write_text("madhava")
+        # ── `conversa.txt`, A PONTE ABA↔SESSÃO (§193) ───────────────────
+        #
+        # MEDIDO 2026-12-02: o teste cobria TRÊS arquivos, e a sessão ganhou
+        # um quarto quando a rota `/demo/<uuid>` passou a gravar o id de
+        # cliente aqui. A exclusão não o apagava — e o teste só descobriu
+        # porque o diretório tinha de ficar vazio.
+        #
+        # Ele entra na montagem para que a lista de apagáveis seja cobrada
+        # INTEIRA: um arquivo novo na sessão que não entre em
+        # `_APAGAVEIS_DA_CONVERSA` faz este caso falhar pelo nome.
+        (d / "conversa.txt").write_text(conversa)
         antes = sorted(x.name for x in d.iterdir())
-        anotar(len(antes) == 3, "a conversa de teste existe com 3 arquivos",
+        anotar(len(antes) == 4, "a conversa de teste existe com 4 arquivos",
                str(antes))
 
         r = c.delete(base + "/demo/conversa", params={"conversa": conversa})
         anotar(r.status_code == 200, "a exclusão responde 200", f"{r.status_code}")
         corpo = r.json() if r.status_code == 200 else {}
         anotar(sorted(corpo.get("apagados") or []) ==
-               ["anexos.jsonl", "historico.jsonl", "metodo.txt"],
-               "os três arquivos foram apagados", str(corpo.get("apagados")))
+               ["anexos.jsonl", "conversa.txt", "historico.jsonl", "metodo.txt"],
+               "os quatro arquivos foram apagados", str(corpo.get("apagados")))
         restantes = sorted(x.name for x in d.iterdir())
         anotar(restantes == [], "o diretório da conversa ficou vazio", str(restantes))
 

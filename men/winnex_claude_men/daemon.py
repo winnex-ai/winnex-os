@@ -233,37 +233,64 @@ def watch(
     """
     running = True
 
+    # ── O HANDLER PRECISA ACORDAR O `join`, NÃO SÓ MARCAR UM FLAG ─────────
+    #
+    # MEDIDO 2026-12-02: `systemctl --user restart winnex-men-observer`
+    # terminava sempre em `status=9/KILL` / "Failed with result 'timeout'".
+    #
+    # A causa não era o prazo: `signal.signal()` só roda no thread PRINCIPAL,
+    # e o principal estava dentro de um `join(TETO_S)` com `TETO_S = 900`.
+    # O handler era postergado até o `join` voltar — quinze minutos depois.
+    # Um `running = False` que só é escrito depois do trabalho terminar não
+    # para nada; ele registra que já parou.
+    #
+    # Agora o handler levanta `PararAgora` no ponto onde o Python o executa
+    # (as fatias de `join`/`sleep` devolvem o controle ao interpretador), e o
+    # laço sai sem completar o resumo em curso. O `release_cuda()` do `finally`
+    # devolve a placa — que é o que o `TimeoutStopSec` estava esperando.
+    class _Parar(Exception):
+        pass
+
     def stop(*_):
         nonlocal running
         running = False
+        raise _Parar
 
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
 
     if verbose:
         print(f"observer: watching every {interval}s — Ctrl-C to stop")
-    while running:
-        try:
-            if not wait_for_gpu(verbose=verbose):
+    try:
+        while running:
+            try:
+                if not wait_for_gpu(verbose=verbose):
+                    if verbose:
+                        print("observer: GPU stayed busy; idling until the next poll")
+                    release_cuda()
+                else:
+                    result = run_once(None, verbose=verbose)
+                    if verbose and result["new_sessions"]:
+                        print(
+                            f"observer: {result['observations']}/{result['new_sessions']} "
+                            f"summarised at {result.get('last_run')}"
+                        )
+                    if on_run:
+                        on_run(result)
+            except _Parar:
+                raise
+            except Exception as exc:  # noqa: BLE001 - a daemon must survive its own errors
                 if verbose:
-                    print("observer: GPU stayed busy; idling until the next poll")
+                    print(f"observer: run failed ({type(exc).__name__}: {exc})")
                 release_cuda()
-            else:
-                result = run_once(None, verbose=verbose)
-                if verbose and result["new_sessions"]:
-                    print(
-                        f"observer: {result['observations']}/{result['new_sessions']} "
-                        f"summarised at {result.get('last_run')}"
-                    )
-                if on_run:
-                    on_run(result)
-        except Exception as exc:  # noqa: BLE001 - a daemon must survive its own errors
-            if verbose:
-                print(f"observer: run failed ({type(exc).__name__}: {exc})")
-            release_cuda()
-        for _ in range(interval):
-            if not running:
-                break
-            time.sleep(1)
+            for _ in range(interval):
+                if not running:
+                    break
+                time.sleep(1)
+    except _Parar:
+        if verbose:
+            print("observer: parado por sinal; devolvendo a GPU")
+    finally:
+        release_cuda()
     if verbose:
         print("observer: stopped")

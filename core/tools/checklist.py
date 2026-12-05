@@ -258,7 +258,33 @@ def engine_responsive():
     try:
         req = urllib.request.Request(
             f"{GATEWAY}/demo/ask",
-            data=json.dumps({"q": "responda apenas: ok"}).encode(),
+            # ── O PROBE NÃO PODE SER UMA PERGUNTA QUE O MODELO RECUSA ────
+            #
+            # MEDIDO 2026-12-02, e a verificação passou meses acusando "ZERO
+            # caracteres" sem que o produto estivesse quebrado:
+            #
+            #   "responda apenas: ok"    ->  0 tokens, content ""   (EOS imediato)
+            #   "apenas: ok"             ->  1 token,  "Ok"
+            #   "apenas: sim"            ->  0 tokens
+            #   "diga apenas: ok"        ->  0 tokens
+            #   "quanto e 2 mais 2?"     ->  responde normalmente
+            #   "qual a capital do Brasil?" ->  responde normalmente
+            #
+            # O padrão é do MODELO, não do produto: o Qwen3-4B emite EOS na
+            # primeira posição para o par "<verbo> apenas: <palavra curta>".
+            # Reproduzido no `/v1/chat/completions` do sg-core, sem gateway e
+            # sem turno, e com e sem prompt de sistema.
+            #
+            # A consequência era a pior possível para um instrumento: uma
+            # verificação OBRIGATÓRIA que falha por causa da pergunta que ela
+            # escolheu. Quem olhasse o checklist via "o motor não responde", e
+            # o motor estava bem — pelo mesmo prompt, o agente respondia
+            # "2 mais 2" e listava o corpus normalmente.
+            #
+            # É a §185.5 outra vez: **um override do instrumento não é uma
+            # medida do sistema.** A pergunta tem de ser uma que qualquer
+            # modelo responda, para que o zero signifique "quebrou".
+            data=json.dumps({"q": "responda com uma palavra: qual e a capital do Brasil?"}).encode(),
             headers={"content-type": "application/json"})
         with opener.open(req, timeout=180) as response:
             for line in response:
@@ -1268,6 +1294,72 @@ def stack_sem_cuda():
                 "o build_store nao usa o EmbedderNativo (device: "
                 + (saida.split("DEVICE ")[1].split()[0]
                    if "DEVICE " in saida else "desconhecido") + ")")
+
+    # ── 4b. O `pop` DA URL NÃO FECHA O CAMINHO — E O GATE NÃO VIA (§189) ──
+    #
+    # MEDIDO 2026-12-02, e é o defeito DESTA verificação, não do código que
+    # ela mede: removi o `setdefault` da URL do `memory.py` e o gate
+    # continuou VERDE. A causa:
+    #
+    #   o subprocesso acima faz `os.environ.pop('WNNEX_MEN_EMBED_URL')` e
+    #   DEPOIS `import winnex_men_nano.memory as m` — e o próprio
+    #   `memory.py` repõe a variável com `setdefault` na linha 61.
+    #
+    # Ou seja: o teste remove a URL para medir "e se ela faltar?", e o
+    # primeiro efeito do import que ele faz é recolocá-la. Ele mede o
+    # AMBIENTE que ele mesmo restaurou, não o caminho do código.
+    #
+    # A pergunta certa é sobre o PACOTE, no processo em que ele é importado
+    # sem o `memory.py` por perto — porque é assim que o `winnex-men-observer`
+    # o vê quando alguém o sobe por outro caminho. Sem a URL:
+    #
+    #   antes de 2026-12-02  ->  sentence_transformers  ->  torch  ->  cuda
+    #   agora                ->  RuntimeError dizendo o que configurar
+    #
+    # E `import torch` tem de ser recusado pelo guarda, não só não exercido:
+    # o caminho do torch não pode estar disponível nem para quem chamar
+    # `import torch` direto.
+    if os.access(venv, os.X_OK):
+        teste = (
+            "import os,sys;"
+            "os.environ.pop('WNNEX_MEN_EMBED_URL',None);"
+            "os.environ.pop('WINNEX_EMBED_URL',None);"
+            "os.environ.pop('WINNEX_PERMITIR_CUDA',None);"
+            # O pacote primeiro: `__init__` instala o guarda.
+            "import winnex_claude_men;"
+            "\ntry:\n"
+            "    import torch\n"
+            "    print('GUARDA falhou: torch importou')\n"
+            "except ImportError:\n"
+            "    print('GUARDA ok')\n"
+            # E o CAMINHO, sem a URL: tem de recusar, não cair no torch.
+            "from winnex_claude_men.embedder import Embedder\n"
+            "\ntry:\n"
+            "    Embedder()\n"
+            "    print('CAMINHO aberto: Embedder subiu sem a URL')\n"
+            "except RuntimeError as exc:\n"
+            "    print('CAMINHO fechado' if 'WNNEX_MEN_EMBED_URL' in str(exc)\n"
+            "          else 'CAMINHO outro erro: '+str(exc)[:60])\n"
+            "\nprint('TORCH','torch' in sys.modules)"
+        )
+        r = subprocess.run([venv, "-c", teste], capture_output=True,
+                           text=True, timeout=180,
+                           env={k: v for k, v in os.environ.items()
+                                if k not in ("WNNEX_MEN_EMBED_URL",
+                                             "WINNEX_EMBED_URL",
+                                             "WINNEX_PERMITIR_CUDA")})
+        saida4b = (r.stdout or "") + (r.stderr or "")
+        if "GUARDA ok" not in saida4b:
+            violacoes.append(
+                "o pacote winnex_claude_men nao instala o guarda sem_cuda — "
+                "`import torch` passa num processo da arvore")
+        if "CAMINHO fechado" not in saida4b:
+            violacoes.append(
+                "o Embedder do pacote nao recusa sem WNNEX_MEN_EMBED_URL; "
+                "o caminho torch->cuda continua alcancavel (TREE §56)")
+        if "TORCH True" in saida4b:
+            violacoes.append(
+                "o pacote carregou torch sem a URL — o caminho foi exercitado")
 
     # ── 5. O MOTOR É EFÊMERO, E A VARREDURA DE SERVIÇOS NÃO O VÊ ───────
     #

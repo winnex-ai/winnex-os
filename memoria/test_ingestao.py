@@ -36,6 +36,22 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+# ── O ENCODER É O DO MOTOR, E A SUÍTE NÃO PODE DEPENDER DO TORCH (§56) ───
+#
+# MEDIDO 2026-12-02: o `Embedder` passou a RECUSAR subir sem
+# `WNNEX_MEN_EMBED_URL`, porque o plano B que existia aqui carregava torch e
+# escolhia CUDA — as duas coisas que o TREE §56 proíbe nesta árvore.
+#
+# A recusa está certa; o que estava errado era esta suíte rodar sem a
+# variável. `men-nano/winnex_men_nano/memory.py` já define o MESMO padrão
+# antes de importar qualquer coisa, e é o que roda em produção. O teste usa o
+# mesmo valor, e não um dublê: assim ele exercita o caminho nativo de verdade,
+# em vez de fingir que o encoder existe.
+#
+# O `setdefault` respeita quem exportou outra URL (uma porta de teste, outro
+# host).
+os.environ.setdefault("WNNEX_MEN_EMBED_URL", "http://10.100.0.1:30001")
+
 import ingestao  # noqa: E402
 import registro  # noqa: E402
 

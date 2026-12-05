@@ -61,6 +61,23 @@ std::string diretorio_da_sessao();
 // `<sessão>/anexos.jsonl`, e é lá que o gateway grava e lê.
 std::string registro_de_anexos_da_sessao();
 
+// O texto com os bytes inválidos removidos, como sequência UTF-8.
+//
+// ── POR QUE ELA EXPORTA, E NÃO FICA SÓ NO `anexos.cpp` ────────────────────
+//
+// A rota `--extrair-texto-json` devolve o texto dentro de um JSON, e
+// `nlohmann::json` ABORTA o processo num byte inválido (`type_error.316`) a
+// menos que o `dump` receba `error_handler_t::replace`. Isso resolve o dump e
+// não resolve o texto: o consumidor recebe U+FFFD no lugar do byte e não
+// distingue "o documento tinha um caractere estranho" de "a extração perdeu
+// alguma coisa". Limpar na entrada é a primeira defesa, e é a que dá ao
+// chamador um texto cujo comprimento significa algo.
+//
+// É um envoltório fino: a implementação continua no anônimo do `anexos.cpp`,
+// que é onde nasceu e onde tem o comentário que a explica. Duas cópias da
+// mesma regra divergem no primeiro caso que uma trata e a outra não.
+std::string utf8_validado_publico(const std::string& entrada);
+
 // Executa a rota pedida, se alguma. Devolve -1 quando nenhuma se aplica (o caso
 // comum: uma tarefa normal), ou o código de saída quando rodou.
 //

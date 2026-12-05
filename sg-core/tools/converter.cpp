@@ -41,8 +41,14 @@
 #include <functional>
 #include <memory>
 #include <map>
+#include <stdexcept>
 #include <string>
 #include <vector>
+
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 using namespace winnex_nano;
 
@@ -84,7 +90,26 @@ public:
 
 class FonteSafetensors : public Fonte {
 public:
-    explicit FonteSafetensors(const std::string& p) : st_(p) {}
+    // ── `view()` E NÃO O CONSTRUTOR (§197) ─────────────────────────────
+    //
+    // MEDIDO 2026-12-02, convertendo o WebWorld-14B (29,5 GB num arquivo só):
+    //
+    //   oom-kill: task=sg_converter total-vm:28.8GB anon-rss:24.2GB
+    //
+    // O construtor `Safetensors(path)` COPIA o payload inteiro para `owned_`.
+    // Para o 4B (8 GB) isso passava; para 29,5 GB o processo morre antes do
+    // primeiro tensor ser convertido. O `view()` empresta o ponteiro — as
+    // páginas entram no page cache e podem ser descartadas, então o RSS não
+    // cresce com o tamanho do modelo.
+    //
+    // O mapa é membro e vive tanto quanto o `st_`: `view()` não é dono da
+    // memória, e um mapa que fechasse antes do último `valores()` deixaria o
+    // `Safetensors` apontando para endereço desmapeado.
+    explicit FonteSafetensors(const std::string& p) : mapa_(p) {
+        uint64_t off = 0;
+        const std::string header = Safetensors::read_header(p, &off);
+        st_ = Safetensors::view(mapa_.base() + off, mapa_.tamanho() - off, header);
+    }
     size_t count() const override { return st_.count(); }
     std::vector<std::string> nomes() const override {
         std::vector<std::string> v;
@@ -100,7 +125,35 @@ public:
     }
 
 private:
-    Safetensors st_;
+    // Mapa lido: espelha o de `juntar_shards.cpp`. Não há um tipo comum
+    // porque são ferramentas separadas e o mapa tem 20 linhas — criar um
+    // header para ele seria mais código do que o que ele substitui.
+    struct MapaArquivo {
+        explicit MapaArquivo(const std::string& caminho) {
+            fd_ = ::open(caminho.c_str(), O_RDONLY);
+            if (fd_ < 0) throw std::runtime_error("nao abriu " + caminho);
+            struct stat st {};
+            if (::fstat(fd_, &st) != 0) { ::close(fd_); throw std::runtime_error("fstat"); }
+            tam_ = static_cast<std::size_t>(st.st_size);
+            void* p = ::mmap(nullptr, tam_, PROT_READ, MAP_PRIVATE, fd_, 0);
+            if (p == MAP_FAILED) { ::close(fd_); throw std::runtime_error("mmap"); }
+            base_ = static_cast<const uint8_t*>(p);
+        }
+        ~MapaArquivo() {
+            if (base_ != nullptr) ::munmap(const_cast<uint8_t*>(base_), tam_);
+            if (fd_ >= 0) ::close(fd_);
+        }
+        MapaArquivo(const MapaArquivo&) = delete;
+        MapaArquivo& operator=(const MapaArquivo&) = delete;
+        const uint8_t* base() const { return base_; }
+        std::size_t tamanho() const { return tam_; }
+        int fd_ = -1;
+        const uint8_t* base_ = nullptr;
+        std::size_t tam_ = 0;
+    };
+
+    MapaArquivo mapa_;
+    Safetensors st_ = Safetensors();
 };
 
 class FonteGguf : public Fonte {

@@ -142,6 +142,29 @@ bool Ocr::carregar(const ConfigOcr& config) {
         return false;
     }
 
+    // ── O LLAMA.CPP ESCREVE EM STDOUT, E ISSO CORROMPE TODA ROTA DE JSON ──
+    //
+    // MEDIDO 2026-12-04, no primeiro dia em que a extração virou rota de
+    // gateway: `--extrair-texto-json` devolveu 3,4 KB de `llama_model_loader:
+    // loaded meta data with 38 key-value pairs…` ANTES do JSON, e o consumidor
+    // recebeu "resposta inválida". O JSON estava certo; o canal é que estava
+    // compartilhado.
+    //
+    // O motor já tem rotas que escrevem JSON em stdout (`--listar-anexos`,
+    // `--resumo-anexos`, `--extrair-texto-json`), e nenhuma delas podia ser
+    // usada com OCR ligado — um defeito que só aparece quando as duas coisas
+    // se encontram, que é a razão de ele ter sobrevivido à compilação do OCR.
+    //
+    // A correção é no lugar certo: quem liga a biblioteca cala a biblioteca.
+    // Silenciar só durante `carregar()` não bastaria, porque a geração também
+    // loga por token. O callback descarta tudo que for INFO; erro e aviso
+    // continuam indo para stderr, onde não quebram contrato nenhum.
+    llama_log_set([](ggml_log_level nivel, const char* texto, void*) {
+        if (nivel == GGML_LOG_LEVEL_ERROR || nivel == GGML_LOG_LEVEL_WARN) {
+            std::fputs(texto != nullptr ? texto : "", stderr);
+        }
+    }, nullptr);
+
     llama_backend_init();
 
     auto params_modelo = llama_model_default_params();
