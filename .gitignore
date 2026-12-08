@@ -76,13 +76,19 @@ config.json
 # (site/advogado/documentacao.php) — removê-los quebra a página de
 # documentação do produto. Eles continuam versionados.
 analises/
+*.html
+!**/publico/*.html
 core/docs/mds/
 core/analises/
+*.html
+!**/publico/*.html
 gateway/*.md
 men/*.md
 men-nano/*.md
 TREE.md
 nosso-direito-previdenciario/analises/
+*.html
+!**/publico/*.html
 ESTAGIOS.md
 MATEMATICA.md
 
