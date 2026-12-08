@@ -1,57 +1,56 @@
 # winnex-men-nano
 
-Memória isolada e inferência nativa da Winnex. **Independente do Claude.**
+Isolated memory and native inference from Winnex. **Independent of Claude.**
 
-Este pacote nasceu do `winnex-claude-men`: reaproveita a *ideia* (Store +
-madhava + embedder), mas não o código acoplado. Ele não importa `mcp`, não lê
-transcrições de sessão e não toca em `~/.winnex-men`.
+This package grew out of `winnex-claude-men`: it reuses the *idea* (Store +
+madhava + embedder) but not the coupled code. It does not import `mcp`, does not
+read session transcripts, and does not touch `~/.winnex-men`.
 
-## As duas únicas fontes
+## The only two sources
 
-| base | conteúdo | origem |
+| base | content | origin |
 |---|---|---|
-| `docs` | documentação pública | `winnex-mail/docs/` (fonte do docs.winnex.ai) |
-| `geral` | conhecimento factual (geografia, história, ciência) | Wikipedia PT-BR |
+| `docs` | public documentation | `winnex-mail/docs/` (source of docs.winnex.ai) |
+| `geral` | factual knowledge (geography, history, science) | Wikipedia PT-BR |
 
-**Não há terceira fonte e não há fallback.** Se a busca não devolver nada acima
-do piso de similaridade, a resposta é "não tenho essa informação" — o modelo não
-é chamado.
+**There is no third source and no fallback.** If the search returns nothing above
+the similarity floor, the answer is "I do not have that information" — the model is
+not called.
 
-Isso é uma decisão de projeto, não uma limitação: um 0.5B respondendo de memória
-própria alucina (*"a capital da França é da região de São Paulo"*, medido em
-2026-11-11). O contexto recuperado é o que sustenta a qualidade.
+This is a design decision, not a limitation: a 0.5B answering from its own memory
+hallucinates (*"the capital of France is in the São Paulo region"*, measured
+2026-11-11). Retrieved context is what sustains quality.
 
-## Instalação
+## Installation
 
 ```bash
-pip install -e .            # núcleo
-pip install -e ".[datasets]"  # + ingest do MMLU (pandas, pyarrow)
+pip install -e .              # core
+pip install -e ".[datasets]"  # + MMLU ingest (pandas, pyarrow)
 ```
 
-Requer `winnex-madhava`, `winnex-nano` e o `winnex-claude-men` **apenas** pelo
-embedder (`Qwen3-Embedding-0.6B`) — o mesmo modelo, para que os índices sejam
-comparáveis.
+Requires `winnex-madhava`, `winnex-nano` and `winnex-claude-men` **only** for the
+embedder (`Qwen3-Embedding-0.6B`) — the same model, so the indexes are comparable.
 
-## Construir as bases
+## Building the bases
 
 ```bash
 # docs.winnex.ai
 python -m winnex_men_nano.cli build --base docs \
     --root ~/winnex-mail/docs --device cuda
 
-# conhecimento factual (Wikipedia PT-BR)
+# factual knowledge (Wikipedia PT-BR)
 python -m winnex_men_nano.cli build --base geral \
-    --wiki /caminho/0000.parquet --limit 5000 --device cuda
+    --wiki /path/to/0000.parquet --limit 5000 --device cuda
 ```
 
-## Consultar
+## Querying
 
 ```bash
 python -m winnex_men_nano.cli search --base docs \
-    --query "o que é o madhava" -k 3
+    --query "what is madhava" -k 3
 ```
 
-## Servir
+## Serving
 
 ```bash
 export WINNEX_GATEWAY_TOKEN=$(cat ~/winnex-ai-gateway/gateway-secret.conf)
@@ -59,27 +58,27 @@ export WINNEX_NANO_MODEL=~/.cache/huggingface/hub/models--Qwen--Qwen2.5-0.5B-Ins
 python -m winnex_men_nano.server --port 8084
 ```
 
-O servidor escuta em `127.0.0.1` e espera o Tailscale Funnel na frente.
+The server listens on `127.0.0.1` and expects a reverse proxy in front of it.
 
-## Decisões medidas (2026-11-11)
+## Measured decisions (2026-11-11)
 
-| Decisão | Evidência |
+| Decision | Evidence |
 |---|---|
-| `audit_exhaustive=True` no índice | Com o caminho rápido, dim=1024/n=1000 devolvia `[0,441,943]` em vez de `[0,287,481]` (força bruta). Com exaustivo, exato. |
-| `min_score = 0.34` | Consulta PT-BR sobre doc em inglês pontua ~0,386; inglês ~0,467; ruído ≤0,30. |
-| `k` do engine fixo | `search(k=3)` devolvia 6 itens porque o engine cortava pelo próprio k. |
-| 0.5B em vez de 1.5B | 81,9 tok/s vs 42,8 tok/s em OpenCL. O RAG compensa a capacidade menor. |
-| Sem fallback | O 0.5B sem contexto alucina; com contexto acerta. |
+| `audit_exhaustive=True` in the index | With the fast path, dim=1024/n=1000 returned `[0,441,943]` instead of `[0,287,481]` (brute force). With exhaustive, exact. |
+| `min_score = 0.34` | A PT-BR query against an English document scores ~0.386; English ~0.467; noise ≤0.30. |
+| engine `k` fixed | `search(k=3)` returned 6 items because the engine cut by its own k. |
+| 0.5B instead of 1.5B | 81.9 tok/s vs 42.8 tok/s on OpenCL. RAG compensates for the smaller capacity. |
+| No fallback | The 0.5B hallucinates without context; with context it is correct. |
 
-## Gargalos conhecidos
+## Known bottlenecks
 
-- **Embedder em GPU: 88 docs/s** (medido: 89.859 trechos em 1017 s). Em CPU
-  cai para 6,4 docs/s — sempre use `--device cuda` para indexar.
-- **O build do madhava não é gargalo**: 1,54 s para 89.859 vetores de dim 1024.
-- **Cross-lingual derruba o score**: doc em inglês + pergunta em PT-BR dá ~0,386
-  contra ~0,467 em inglês. Por isso a base factual é em português — com ela os
-  scores sobem para 0,69–0,81.
-- **Checkpoints sharded** (`model.safetensors.index.json`) não são suportados
-  pelo `winnex-nano` — só arquivo único `model.safetensors`.
-- A NVIDIA não responde `CL_DEVICE_GLOBAL_MEM_FREE_MEMORY` (retorna 0); o nano
-  contorna usando a memória total.
+- **Embedder on GPU: 88 docs/s** (measured: 89 859 chunks in 1017 s). On CPU it
+  drops to 6.4 docs/s — always use `--device cuda` for indexing.
+- **The madhava build is not a bottleneck**: 1.54 s for 89 859 vectors of dim 1024.
+- **Cross-lingual lowers the score**: English document + PT-BR question gives ~0.386
+  against ~0.467 in English. That is why the factual base is in Portuguese — with
+  it, scores rise to 0.69–0.81.
+- **Sharded checkpoints** (`model.safetensors.index.json`) are not supported by
+  `winnex-nano` — single-file `model.safetensors` only.
+- NVIDIA does not answer `CL_DEVICE_GLOBAL_MEM_FREE_MEMORY` (returns 0); nano works
+  around it by using the total memory.

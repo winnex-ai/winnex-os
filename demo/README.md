@@ -1,170 +1,168 @@
-# Demo público do Winnex AI — operação
+# Winnex AI public demo — operations
 
-## No ar
+## Live
 
-| URL | O que é |
+| URL | What it is |
 |---|---|
-| `https://demo.winnex.ai/` | o chatbot — **só entra quem tem conta** |
-| `https://api.winnex.ai/auth.php` | contas e sessões: `signup`, `login`, `logout`, `whoami` |
-| `https://api.winnex.ai/ask.php` | a API: `POST {"q","history"}` → `{"id"}`; `GET ?id=` → resposta |
+| `https://demo.winnex.ai/` | the chatbot — **account required** |
+| `https://api.winnex.ai/auth.php` | accounts and sessions: `signup`, `login`, `logout`, `whoami` |
+| `https://api.winnex.ai/ask.php` | the API: `POST {"q","history"}` → `{"id"}`; `GET ?id=` → answer |
 
-Latência: **~1,5 s** quando o cache acerta, **~3 s** quando o motor precisa ler.
+Latency: **~1.5 s** on a cache hit, **~3 s** when the engine has to read.
 
-## Acesso: cadastro obrigatório
+## Access: registration required
 
-O visitante cria conta com e-mail e senha; recebe de volta um **token de
-sessão** e um **LED** (código público da conta, 8 hex, mostrado no cabeçalho).
+The visitor creates an account with e-mail and password; in return they get a
+**session token** and a **LED** (the account's public code, 8 hex digits, shown in
+the header).
 
-**Onde a decisão acontece:** na API, não no chatbot. O `ask.php` recusa
-qualquer pergunta sem `Authorization: Bearer <token>` válido. Isso importa
-porque a interface é só uma camada: se a checagem morasse em
-`demo.winnex.ai`, bastaria um `curl` na API para usar o serviço de graça.
+**Where the decision happens:** in the API, not the chatbot. `ask.php` refuses any
+question without a valid `Authorization: Bearer <token>`. This matters because the
+interface is only a layer: if the check lived in `demo.winnex.ai`, a single `curl`
+against the API would use the service for free.
 
-| Dado | Como é guardado |
+| Data | How it is stored |
 |---|---|
-| senha | `password_hash()` (bcrypt, sal por conta) — nunca o texto |
-| token | **sha256** em disco; o valor em claro só existe na resposta do login e no navegador |
-| LED | em claro (é público, identifica a conta no suporte; não autentica nada) |
+| password | `password_hash()` (bcrypt, per-account salt) — never the text |
+| token | **sha256** on disk; the clear value exists only in the login response and in the browser |
+| LED | in clear (it is public, identifies the account in support; it authenticates nothing) |
 
-Validade do token: 30 dias. Máximo 5 sessões por conta (a mais antiga cai).
-Logout apaga o token do disco.
+Token lifetime: 30 days. Maximum 5 sessions per account (the oldest is dropped).
+Logout deletes the token from disk.
 
-**Confirmação de e-mail: obrigatória.** O visitante recebe um link e o chat
-responde **403** até clicar. O token do link é de uso único, vale 24 h e é
-gravado como sha256 — o valor em claro só existe no e-mail.
+**E-mail confirmation: mandatory.** The visitor receives a link and the chat answers
+**403** until they click it. The link token is single-use, valid for 24 h, and is
+stored as sha256 — the clear value exists only in the e-mail.
 
-### Envio de e-mail (funcionando desde 2026-11-15)
+### Sending e-mail (working since 2026-11-15)
 
-| Item | Valor |
+| Item | Value |
 |---|---|
-| Remetente | `nao-responda@winnex.ai` (criada via API do cPanel, cota 250 MB) |
-| SMTP | `mail.<domínio>:465`, **TLS implícito**, AUTH PLAIN/LOGIN |
-| Config | `~/.config/winnex-demo/mail.config.php` (0600) e `/mail.config.php` no servidor (403) |
+| Sender | `nao-responda@winnex.ai` (created via the cPanel API, 250 MB quota) |
+| SMTP | `mail.<domain>:465`, **implicit TLS**, AUTH PLAIN/LOGIN |
+| Config | `~/.config/winnex-demo/mail.config.php` (0600) and `/mail.config.php` on the server (403) |
 
-**Duas armadilhas medidas, e a segunda custou tempo:**
+**Two measured pitfalls, and the second cost time:**
 
-1. **`mail()` do PHP devolve `true` sem entregar** nesta hospedagem. Por isso
-   ele não é usado como alternativa: sem SMTP, o envio falha de propósito e a
-   tela mostra o link.
-2. **STARTTLS na 587 falha do PHP** com "handshake TLS falhou", mesmo com
-   `verify_peer=false`. A causa: o PHP não consome a resposta **multiline** do
-   `EHLO` antes de mandar `STARTTLS`, e o Exim responde em várias linhas. O
-   **TLS implícito da 465** funciona e é o que está em uso.
+1. **PHP's `mail()` returns `true` without delivering** on this host. It is
+   therefore not used as an alternative: without SMTP the send fails on purpose and
+   the screen shows the link.
+2. **STARTTLS on 587 fails from PHP** with "TLS handshake failed", even with
+   `verify_peer=false`. The cause: PHP does not consume the **multiline** `EHLO`
+   response before sending `STARTTLS`, and Exim answers on several lines. The
+   **implicit TLS of 465** works and is what is in use.
 
-> `pay@winnex.ai` é um **alias** que encaminha para uma caixa externa
-> (confirmado por `Email/trace_delivery`). Um e-mail enviado para lá não fica
-> no servidor de origem. O destino é configuração de DNS do domínio, não um
-> fato deste repositório.
+> `pay@winnex.ai` is an **alias** forwarding to an external mailbox (confirmed by
+> `Email/trace_delivery`). A message sent there does not stay on the originating
+> server. The destination is DNS configuration for the domain, not a fact of this
+> repository.
 
-Qualquer e-mail sintaticamente válido cria conta (não há verificação de
-propriedade além do clique no link). O que limita abuso é a cota:
-**40 perguntas/dia por conta** e **300/dia** no total, mais 10 tentativas de
-login/cadastro por IP a cada 15 min — validação de formato não consome
-tentativa.
+Any syntactically valid e-mail creates an account (there is no ownership check
+beyond clicking the link). What limits abuse is the quota: **40 questions/day per
+account** and **300/day** in total, plus 10 login/signup attempts per IP every
+15 min — format validation does not consume an attempt.
 
-## Como funciona a resposta
+## How the answer is produced
 
-O motor não é alcançável de fora (as portas 80/443/8443 do IP público estão
-fechadas). A hospedagem também não entra em túnel. Quem tem saída é esta
-máquina — então a API grava, e o daemon daqui busca:
+The engine is not reachable from outside (ports 80/443/8443 on the public IP are
+closed). The host does not enter a tunnel either. This machine has outbound
+connectivity — so the API writes, and the daemon here fetches:
 
 ```
-navegador ──POST──► ask.php ──grava──► /data/pedidos.jsonl
+browser ──POST──► ask.php ──writes──► /data/pedidos.jsonl
   (+ token)                                     │
-                                  daemon busca por FTPS
-                                  roda winnex-code
+                                  daemon fetches over FTPS
+                                  runs winnex-code
                                                 │
-navegador ◄─GET──── ask.php?id= ◄──/data/respostas/<id>.json
-  (+ token)                          (só para a conta dona)
+browser ◄─GET──── ask.php?id= ◄──/data/respostas/<id>.json
+  (+ token)                          (only for the owning account)
 ```
 
-A resposta carrega o e-mail da conta que perguntou; o `ask.php` só entrega se
-a sessão for do mesmo e-mail. Ter o `id` não basta.
+The answer carries the e-mail of the account that asked; `ask.php` only delivers it
+if the session belongs to the same e-mail. Having the `id` is not enough.
 
-O `ask.php` também sabe falar pelo caminho direto (`WINNEX_TUNNEL`): hoje a
-URL é o gateway publicado pelo nginx do VPS sobre WireGuard
-(`https://<IP-DO-VPS>/`), sem serviço de terceiros. Falta o nginx do VPS
-rotear `/ask_sync` (ele só roteia `/health` e `/v1/`); até lá o caminho por
-FTPS é o que está em uso.
+`ask.php` can also use the direct path (`WINNEX_TUNNEL`): today the URL is the
+gateway published by the VPS's nginx over WireGuard (`https://<vps-ip>/`), with no
+third-party service. The VPS nginx still needs to route `/ask_sync` (it only routes
+`/health` and `/v1/`); until then the FTPS path is what is in use.
 
-## Operar
+## Operating
 
 ```bash
-# o daemon (sobe sozinho, reinicia sozinho)
+# the daemon (starts on its own, restarts on its own)
 systemctl --user status  winnex-demo.service
 systemctl --user restart winnex-demo.service
 journalctl --user -u winnex-demo.service -f
 
-# o gateway do motor (outro repositório: winnex-ai-gateway)
+# the engine gateway (another repository: winnex-ai-gateway)
 ./start-demo.sh --status
 ./start-demo.sh
-./start-demo.sh --public     # explica o caminho público (VPS + nginx, sem terceiros)
+./start-demo.sh --public     # explains the public path (VPS + nginx, no third parties)
 ```
 
-Credenciais: `~/.config/winnex-demo/env` (0600, fora de qualquer repo).
+Credentials: `~/.config/winnex-demo/env` (0600, outside any repo).
 
-## Duas contas FTP, e a diferença importa
+## Two FTP accounts, and the difference matters
 
-| Conta | Escreve em | Serve em |
+| Account | Writes to | Served at |
 |---|---|---|
-| `*-api` | docroot de `api.winnex.ai` | `https://api.winnex.ai/` |
-| `*-demo` | docroot de `demo.winnex.ai` | `https://demo.winnex.ai/` |
+| `*-api` | docroot of `api.winnex.ai` | `https://api.winnex.ai/` |
+| `*-demo` | docroot of `demo.winnex.ai` | `https://demo.winnex.ai/` |
 
-O daemon usa as duas: **lê** na da API e **publica nas duas**, porque a API
-procura o arquivo onde ela mesma escreve.
+The daemon uses both: it **reads** from the API account and **publishes to both**,
+because the API looks for the file where it writes it itself.
 
-> Medido: uma conta cujo `chroot` é um subdiretório (ex.: `/api/`) faz um
-> arquivo publicado em `/ask.php` aparecer em `/api/ask.php` e dar 404 na
-> raiz. A conta precisa cair no docroot.
+> Measured: an account whose `chroot` is a subdirectory (e.g. `/api/`) makes a file
+> published at `/ask.php` appear at `/api/ask.php` and return 404 at the root. The
+> account must land in the docroot.
 
-## Quatro armadilhas do servidor
+## Four server pitfalls
 
-1. **FTPS exige `PROT C`.** Com `PROT P` todo `list`/`STOR` morre em
-   `SSL: LENGTH_MISMATCH`. A senha continua cifrada (canal de controle).
-2. **`winnex.ai` substitui todo HTML novo** pelo shell da SPA React. Por isso
-   o chatbot mora em `demo.winnex.ai`, que não tem essa camada.
-3. **O webroot servia `/data/`.** Corrigido com `.htaccess` de negação por
-   padrão. Liberar um arquivo novo é editar a lista — `ask.php`, `auth.php`,
-   `index.html`, `favicon.ico`.
-4. **`Authorization` precisa estar no `Access-Control-Allow-Headers`**, senão o
-   preflight barra a chamada e o PHP nem roda.
+1. **FTPS requires `PROT C`.** With `PROT P` every `list`/`STOR` dies with
+   `SSL: LENGTH_MISMATCH`. The password is still encrypted (control channel).
+2. **`winnex.ai` replaces all new HTML** with the React SPA shell. That is why the
+   chatbot lives at `demo.winnex.ai`, which has no such layer.
+3. **The webroot served `/data/`.** Fixed with a deny-by-default `.htaccess`.
+   Allowing a new file means editing the list — `ask.php`, `auth.php`, `index.html`,
+   `favicon.ico`.
+4. **`Authorization` must be in `Access-Control-Allow-Headers`**, otherwise the
+   preflight blocks the call and PHP never runs.
 
-## Limites e retenção
+## Limits and retention
 
-| Onde | Teto | Sobrevive a restart |
+| Where | Ceiling | Survives restart |
 |---|---|---|
-| `ask.php` | 40/dia por conta + 300/dia global | sim (arquivo) |
-| `auth.php` | 10 tentativas/15 min por IP | sim (arquivo) |
-| `daemon.py` | 300 respostas/dia | sim (arquivo) |
-| gateway | 300/dia + 10/min por IP | sim (`~/.local/state/winnex-ai-gateway/quota.json`) |
-| cache do gateway | 10 min por pergunta | não (memória) — e está certo |
+| `ask.php` | 40/day per account + 300/day global | yes (file) |
+| `auth.php` | 10 attempts/15 min per IP | yes (file) |
+| `daemon.py` | 300 answers/day | yes (file) |
+| gateway | 300/day + 10/min per IP | yes (`~/.local/state/winnex-ai-gateway/quota.json`) |
+| gateway cache | 10 min per question | no (memory) — and that is correct |
 
-Retenção: respostas com mais de 24 h são apagadas pelo próprio `ask.php`.
+Retention: answers older than 24 h are deleted by `ask.php` itself.
 
-## Arquivos
+## Files
 
-| Arquivo | Papel |
+| File | Role |
 |---|---|
-| `site/api/auth.php` | contas, sessões, LED |
-| `site/api/ask.php` | a API, com sessão obrigatória |
-| `site/api/mailer.php` | envio de e-mail (SMTP, sem PHPMailer) |
-| `site/root/.htaccess` | negação por padrão no webroot da API |
-| `site/daemon.py` | busca pedidos por FTPS, roda o motor, publica nos dois hosts |
-| `workspace/` | o corpus público (4 arquivos) |
-| `workspace/winnex_foundation.json` | instruções e política do corpus |
+| `site/api/auth.php` | accounts, sessions, LED |
+| `site/api/ask.php` | the API, session required |
+| `site/api/mailer.php` | e-mail sending (SMTP, no PHPMailer) |
+| `site/root/.htaccess` | deny-by-default in the API webroot |
+| `site/daemon.py` | fetches requests over FTPS, runs the engine, publishes to both hosts |
+| `workspace/` | the public corpus (4 files) |
+| `workspace/winnex_foundation.json` | instructions and corpus policy |
 
-**Dependências externas, que não estão neste repositório:**
+**External dependencies, which are not in this repository:**
 
-- **o motor** — `winnex-code-cpp`, o binário que lê o corpus e responde;
-- **o gateway** — `winnex-ai-gateway`, que serve o motor por HTTP na tailnet;
-- **o chatbot** — a página em `demo.winnex.ai` (HTML/JS de arquivo único).
+- **the engine** — `winnex-code-cpp`, the binary that reads the corpus and answers;
+- **the gateway** — `winnex-ai-gateway`, which serves the engine over HTTP;
+- **the chatbot** — the page at `demo.winnex.ai` (single-file HTML/JS).
 
-Este repositório é a ponte entre eles: os endpoints PHP, o daemon que fecha o
-laço e o corpus.
+This repository is the bridge between them: the PHP endpoints, the daemon that
+closes the loop, and the corpus.
 
-## Análise de arquitetura
+## Architecture notes
 
-O porquê de cada decisão — com os números medidos — está nos documentos do
-workspace de origem (`analises/arquitetura/`), que são locais e não vão ao
-GitHub.
-
+The reason for each decision — with the measured numbers — is in the documents of
+the originating workspace (`analises/arquitetura/`), which are local and do not go
+to GitHub.

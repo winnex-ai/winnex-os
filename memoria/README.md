@@ -1,99 +1,100 @@
-# memoria — a memória permanente do admin
+# memoria — the admin's permanent memory
 
-O que o admin sobe pelo painel fica aqui, vetorizado, organizado por grupo, e é
-**o que o visitante do grupo recebe no prompt**.
+What the admin uploads through the panel lives here: vectorised, organised by
+group, and it is **what a visitor of that group receives in the prompt**.
 
-O estudo que precede este código — com as medições, as três arquiteturas
-possíveis e o porquê de cada escolha — está em
+The study preceding this code — with the measurements, the three possible
+architectures and the reason for each choice — is in
 `analises/MEMORIA_PERMANENTE_ADMIN_20261121.md`.
 
 ---
 
-## Por que um diretório por grupo, e não um índice com filtro
+## Why a directory per group, and not an index with a filter
 
-Medido (§4 do estudo): o `Store` do `winnex-claude-men` guarda `docs.enc`,
-`vectors.enc` e um `manifest.json` que tem só **contagem por fonte**. Ele não
-filtra por metadado — `search()` não aceita filtro.
+Measured (§4 of the study): the `Store` in `winnex-claude-men` keeps `docs.enc`,
+`vectors.enc` and a `manifest.json` that holds only **a count per source**. It
+does not filter by metadata — `search()` accepts no filter.
 
-Então há duas saídas: mexer no `Store.search` (código compartilhado com a
-memória de sessão do operador) ou **dar a cada grupo o seu índice**. A segunda
-foi escolhida por um motivo que não é performance:
+So there are two ways out: modify `Store.search` (code shared with the operator's
+own session memory) or **give each group its own index**. The second was chosen
+for a reason that is not performance:
 
-> um grupo não vê o outro porque **não há o que filtrar** — a busca abre o
-> diretório do grupo do visitante e só ele.
+> a group does not see another because **there is nothing to filter** — the
+> search opens the directory of the visitor's group, and only that one.
 
-Isso elimina a classe de defeito que este projeto já corrigiu duas vezes
-(workspace por papel, sessão por pergunta): o isolamento que depende de uma
-condição escrita em Python é o que falha quando a condição muda.
+This removes the class of defect this project has already fixed twice (workspace
+per role, session per question): isolation that depends on a condition written in
+Python is the isolation that fails when the condition changes.
 
 ---
 
-## Estrutura
+## Structure
 
 ```
 ~/.winnex-memoria/
-  grupos/<sha256(grupo)[:16]>/     docs.enc  vectors.enc  manifest.json
-  entrada/<sha256(arquivo)>/       o arquivo ORIGINAL que o admin subiu
-  registro.jsonl                   doc_id → grupo, de, para, arquivo, estado
+  grupos/<sha256(group)[:16]>/     docs.enc  vectors.enc  manifest.json
+  entrada/<sha256(file)>/          the ORIGINAL file the admin uploaded
+  registro.jsonl                   doc_id → group, from, to, file, state
 ```
 
-- **`grupos/`**: um índice `Store` por grupo, cifrado em repouso com a mesma
-  chave do men (`~/.winnex-men/secret.key`, Fernet). O `%` vetorizado é
-  `manifest.count / documentos do grupo no registro`.
-- **`entrada/`**: o arquivo original, 0700, **nunca apagado**. A fonte de
-  verdade de um documento é o que o admin subiu — trocar o encoder ou refazer
-  um OCR exige o original, não o texto já vetorizado.
-- **`registro.jsonl`**: append-only, uma linha por documento. Guarda o escopo
-  (grupo, de quem, para quem) porque o `Store` não tem onde guardá-lo.
+- **`grupos/`**: one `Store` index per group, encrypted at rest with the same key
+  as `men` (`~/.winnex-men/secret.key`, Fernet). The vectorised `%` is
+  `manifest.count / documents of the group in the registry`.
+- **`entrada/`**: the original file, 0700, **never deleted**. The source of truth
+  for a document is what the admin uploaded — changing the encoder or redoing OCR
+  requires the original, not the already-vectorised text.
+- **`registro.jsonl`**: append-only, one line per document. It keeps the scope
+  (group, from whom, to whom) because `Store` has nowhere to put it.
 
-O nome do grupo é **hash, não texto** — o mesmo motivo que a conta e a sessão
-usam: o caminho aparece em `ls`, em log e em suporte, e `contratos-2026` num
-nome de diretório é informação em texto claro.
+The group name is a **hash, not text** — the same reason the account and the
+session use one: the path shows up in `ls`, in logs and in support, and
+`contracts-2026` in a directory name is information in clear text.
 
 ---
 
-## O fluxo
+## The flow
 
 ```
-admin: arquivo + grupo + usuários
+admin: file + group + users
    │
-   ▼  POST /demo/admin/memoria/upload   (papel == admin)
-registro.jsonl  estado="recebido"  +  entrada/<sha>/<nome>
+   ▼  POST /demo/admin/memoria/upload   (role == admin)
+registro.jsonl  state="received"  +  entrada/<sha>/<name>
 
-       fila (processo separado, um lote por vez)
-   │  1. winnex-code --extrair-texto <arquivo>       (sem modelo)
-   │  2. divide em chunks (~800 chars, sobreposição 100)
-   │  3. Store(...).merge_documents(chunks)          (acrescenta, não remonta)
-   │  4. registro.jsonl  estado="vetorizado"
+       queue (separate process, one batch at a time)
+   │  1. winnex-code --extrair-texto <file>       (no model)
+   │  2. split into chunks (~800 chars, overlap 100)
+   │  3. Store(...).merge_documents(chunks)       (appends, does not rebuild)
+   │  4. registro.jsonl  state="vectorised"
    ▼
-painel: GET /demo/admin/memoria   →  % por grupo, o que falhou, o que está na fila
+panel: GET /demo/admin/memoria   →  % per group, what failed, what is queued
 ```
 
-### Por que a vetorização é uma fila, e não parte do upload
+### Why vectorisation is a queue and not part of the upload
 
-Medido (§10): carga do encoder **2,4 s**, build de 3 documentos **0,48 s**. Para
-100 documentos de 10 páginas são minutos. Uma requisição HTTP que leva minutos
-não é um upload — é um timeout esperando acontecer, e o painel mostraria uma
-barra travada (o defeito que o `/demo/admin/barra` já documenta).
+Measured (§10): encoder load **2.4 s**, build of 3 documents **0.48 s**. For 100
+documents of 10 pages that is minutes. An HTTP request that takes minutes is not
+an upload — it is a timeout waiting to happen, and the panel would show a frozen
+bar (the defect `/demo/admin/barra` already documents).
 
-A fila processa **lotes**: o encoder é pago uma vez por lote, não por arquivo.
+The queue processes **batches**: the encoder is paid once per batch, not per file.
 
 ---
 
-## Duas regras que o código tem de respeitar
+## Two rules the code must respect
 
-1. **`merge_documents`, nunca `add`.** `add` reconstrói o índice inteiro: um
-   upload de 10 documentos reembeda o corpus todo do grupo.
-2. **A ingestão não usa o `ChunkEngine` do nano.** Medido: ele é
-   *model-driven* e, sem um modelo na outra ponta, devolve `[{doc_id: -1, text:
-   ""}]`. Ele existe para o modelo decidir fronteira; a memória divide por
-   tamanho, como o coletor do site já faz.
+1. **`merge_documents`, never `add`.** `add` rebuilds the whole index: uploading
+   10 documents re-embeds the group's entire corpus.
+2. **Ingestion does not use nano's `ChunkEngine`.** Measured: it is
+   *model-driven* and, without a model on the other end, returns
+   `[{doc_id: -1, text: ""}]`. It exists so the model decides boundaries; memory
+   splits by size, as the site's collector already does.
 
-## O que ainda não existe
+## What does not exist yet
 
-- **Grupo como entidade.** Não há cadastro de grupos: a primeira versão nasce
-  no ato do upload ("este documento vai para estes e-mails") e grava a relação
-  aqui. Um cadastro depois lê este registro, não o substitui.
-- **A consulta na resposta.** O passo que faz o visitante *receber* a memória
-  ainda não existe. Ele toca o prompt de todo turno e precisa de um teste que
-  prove os dois lados: que o do grupo recebe, e que o de fora não recebe.
+- **Group as an entity.** There is no group registry: the first version is created
+  at upload time ("this document goes to these e-mails") and records the relation
+  here. A registry added later reads this record; it does not replace it.
+- **The lookup in the answer.** The step that makes the visitor actually *receive*
+  the memory does not exist yet. It touches every turn's prompt and needs a test
+  that proves both sides: that the group's own visitor receives it, and that
+  someone outside does not.

@@ -1,161 +1,158 @@
 # winnex-ai-gateway
 
-Serve o motor **winnex-code** por HTTP, para um site em PHP consumir.
+Serves the **winnex-code** engine over HTTP so a PHP site can consume it.
 
-O motor não é um servidor de modelo: ele recebe uma pergunta, decide quais
-arquivos abrir, abre, e responde **citando arquivo e linha**. Este gateway
-traduz HTTP ⇄ processo, aplica cota e cache, e mantém o formato de resposta
-compatível com a API da OpenAI — para que um cliente que já fala
-`/v1/chat/completions` não precise saber o que mudou.
+The engine is not a model server: it receives a question, decides which files to
+open, opens them, and answers **citing file and line**. This gateway translates
+HTTP ⇄ process, applies quota and cache, and keeps the response format compatible
+with the OpenAI API — so a client that already speaks `/v1/chat/completions` does
+not need to know what changed underneath.
 
-## Por que um gateway, e não o motor direto
+## Why a gateway, and not the engine directly
 
-| Motivo | O que o gateway resolve |
+| Reason | What the gateway solves |
 |---|---|
-| O motor sobe **um processo por pergunta** | fila com teto (`WINNEX_CONCORRENCIA`) |
-| Cada pergunta custa token | cota diária em arquivo + cache de 10 min |
-| O motor não fala HTTP | três endpoints sobre a mesma função interna |
-| O binário não é alcançável de fora | bind no IP do túnel WireGuard (<ip-do-tunel>) |
+| The engine starts **one process per question** | a queue with a ceiling (`WINNEX_CONCORRENCIA`) |
+| Every question costs tokens | a daily quota in a file + a 10-minute cache |
+| The engine does not speak HTTP | three endpoints over the same internal function |
+| The binary is not reachable from outside | bind on the WireGuard tunnel address (`<tunnel-ip>`) |
 
 ## Endpoints
 
-| Rota | Formato | Para quem |
+| Route | Format | For whom |
 |---|---|---|
-| `POST /v1/chat/completions` | OpenAI | clientes existentes; devolve `choices[0].message.content` |
-| `POST /ask_sync` | JSON próprio | o `ask.php` do site: texto + metas numa resposta só |
-| `POST /ask` | SSE | quem alcança o túnel e quer os eventos reais |
+| `POST /v1/chat/completions` | OpenAI | existing clients; returns `choices[0].message.content` |
+| `POST /ask_sync` | proprietary JSON | the site's `ask.php`: text + metadata in a single response |
+| `POST /ask` | SSE | whoever reaches the tunnel and wants the real events |
+| `GET /health` | JSON | says **which engine** and whether it exists on disk — **without** the absolute path |
 
-As três rotas de pergunta aceitam **`max_turns`** (opcional, 1–200, padrão
-**40** — o mesmo do executável). Ausente, vale o padrão; fora da faixa, **400**.
-Um turno é uma ida-e-volta com o modelo, e é a unidade de trabalho de um
-agente — o cliente pede, o serviço não decide por ele.
-| `GET /health` | JSON | diz **qual motor** e se ele existe no disco — **sem** o caminho absoluto |
+The three question routes accept **`max_turns`** (optional, 1–200, default
+**40** — the same as the binary). Absent, the default applies; outside the range,
+**400**. A turn is one round trip with the model, and it is the unit of an
+agent's work: the client asks, the service does not decide for it.
 
-Todos exigem `Authorization: Bearer <token>`; o `/health` não.
+All of them require `Authorization: Bearer <token>`; `/health` does not.
 
-**Por que o `/health` informa o motor:** um health que devolve `ok` com o
-upstream morto é um health que mente. Foi assim que este serviço ficou
-apontando por semanas para um SGLang que não subia.
+**Why `/health` reports the engine:** a health check that returns `ok` with a
+dead upstream is a health check that lies. That is how this service spent weeks
+pointing at an SGLang instance that would not start.
 
-**Por que ele NÃO informa o caminho** (corrigido em 2026-11-15): o `/health`
-é público e não pede token. Devolver `/home/<usuario>/...` entrega o nome do
-usuário do sistema, a árvore de diretórios e o layout do projeto a qualquer
-um que faça `GET /health`. O que o operador precisa é "está servindo? o que
-está servindo?" — o caminho absoluto é assunto de log, não de HTTP. Por isso
-a resposta traz `engine_name` (só o basename), `engine_present` e
-`corpus_present`, e o caminho completo fica em `journalctl --user -u
-winnex-ai-gateway`.
+**Why it does NOT report the path** (fixed 2026-11-15): `/health` is public and
+asks for no token. Returning `/home/<user>/...` hands the system user name, the
+directory tree and the project layout to anyone who sends `GET /health`. What the
+operator needs is "is it serving? what is it serving?" — the absolute path is a
+matter for logs, not for HTTP. The response therefore carries `engine_name`
+(basename only), `engine_present` and `corpus_present`, and the full path stays in
+`journalctl --user -u winnex-ai-gateway`.
 
-## Configuração
+## Configuration
 
-Tudo por ambiente. **Nenhum caminho tem valor padrão** — um default apontando
-para a máquina de quem escreveu o código funcionaria só lá, e um clone
-passaria a rodar apontando para o vazio.
+Everything through the environment. **No path has a default value** — a default
+pointing at the machine of whoever wrote the code would work only there, and a
+clone would run pointing at nothing.
 
-| Variável | Para quê |
+| Variable | Purpose |
 |---|---|
-| `WINNEX_ENGINE` | o binário `winnex-code` (obrigatório) |
-| `WINNEX_WORKSPACE` | o corpus que ele lê (obrigatório) |
-| `WINNEX_PUBLIC_MODEL` | nome do modelo que o **cliente** vê (padrão `winnex-chat`) |
-| `WINNEX_MODEL` | nome que vai ao **provedor** (padrão `qwen3-4b`, o `sg-core`) |
-| `WNNEX_CONFIG` | credenciais do provedor de IA (obrigatório) |
-| `WNNEX_PROVIDERS` | lista de provedores (obrigatório) |
-| `WINNEX_GATEWAY_TOKEN` | token que o cliente apresenta |
-| `WINNEX_BIND` / `WINNEX_PORT` | onde escuta (padrão `<ip-do-tunel>:8084`) |
-| `WINNEX_CONCORRENCIA` | processos simultâneos (padrão 4) |
-| `WINNEX_CACHE_S` | validade do cache (padrão 600 s) |
-| `WINNEX_DAILY_CAP` | perguntas por dia (padrão 300) |
+| `WINNEX_ENGINE` | the `winnex-code` binary (required) |
+| `WINNEX_WORKSPACE` | the corpus it reads (required) |
+| `WINNEX_PUBLIC_MODEL` | model name the **client** sees (default `winnex-chat`) |
+| `WINNEX_MODEL` | name sent to the **provider** (default `qwen3-4b`, the `sg-core`) |
+| `WNNEX_CONFIG` | AI provider credentials (required) |
+| `WNNEX_PROVIDERS` | provider list (required) |
+| `WINNEX_GATEWAY_TOKEN` | token the client presents |
+| `WINNEX_BIND` / `WINNEX_PORT` | where it listens (default `127.0.0.1:8084`) |
+| `WINNEX_CONCORRENCIA` | simultaneous processes (default 4) |
+| `WINNEX_CACHE_S` | cache lifetime (default 600 s) |
+| `WINNEX_DAILY_CAP` | questions per day (default 300) |
 
-O token **não** vai em `Environment=`: essa linha aparece no `systemctl show`
-e em qualquer dump de configuração. A unit lê de um arquivo `0600` em tempo
-de execução.
+The token does **not** go in `Environment=`: that line appears in `systemctl show`
+and in any configuration dump. The unit reads it from a `0600` file at run time.
 
-## Operar
+## Operating
 
 ```bash
-./start-demo.sh --status    # o que está no ar (gateway, motor, corpus, túnel)
-./start-demo.sh             # sobe
-./start-demo.sh --public    # explica o caminho público (VPS + nginx)
+./start-demo.sh --status    # what is up (gateway, engine, corpus, tunnel)
+./start-demo.sh             # start
+./start-demo.sh --public    # explain the public path (VPS + nginx)
 ./start-demo.sh --stop
 ```
 
-## O caminho público, sem terceiros
+## The public path, with no third parties
 
-Decisão de 2026-11-15: **nenhum serviço de terceiros no caminho de dados.**
-O Tailscale foi removido (serviço parado, binários e identidade de nó movidos
-para `.removido-tailscale-20261115/`). O caminho é WireGuard direto até o VPS,
-e o nginx dele publica:
+Decision of 2026-11-15: **no third-party service in the data path.** Tailscale was
+removed (service stopped, binaries and node identity moved to
+`.removido-tailscale-20261115/`). The path is WireGuard directly to the VPS, and
+its nginx publishes:
 
 ```
-site/consumidor → https://<IP-DO-VPS>/v1/chat/completions
-                        │  nginx do VPS :443
-                        ▼
-                  <ip-do-tunel>:8084   (este gateway, por wg0)
+site/consumer → https://<vps-ip>/v1/chat/completions
+                     │  VPS nginx :443
+                     ▼
+               <tunnel-ip>:8084   (this gateway, over wg0)
 ```
 
-O VPS (`<IP-DO-VPS>`, Ubuntu 26.04) é o **cliente** WireGuard
-(`<ip-do-peer>`), não o servidor: ele disca para cá com `PersistentKeepalive`
-porque esta máquina está atrás de NAT com IP dinâmico. Ver `setup-wg-peer.sh`.
+The VPS (`<vps-ip>`) is the WireGuard **client**, not the server: it dials in with
+`PersistentKeepalive` because this machine sits behind NAT with a dynamic address.
+See `setup-wg-peer.sh`.
 
-Só `/health` e `/v1/` são roteados pelo nginx. `/ask` e `/ask_sync` chegam
-apenas por dentro do túnel.
+Only `/health` and `/v1/` are routed by nginx. `/ask` and `/ask_sync` arrive only
+from inside the tunnel.
 
-## Números medidos
+## Measured numbers
 
-| Medição | Resultado |
+| Measurement | Result |
 |---|---|
-| gateway → motor, pergunta simples | 980 ms (motor sozinho: 988 ms) |
-| overhead do gateway | ~0 — o tempo é todo do modelo |
-| acerto de cache | **15 ms** contra 4 022 ms (268×) |
-| 10 simultâneas | 4 completam em ~1 s; 6 recusadas pela cota |
-| 10 todas aceitas | ~9,6 s — o tempo por pergunta dobra |
+| gateway → engine, simple question | 980 ms (engine alone: 988 ms) |
+| gateway overhead | ~0 — all of the time is the model |
+| cache hit | **15 ms** against 4 022 ms (268×) |
+| 10 simultaneous | 4 complete in ~1 s; 6 refused by quota |
+| 10 all accepted | ~9.6 s — per-question time doubles |
 
-Por isso a fila: enfileirar é melhor que degradar. Sem ela, todos recebem
-timeout; com ela, o visitante espera mais e **recebe**.
+Hence the queue: queueing is better than degrading. Without it, everyone gets a
+timeout; with it, the visitor waits longer and **receives an answer**.
 
-## O que não está neste repositório
+## What is not in this repository
 
-| Item | Por quê |
+| Item | Why |
 |---|---|
-| `models/` (7,6 GB) | pesos do modelo local, quando o upstream era o SGLang |
-| `wg/*.key` | chaves privadas WireGuard |
-| `gateway-secret.conf` | o token do gateway |
-| `mail.config.php` | credenciais de SMTP |
+| `models/` (7.6 GB) | local model weights, from when the upstream was SGLang |
+| `wg/*.key` | WireGuard private keys |
+| `gateway-secret.conf` | the gateway token |
+| `mail.config.php` | SMTP credentials |
 
-Todos no `.gitignore`. O que o gateway precisa para rodar está em variáveis
-de ambiente e no motor — nenhum deles é um arquivo deste repositório.
+All in `.gitignore`. What the gateway needs to run lives in environment variables
+and in the engine — none of it is a file in this repository.
 
-## Armadilhas encontradas
+## Pitfalls found
 
-1. **O `funnel` do Tailscale trava sem a capability `funnel`** (rc=124, sem
-   mensagem). Repetido com `--bg`, `--yes`, outra porta e após desligar o
-   `serve` na 443 — sempre trava. `serve` responde imediatamente.
-   *Resolvido de outro jeito: o Tailscale foi removido em 2026-11-15, e o
-   caminho público passou a ser o nginx do próprio VPS sobre WireGuard.*
-2. **`plan` não é `read-only`.** Os dois permitem as mesmas ferramentas, mas
-   `plan` carrega a persona "proponha mudanças": uma pergunta simples voltou
-   com um plano de três itens para editar o corpus.
-3. **Três cópias do `subprocess`** (uma por endpoint) significavam três
-   lugares para esquecer o modo de permissão e o timeout. Agora existe uma
-   função só, `responder_com_motor`.
-4. **`DEFAULT_MODEL` e `WINNEX_MODEL` eram variáveis diferentes com padrões
-   diferentes**, e o `/health` dizia `deepseek-chat` enquanto o `/v1/models`
-   dizia `Qwen2.5-Coder-3B-Instruct-GPTQ` — nenhum dos dois era o que o motor
-   usava. **Corrigido em 2026-11-15** separando o nome público do técnico:
-   `WINNEX_PUBLIC_MODEL` (`winnex-chat`) é o que o cliente vê,
-   `WINNEX_MODEL` (`qwen3-4b`) é o que o provedor recebe. O `/health`
-   mostra os dois, com rótulos distintos.
-5. **O provedor recusa nome de modelo que não esteja na lista dele.** Medido
-   em 2026-11-15 com o DeepSeek: `winnex-chat` devolve `HTTP 400 — The
-   supported API model names are deepseek-flash, deepseek-v4-pro`. Foi por isso
-   que existiu o alias `winnex-chat`, um processo à parte na porta 8085.
-   **O alias foi desativado em 2026-11-19** (`WINNEX_ALIAS_URL=` vazio) e o
-   provedor padrão passou a ser o `sg-core`, que não recusa nome: o gateway
-   manda `WINNEX_MODEL` direto.
-6. **`EnvironmentFile` do systemd não é um script de shell.** Um valor com
-   `(` quebra um `source` no bash (o systemd lê como texto puro). Foi assim que
-   o `start-demo.sh --status` passou a imprimir motor e corpus em branco.
+1. **Tailscale's `funnel` hangs without the `funnel` capability** (rc=124, no
+   message). Reproduced with `--bg`, `--yes`, another port, and after turning off
+   `serve` on 443 — always hangs. `serve` responds immediately.
+   *Solved differently: Tailscale was removed on 2026-11-15, and the public path
+   became the VPS's own nginx over WireGuard.*
+2. **`plan` is not `read-only`.** Both allow the same tools, but `plan` carries the
+   "propose changes" persona: a simple question came back with a three-item plan
+   to edit the corpus.
+3. **Three copies of `subprocess`** (one per endpoint) meant three places to forget
+   the permission mode and the timeout. There is now a single function,
+   `responder_com_motor`.
+4. **`DEFAULT_MODEL` and `WINNEX_MODEL` were different variables with different
+   defaults**, and `/health` said `deepseek-chat` while `/v1/models` said
+   `Qwen2.5-Coder-3B-Instruct-GPTQ` — neither was what the engine used. **Fixed
+   2026-11-15** by separating the public name from the technical one:
+   `WINNEX_PUBLIC_MODEL` (`winnex-chat`) is what the client sees, `WINNEX_MODEL`
+   (`qwen3-4b`) is what the provider receives. `/health` shows both, labelled.
+5. **The provider refuses a model name that is not on its list.** Measured
+   2026-11-15 with DeepSeek: `winnex-chat` returned `HTTP 400 — The supported API
+   model names are deepseek-flash, deepseek-v4-pro`. That is why the alias
+   `winnex-chat` existed, as a separate process on port 8085. **The alias was
+   disabled on 2026-11-19** (`WINNEX_ALIAS_URL=` empty) and the default provider
+   became `sg-core`, which refuses no name: the gateway sends `WINNEX_MODEL`
+   directly.
+6. **systemd's `EnvironmentFile` is not a shell script.** A value containing `(`
+   breaks a bash `source` (systemd reads it as plain text). That is how
+   `start-demo.sh --status` came to print engine and corpus as blank.
 
-## Licença
+## Licence
 
 BSL 1.1 — Winnex Brasil Soluções Empresariais LTDA-ME.

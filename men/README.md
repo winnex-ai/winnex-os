@@ -1,254 +1,255 @@
 # winnex-claude-men
 
-**Memória persistente e local para o Claude Code, construída sobre o motor Madhava.**
+**Persistent, local memory for Claude Code, built on the Madhava engine.**
 
-Substitui a busca semântica do `claude-mem` (Chroma + embeddings via API) por um
-índice local que funciona **offline** e responde com **prova matemática** de que
-nada relevante foi deixado de fora.
+Replaces the semantic search in `claude-mem` (Chroma + embeddings over an API)
+with a local index that works **offline** and answers with a **mathematical
+proof** that nothing relevant was left out.
 
-> Isto nasceu de um problema concreto: o `claude-mem` acumulou **1005 falhas
-> consecutivas** com uma única causa — `Credit balance is too low`. O observer
-> do plugin precisa de um LLM pago para transformar cada sessão em "observação",
-> e sem saldo ele não escreve nada. A memória parava justamente quando era mais
-> necessária.
+> This came from a concrete problem: `claude-mem` accumulated **1005 consecutive
+> failures** with a single cause — `Credit balance is too low`. The plugin's
+> observer needs a paid LLM to turn each session into an "observation", and
+> without credit it writes nothing. Memory stopped exactly when it was most
+> needed.
 
 ---
 
-## O que ele resolve
+## What it solves
 
-| Problema | Como este pacote resolve |
+| Problem | How this package solves it |
 |---|---|
-| Embeddings via API (pago, cai sem crédito) | `sentence-transformers` local, modelo já em cache, GPU/CPU |
-| Busca ANN aproximada (Chroma/HNSW) | Madhava: matriz QKᵀ exata, 0 violações de bound |
-| O modelo não sabe se a busca perdeu algo | todo resultado traz um **certificado de escopo** |
-| Dependência de um LLM para "lembrar" | lê os dados **que já existem** (`claude-mem.db`) |
-| Indexar suas próprias mensagens | prompts + observações + (opcional) transcripts JSONL |
+| Embeddings over an API (paid, dies without credit) | local `sentence-transformers`, model already cached, GPU/CPU |
+| Approximate ANN search (Chroma/HNSW) | Madhava: exact QKᵀ matrix, 0 bound violations |
+| The model cannot tell whether the search missed something | every result carries a **scope certificate** |
+| Dependency on an LLM in order to "remember" | reads data **that already exists** (`claude-mem.db`) |
+| Indexing your own messages | prompts + observations + (optional) JSONL transcripts |
 
-O que ele **não** faz: substituir o resumo automático de sessão do plugin. Ler
-`claude-mem.db` não exige LLM; gerar novas observações exige.
+What it does **not** do: replace the plugin's automatic session summary. Reading
+`claude-mem.db` needs no LLM; generating new observations does.
 
 ---
 
-## Instalação
+## Installation
 
 ```bash
 pip install -e .
-men build          # indexa ~/.claude-mem/claude-mem.db
-men verify         # mede recall contra força bruta (honesto)
-men mcp-config     # imprime o bloco para o Claude Code
+men build          # indexes ~/.claude-mem/claude-mem.db
+men verify         # measures recall against brute force (honestly)
+men mcp-config     # prints the block for Claude Code
 ```
 
-## Uso
+## Usage
 
 ```bash
-men search "como resolvi o problema do claude-mem" -k 5
-men search "benchmark BIGANN" -k 5 --full
+men search "how I solved the claude-mem problem" -k 5
+men search "BIGANN benchmark" -k 5 --full
 men status
-men serve          # MCP server em stdio
+men serve          # MCP server on stdio
 ```
 
 ```python
 from winnex_claude_men import Store
 
 store = Store().load()
-out = store.search("certificado de auditoria tracer-gov", k=5)
+out = store.search("tracer-gov audit certificate", k=5)
 print(out["scope"])
 # {'indexed': 4801, 'bound_violations': 0, 'topk_proven': True,
 #  'kth_score': 0.737259, 'latency_ms': 0.47, 'claim': 'all returned documents
 #  score >= the exact K-th score'}
 ```
 
-## Ferramentas MCP
+## MCP tools
 
-| Ferramenta | Função |
+| Tool | Function |
 |---|---|
-| `memory_search` | busca semântica com certificado de escopo |
-| `memory_timeline` | o que eu estava fazendo, mais recente primeiro |
-| `memory_index_status` | o que está indexado (contagem, modelo, fingerprint) |
-| `memory_build` | reindexar a partir do `claude-mem.db` |
+| `memory_search` | semantic search with a scope certificate |
+| `memory_timeline` | what I was doing, most recent first |
+| `memory_index_status` | what is indexed (count, model, fingerprint) |
+| `memory_build` | reindex from `claude-mem.db` |
 
 ---
 
-## Números medidos (não estimados)
+## Measured numbers (not estimates)
 
-Índice real desta máquina, re-medido em **2026-11-08**: **4.825 memórias**
-(263 observações + 4.550 prompts + 12 do observer), Qwen3-Embedding-0.6B,
-d=1024, RTX 5060 Ti.
+Real index on this machine, re-measured **2026-11-08**: **4 825 memories**
+(263 observations + 4 550 prompts + 12 from the observer),
+Qwen3-Embedding-0.6B, d=1024, RTX 5060 Ti.
 
-| Métrica | Valor (2026-11-08) |
+| Metric | Value (2026-11-08) |
 |---|---|
-| `recall@10` via `men verify` | **0,68–1,00 (não determinístico — ver abaixo)** |
-| Top-10 exato, laço determinístico fora do `verify` | **40/40** queries |
-| Neighbours máximos do engine deste build | **16**, qualquer k ≥ 16 |
-| Latência de busca p50 | **~0,39 ms** |
-| Latência total da busca (embed+search+prova) | ~26 ms p50 |
-| Latência de embedding da query | ~230 ms (primeira) / ~12 ms (aquecida) |
-| Violações de bound | **0** |
-| Construção do índice | 46 s de embedding + 0,01 s de motor |
+| `recall@10` via `men verify` | **0.68–1.00 (non-deterministic — see below)** |
+| Exact top-10, deterministic loop outside `verify` | **40/40** queries |
+| Maximum neighbours the engine of this build returns | **16**, for any k ≥ 16 |
+| Search latency p50 | **~0.39 ms** |
+| Total search latency (embed + search + proof) | ~26 ms p50 |
+| Query embedding latency | ~230 ms (first) / ~12 ms (warm) |
+| Bound violations | **0** |
+| Index build | 46 s of embedding + 0.01 s of engine |
 
-Reproduza com `men verify`. O método é Madhava top-K vs. produto interno float32
-exaustivo **sobre os mesmos vetores**.
+Reproduce with `men verify`. The method is Madhava top-K against an exhaustive
+float32 inner product **over the same vectors**.
 
-**Por que o `men verify` dava 0,80 e não 1,000 — e o que foi corrigido.**
+**Why `men verify` gave 0.80 and not 1.000 — and what was fixed.**
 
-Duas causas, encontradas em 2026-11-09:
+Two causes, found on 2026-11-09:
 
-1. **Truncagem diferente nas duas pontas.** `verify()` embedava a query
-   cortada em **500 caracteres**; `search()` usa `MAX_CHARS = 4.000`. Para 24
-   das 40 queries o embedding mudava (cosseno 0,64–0,92 entre as duas versões).
-   **Corrigido:** `verify()` agora chama `encode_query(q)` direto, a mesma
-   função do caminho real.
-2. **O engine deste build devolve no máximo 16 vizinhos**, qualquer que seja o
-   `k` pedido (medido: k=10→10, k=16→16, k=20/40/60/200→16). A política
-   `neutral` pede `retrieval_depth` maior que k — com k=10 a profundidade é
-   **40** — e o `Store` assumia que recebia 40. Recebia 16. **Corrigido:** se a
-   busca volta com menos do que o pedido, o `Store` re-consulta com `k` exato
-   (o caminho provado); uma profundidade truncada não pode mais baixar o
-   recall em silêncio.
+1. **Different truncation at the two ends.** `verify()` embedded the query
+   truncated at **500 characters**; `search()` uses `MAX_CHARS = 4 000`. For 24 of
+   the 40 queries the embedding changed (cosine 0.64–0.92 between the two
+   versions). **Fixed:** `verify()` now calls `encode_query(q)` directly, the same
+   function as the real path.
+2. **The engine of this build returns at most 16 neighbours**, whatever `k` is
+   requested (measured: k=10→10, k=16→16, k=20/40/60/200→16). The `neutral`
+   policy asks for a `retrieval_depth` larger than k — with k=10 the depth is
+   **40** — and the `Store` assumed it received 40. It received 16. **Fixed:** if
+   the search returns fewer than requested, the `Store` re-queries with the exact
+   `k` (the proven path); a truncated depth can no longer lower recall silently.
 
-**O que ainda não está resolvido, e é honesto dizer:** com os dois fixes,
-`men verify` devolve **0,68–1,00 em execuções diferentes com o mesmo código,
-mesmo índice e mesma consulta** (medido x4 numa sessão: 1.0, 0.68, 1.0, 0.95).
-O laço refeito à mão, fora do `verify()`, dá 40/40 consistente. Ou seja: o
-recall do motor está correto (1,000 num laço determinístico); quem não é
-determinístico é o **harness de medição**. Enquanto isso não for isolado, o
-número do `men verify` não serve como certificado — trate como diagnóstico
-ruidoso. Dos 40/40 medidos e do `bound_violations: 0` em toda busca real.
+**What is still not resolved, and it is honest to say so:** with both fixes,
+`men verify` returns **0.68–1.00 across different runs with the same code, same
+index and same query** (measured 4× in one session: 1.0, 0.68, 1.0, 0.95). The
+loop rewritten by hand, outside `verify()`, gives a consistent 40/40. That is:
+the engine's recall is correct (1.000 in a deterministic loop); what is
+non-deterministic is the **measurement harness**. Until that is isolated, the
+`men verify` number is not usable as a certificate — treat it as a noisy
+diagnostic. Trust the measured 40/40 and the `bound_violations: 0` on every real
+search.
 
-### Duas armadilhas que a verificação pegou
+### Two pitfalls the verification caught
 
-1. **Normalização.** `sentence-transformers` normaliza em float32, mas a
-   passagem por float64 deixa `||v|| = 1 ± 4e-3`. Isso basta para reordenar
-   dois candidatos quase empatados no top-K. O `Embedder` renormaliza
-   explicitamente — sem isso o recall medido cai para 0,88.
-2. **Empates não são erros.** O corpus tem 701 documentos em 76 grupos de texto
-   idêntico. Duas memórias com vetores idênticos têm o mesmo score, e a
-   ordem entre elas é arbitrária. Medir recall por *id* pune o motor por um
-   empate físico; por isso `men verify` reporta as duas métricas.
+1. **Normalisation.** `sentence-transformers` normalises in float32, but the trip
+   through float64 leaves `||v|| = 1 ± 4e-3`. That is enough to reorder two
+   nearly tied candidates in the top-K. The `Embedder` renormalises explicitly —
+   without it the measured recall drops to 0.88.
+2. **Ties are not errors.** The corpus has 701 documents in 76 groups of identical
+   text. Two memories with identical vectors have the same score, and the order
+   between them is arbitrary. Measuring recall by *id* punishes the engine for a
+   physical tie; that is why `men verify` reports both metrics.
 
-### Por que `speed=True`
+### Why `speed=True`
 
-O motor escalonado (navegação por âncoras + poda ANNS) troca recall por
-velocidade. Medido neste corpus: 0,985 de recall a 0,06 ms. O motor QKᵀ
-(`speed=True`, sem âncoras) faz **uma passada exata** em 0,06 ms também — não
-há razão para aceitar a perda. O gargalo real é o embedding da query, não a busca.
+The staged engine (anchor navigation + ANNS pruning) trades recall for speed.
+Measured on this corpus: 0.985 recall at 0.06 ms. The QKᵀ engine (`speed=True`,
+no anchors) does **one exact pass** in 0.06 ms as well — there is no reason to
+accept the loss. The real bottleneck is query embedding, not search.
 
 ---
 
-## ⚠️ A fonte de dados principal pode não existir mais (lido em 2026-11-10)
+## ⚠️ The primary data source may no longer exist (read 2026-11-10)
 
-Verificado nesta máquina: **`~/.claude-mem/` não existe mais.** O plugin está
-desabilitado em `~/.claude/settings.json` (`"claude-mem@thedotmack": false`), e
-`read_prompts()` / `read_claude_mem()` devolvem **0** documentos.
+Verified on this machine: **`~/.claude-mem/` no longer exists.** The plugin is
+disabled in `~/.claude/settings.json` (`"claude-mem@thedotmack": false`), and
+`read_prompts()` / `read_claude_mem()` return **0** documents.
 
-O que isso significa para o índice atual (4.842 documentos):
+What that means for the current index (4 842 documents):
 
-| Fonte | Documentos | Regerável? |
+| Source | Documents | Regenerable? |
 |---|---:|---|
-| `user-prompt` | 4.550 | **não** — vinha do `claude-mem.db` |
-| `claude-mem` | 263 | **não** — idem |
-| `observer` | 29 | sim, a partir dos transcripts |
+| `user-prompt` | 4 550 | **no** — came from `claude-mem.db` |
+| `claude-mem` | 263 | **no** — same |
+| `observer` | 29 | yes, from the transcripts |
 
-Ou seja, **99,4% do índice é um artefato congelado de uma fonte que morreu.**
-O `men build` hoje produziria **zero** documentos e falharia com
-`ValueError("no documents to index")`. A memória atual é um snapshot que não
-pode ser recriado — não um índice regenerável.
+That is: **99.4% of the index is a frozen artefact of a source that died.**
+`men build` today would produce **zero** documents and fail with
+`ValueError("no documents to index")`. The current memory is a snapshot that
+cannot be recreated — not a regenerable index.
 
-As alternativas, se você quiser que a memória volte a crescer:
+The alternatives, if you want memory to grow again:
 
 ```bash
-# opção 1: reindexar só dos transcripts JSONL (existem 77 sessões → 377 docs)
-men build --transcripts        # perde os 4.550 prompts históricos
+# option 1: reindex only from the JSONL transcripts (77 sessions → 377 docs)
+men build --transcripts        # loses the 4 550 historical prompts
 
-# opção 2: reabilitar o plugin claude-mem e deixá-lo repopular
-#           (edite ~/.claude/settings.json) — mas ele depende de crédito pago
+# option 2: re-enable the claude-mem plugin and let it repopulate
+#           (edit ~/.claude/settings.json) — but it depends on paid credit
 ```
 
-Nenhuma das duas recupera o que já foi indexado. Preserve
-`~/.winnex-men/index/` **e** `~/.winnex-men/secret.key` juntos (a chave é
-separada dos dados por design: copiar o índice não copia a chave).
+Neither recovers what was already indexed. Preserve `~/.winnex-men/index/`
+**and** `~/.winnex-men/secret.key` together (the key is separate from the data by
+design: copying the index does not copy the key).
 
 ---
 
-## Limitações (leia antes de confiar)
+## Limitations (read before trusting)
 
-- **A prova é sobre o top-K do índice, não sobre a "verdade".** O bound
-  Cauchy-Schwarz garante que nenhum vetor com score maior ficou de fora. Ele
-  não garante que o embedding capturou o que você quis dizer.
-- O índice é **estático**: rode `men build` (ou a ferramenta `memory_build`)
-  para incorporar sessões novas.
-- `include_transcripts` (JSONL bruto) não vem ligado — os transcripts são
-  grandes e redundantes com os prompts.
-- Só lê `~/.claude-mem/claude-mem.db` em **modo somente leitura** (`mode=ro`).
-  Um índice quebrado aqui não pode corromper o estado do plugin.
+- **The proof is about the top-K of the index, not about "truth".** The
+  Cauchy-Schwarz bound guarantees that no vector with a higher score was left out.
+  It does not guarantee that the embedding captured what you meant.
+- The index is **static**: run `men build` (or the `memory_build` tool) to
+  incorporate new sessions.
+- `include_transcripts` (raw JSONL) is off by default — transcripts are large and
+  redundant with the prompts.
+- It reads `~/.claude-mem/claude-mem.db` in **read-only mode** (`mode=ro`). A
+  broken index here cannot corrupt the plugin's state.
 
 ---
 
-## Segurança: onde a memória fica
+## Security: where the memory lives
 
-A memória **fica só neste computador e é cifrada em repouso**. Isso foi
-construído depois de medir o problema: o índice original tinha **589
-credenciais em texto plano** (560 tokens Kaggle, 18 PATs do GitHub, 4 `sk-`)
-em arquivos `0644` dentro de um diretório `0775`.
+The memory **stays on this computer only and is encrypted at rest.** This was
+built after measuring the problem: the original index had **589 credentials in
+plain text** (560 Kaggle tokens, 18 GitHub PATs, 4 `sk-`) in `0644` files inside
+a `0775` directory.
 
-### O que é garantido
+### What is guaranteed
 
-| Garantia | Como |
+| Guarantee | How |
 |---|---|
-| Nada sai da máquina | sem rede em nenhum caminho de código: `sentence-transformers` local, Madhava local, MCP via stdio |
-| Índice cifrado em repouso | Fernet (AES-128-CBC + HMAC-SHA256), chave fora do diretório do índice |
-| Chave separada dos dados | `~/.winnex-men/secret.key` (`0600`) — copiar o índice não copia a chave |
-| Diretórios fechados | `~/.winnex-men` e `index/` em `0700`; todo arquivo em `0600` |
-| Adulteração detectável | cada blob é autenticado; chave errada ou byte alterado levanta `VaultError` |
-| O agente não vê tokens | o MCP mascara credenciais como `<redacted:N>` — verificado: 0 tokens vazados |
-| Sem vazamento para a nuvem | `claude-mem` sync está inativo (filas em 0); este pacote nunca escreve fora de `~/.winnex-men` |
+| Nothing leaves the machine | no network on any code path: local `sentence-transformers`, local Madhava, MCP over stdio |
+| Index encrypted at rest | Fernet (AES-128-CBC + HMAC-SHA256), key outside the index directory |
+| Key separate from data | `~/.winnex-men/secret.key` (`0600`) — copying the index does not copy the key |
+| Closed directories | `~/.winnex-men` and `index/` at `0700`; every file at `0600` |
+| Tampering detectable | every blob is authenticated; wrong key or altered byte raises `VaultError` |
+| The agent does not see tokens | the MCP masks credentials as `<redacted:N>` — verified: 0 tokens leaked |
+| No cloud leakage | `claude-mem` sync is inactive (queues at 0); this package never writes outside `~/.winnex-men` |
 
-### O que **não** é garantido
+### What is **not** guaranteed
 
-- **Quem tem a chave tem o conteúdo.** A chave fica em `~/.winnex-men/secret.key`
-  (ou em `$WNNX_MEN_KEY`). Se o índice e a chave forem copiados juntos, a
-  criptografia não protege nada. Faça backup da chave **separado** do índice.
-- **Não protege contra root** nem contra alguém que já leia como você.
-  Para isso existe criptografia de disco (LUKS) — recomendada e fora do escopo.
-- **"Shred" é melhor esforço.** Sobrescrever o arquivo antes de apagar não é
-  garantia em filesystem com journaling ou copy-on-write.
+- **Whoever has the key has the content.** The key lives in
+  `~/.winnex-men/secret.key` (or `$WNNX_MEN_KEY`). If the index and the key are
+  copied together, the encryption protects nothing. Back up the key **separately**
+  from the index.
+- **It does not protect against root**, nor against anyone who can already read
+  as you. For that there is disk encryption (LUKS) — recommended and out of scope.
+- **"Shred" is best effort.** Overwriting a file before deleting it is not a
+  guarantee on a filesystem with journaling or copy-on-write.
 
-### Uso
+### Usage
 
 ```bash
-men vault                 # mostra a chave, as permissões e os arquivos
-men lock                  # remove índices em texto plano de versões antigas
-men secrets               # conta as credenciais guardadas (nunca mostra os valores)
-men search "..." --full   # texto cru: impresso localmente, nunca vai a um agente
+men vault                 # shows the key, the permissions and the files
+men lock                  # removes plain-text indexes from older versions
+men secrets               # counts stored credentials (never shows the values)
+men search "..." --full   # raw text: printed locally, never sent to an agent
 ```
 
-Para usar uma chave que não fica em disco (some ao fechar o terminal):
+To use a key that never touches disk (gone when the terminal closes):
 
 ```bash
 export WNNX_MEN_KEY="$(cat ~/.winnex-men/secret.key)"
 ```
 
-### Rotacione o que já vazou
+### Rotate what already leaked
 
-O índice guarda 560 tokens Kaggle e 18 PATs do GitHub que estavam em prompts
-antigos. Estar cifrado agora não desfaz a exposição anterior — se algum desses
-arquivos já foi para um repositório ou backup, **rotacione os tokens**.
+The index holds 560 Kaggle tokens and 18 GitHub PATs that were in old prompts.
+Being encrypted now does not undo the earlier exposure — if any of those files
+ever went to a repository or a backup, **rotate the tokens**.
 
 ---
 
-## O observador local — memória nova sem API
+## The local observer — new memory without an API
 
-A primeira versão deste pacote só *lia* memórias. O `claude-mem` continuava
-parado porque resumir uma sessão exige um LLM pago. O observador local fecha
-esse ciclo com um modelo rodando na sua GPU.
+The first version of this package only *read* memories. `claude-mem` remained
+stopped because summarising a session requires a paid LLM. The local observer
+closes that loop with a model running on your own GPU.
 
 ```bash
-men observe                 # resume as sessões novas, uma vez
-men observe --watch         # fica rodando em background
-men observations            # lista as memórias geradas
+men observe                 # summarise new sessions, once
+men observe --watch         # keep running in the background
+men observations            # list the generated memories
 ```
 
-Ou como serviço de usuário (instalado e habilitado):
+Or as a user service (installed and enabled):
 
 ```bash
 systemctl --user start winnex-men-observer
@@ -256,231 +257,231 @@ systemctl --user status winnex-men-observer
 journalctl --user -u winnex-men-observer -f
 ```
 
-### Como funciona
+### How it works
 
-1. Lê os transcripts JSONL em `~/.claude/projects/*/*.jsonl`, extraindo apenas
-   as falas humanas e do assistente (descarta tool calls e system reminders).
-2. Resume cada sessão com **Qwen3-4B-Instruct-2507** local, em pt-BR, num
-   contrato JSON: `title`, `area`, `learned`, `completed`, `next_steps`, `files`.
-3. Aplica o mesmo `redact()` — a memória nunca guarda um token em claro.
-4. Grava em `observer-state.json` (0600) e incorpora ao índice cifrado.
-5. Um state file evita reprocessar: cada sessão é identificada por
-   `(bytes, turnos)`, então crescer re-queima automaticamente.
+1. Reads the JSONL transcripts in `~/.claude/projects/*/*.jsonl`, extracting only
+   human and assistant turns (discarding tool calls and system reminders).
+2. Summarises each session with a local **Qwen3-4B-Instruct-2507**, into a JSON
+   contract: `title`, `area`, `learned`, `completed`, `next_steps`, `files`.
+3. Applies the same `redact()` — memory never stores a token in clear text.
+4. Writes to `observer-state.json` (0600) and merges into the encrypted index.
+5. A state file avoids reprocessing: each session is identified by
+   `(bytes, turns)`, so growing re-queues it automatically.
 
-### Medições
+### Measurements
 
-| Métrica | Valor |
+| Metric | Value |
 |---|---|
-| Modelo | Qwen3-4B-Instruct-2507 (já em cache) |
-| VRAM | ~8,2 GB de pico |
-| Tempo por sessão | 13–28 s (sessões de 20 a 700 turnos) |
-| Custo por sessão | R$ 0 — nenhuma chamada de rede |
-| Custo de um modelo hospedado | era exatamente o que estava travado |
+| Model | Qwen3-4B-Instruct-2507 (already cached) |
+| VRAM | ~8.2 GB peak |
+| Time per session | 13–28 s (sessions of 20 to 700 turns) |
+| Cost per session | 0 — no network call |
+| Cost of a hosted model | exactly what was blocked |
 
-### Dois ajustes que só apareceram rodando de verdade
+### Two adjustments that only appeared when running for real
 
-1. **Orçamento de tokens truncava o JSON.** Com `max_new_tokens=400`,
-   cerca de **60% das sessões falhavam** no parse — o JSON era cortado no meio
-   de uma string. Sessões longas produzem resumos longos (470–550 tokens
-   medidos). Corrigido para 900, com uma segunda tentativa mais concisa para o
-   resto.
-2. **`NameError` na primeira execução em lote.** Um refactor deixou `inputs`
-   fora de escopo na montagem da `Observation`. Os testes com stub não pegavam
-   porque substituíam o método inteiro; agora há test para o caminho real.
+1. **The token budget truncated the JSON.** With `max_new_tokens=400`, about
+   **60% of sessions failed** to parse — the JSON was cut mid-string. Long sessions
+   produce long summaries (470–550 tokens measured). Raised to 900, with a second,
+   more concise attempt for the remainder.
+2. **`NameError` on the first batch run.** A refactor left `inputs` out of scope
+   when assembling the `Observation`. The stub tests did not catch it because they
+   replaced the whole method; there is now a test for the real path.
 
-### Limites
+### Limits
 
-- Um resumo de 4B é **pior** que um de modelo grande. É bom o bastante para
-  "o que eu fiz nessa sessão e o que ficou pendente", não para reconstruir
-  raciocínio fino.
-- Consome a GPU. O serviço roda com `Nice=10` e I/O idle para não travar a
-  máquina. Veja abaixo como isso foi contido.
-- O modelo não é determinístico entre versões: mudar de modelo muda o estilo
-  das memórias.
+- A 4B summary is **worse** than one from a large model. Good enough for "what I
+  did in this session and what is pending", not for reconstructing fine reasoning.
+- It consumes the GPU. The service runs with `Nice=10` and idle I/O so it does not
+  stall the machine. See below for how that was contained.
+- The model is not deterministic across versions: changing the model changes the
+  style of the memories.
 
-### Disputa de RAM/VRAM — e como foi resolvida
+### RAM/VRAM contention — and how it was resolved
 
-Sintoma: `memory_search` retornava `Error executing tool` mesmo com o MCP
-aparecendo como `✔ Connected` no `claude mcp list`, e o `men search` na CLI
-morria com `CUDA error: out of memory`. O grafo tinha **15.832 de 16.311 MiB
-ocupados** por três processos do próprio pacote:
+Symptom: `memory_search` returned `Error executing tool` even with the MCP showing
+as `✔ Connected` in `claude mcp list`, and `men search` on the CLI died with
+`CUDA error: out of memory`. The graph had **15 832 of 16 311 MiB occupied** by
+three processes of this package:
 
-| Processo | VRAM retida | Por quê |
+| Process | VRAM retained | Why |
 |---|---|---|
-| `men observe --watch` | 11.252 MiB | carregava o 4B uma vez e o mantinha entre os polls de 5 min |
-| `server.py` (MCP) | 466 MiB | embedder residente para toda a sessão Claude |
-| `server.py` de outra sessão | 4.086 MiB | idem, sem liberação |
+| `men observe --watch` | 11 252 MiB | loaded the 4B once and kept it between 5-minute polls |
+| `server.py` (MCP) | 466 MiB | embedder resident for the whole Claude session |
+| `server.py` from another session | 4 086 MiB | same, with no release |
 
-O servidor MCP **conectava** porque o handshake não toca na GPU; ele morria na
-primeira chamada real, ao carregar o embedder. As correções, e o que cada uma
-de fato entregou — remedido em **2026-11-10**, porque a versão anterior desta
-seção afirmava mais do que a máquina fazia:
+The MCP server **connected** because the handshake does not touch the GPU; it died
+on the first real call, when loading the embedder. The fixes, and what each one
+actually delivered — re-measured **2026-11-10**, because an earlier version of this
+section claimed more than the machine did:
 
-| Correção | O que faz |
+| Fix | What it does |
 |---|---|
-| `release_observer` no fim de cada rodada | solta modelo + tokenizer, move as weights para a CPU e faz `gc` **antes** de `empty_cache` |
-| `resolve_device` por headroom | `cuda` só com ≥ 2,5 GB livres; abaixo disso, CPU em vez de OOM |
-| `WNNX_MEN_IDLE_EVICT` (600 s) | o MCP devolve o store ocioso; a próxima busca recarrega em ~1,2 s |
-| fold incremental | re-embeda **só** o que é novo (46 s → 1,1 s por rodada) e libera o embedder em **todos** os caminhos de saída |
+| `release_observer` at the end of each round | releases model + tokenizer, moves the weights to the CPU and runs `gc` **before** `empty_cache` |
+| `resolve_device` by headroom | `cuda` only with ≥ 2.5 GB free; below that, CPU instead of OOM |
+| `WNNX_MEN_IDLE_EVICT` (600 s) | the MCP returns the idle store; the next search reloads in ~1.2 s |
+| incremental fold | re-embeds **only** what is new (46 s → 1.1 s per round) and releases the embedder on **every** exit path |
 
-**A afirmação anterior — "11.252 → 0 MiB em repouso" — não se sustentava.**
-Medido em 2026-11-10 antes destas correções: o watcher ocioso segurava
-**4.752 MiB** com o log dizendo `released model (VRAM returned to the system)`
-a cada rodada. Duas causas, ambas reais:
+**The earlier claim — "11 252 → 0 MiB at rest" — did not hold.** Measured on
+2026-11-10 before these fixes: the idle watcher held **4 752 MiB** while the log
+said `released model (VRAM returned to the system)` every round. Two causes, both
+real:
 
-1. **`model = None` não devolve VRAM.** É o comportamento clássico do alocador
-   do PyTorch: a referência Python some, os blocos continuam *reservados* em
-   cache, e o driver segue reportando o processo como usuário da memória.
-   Só `torch.cuda.empty_cache()` devolve — e só funciona depois que o objeto
-   foi coletado. Medido, na ordem certa:
+1. **`model = None` does not return VRAM.** This is the classic PyTorch allocator
+   behaviour: the Python reference disappears, the blocks remain *reserved* in
+   cache, and the driver keeps reporting the process as a memory user. Only
+   `torch.cuda.empty_cache()` returns it — and only after the object has been
+   collected. Measured, in the right order:
 
    ```
-   carregar Qwen3-Embedding-0.6B ...... 1.225 MB alocados
-   del + gc.collect() ................. alocado=0, reservado=1.225 MB
-   torch.cuda.empty_cache() ........... reservado=0 (devolvido ao driver)
+   load Qwen3-Embedding-0.6B ......... 1 225 MB allocated
+   del + gc.collect() ................ allocated=0, reserved=1 225 MB
+   torch.cuda.empty_cache() .......... reserved=0 (returned to the driver)
    ```
 
-2. **O caminho comum nunca liberava.** `_fold_into_index` chamava
-   `store.load()` (que carrega o embedder) *antes* de verificar se havia algo
-   novo, e o `return` antecipado — o caminho da maioria dos polls — pulava a
-   liberação inteira. Agora a liberação está num `finally`.
+2. **The common path never released.** `_fold_into_index` called `store.load()`
+   (which loads the embedder) *before* checking whether there was anything new,
+   and the early `return` — the path of most polls — skipped the release entirely.
+   The release is now in a `finally`.
 
-**Efeito medido depois das correções** (mesma máquina, RTX 5060 Ti 16 GB):
+**Measured effect after the fixes** (same machine, RTX 5060 Ti 16 GB):
 
-| Momento | Observer ocioso | GPU livre |
+| Moment | Idle observer | GPU free |
 |---|---:|---:|
-| antes | 4.752 MiB | 1.194 MiB |
-| depois | **344 MiB** | **13.682 MiB** |
+| before | 4 752 MiB | 1 194 MiB |
+| after | **344 MiB** | **13 682 MiB** |
 
-Os 344 MiB restantes são o contexto CUDA do processo, não o modelo.
+The remaining 344 MiB is the process's CUDA context, not the model.
 
-### O que o OpenCL *não* custa
+### What OpenCL does *not* cost
 
-Foi preciso medir para não culpar o componente errado. Um contexto OpenCL
-vazio neste driver custa **128 MiB**; com o corpus de 4.842×1024 e os buffers
-de top-K, **~150 MiB**. O engine do Madhava não é a fonte da VRAM retida — o
-embedder em PyTorch é (1.225 MB). Sem essa medição, a correção teria ido para
-o lugar errado.
+It was necessary to measure this in order not to blame the wrong component. An
+empty OpenCL context on this driver costs **128 MiB**; with the 4 842×1024 corpus
+and the top-K buffers, **~150 MiB**. The Madhava engine is not the source of the
+retained VRAM — the PyTorch embedder is (1 225 MB). Without that measurement the
+fix would have gone to the wrong place.
 
-### Dívida conhecida no Madhava
+### Known debt in Madhava
 
-`SpeedEngine::~SpeedEngine()` está vazio (`src/speed_cpu.cpp:146`) e
-`free_gpu_impl()` — que existe e está correto em `speed_opencl.cpp:675` —
-**nunca é chamado em lugar nenhum**. Não vaza de forma acumulativa (medido:
-criar e destruir 5 engines estabiliza em ~150 MB), mas significa que destruir
-um engine não devolve os buffers OpenCL. Com ~150 MiB por contexto, isso pesa
-quando há vários engines vivos: o `Store.commitment()` constrói um segundo
-engine L2 sob demanda e nunca o libera.
+`SpeedEngine::~SpeedEngine()` is empty (`src/speed_cpu.cpp:146`) and
+`free_gpu_impl()` — which exists and is correct in `speed_opencl.cpp:675` — is
+**never called anywhere**. It does not leak cumulatively (measured: creating and
+destroying 5 engines stabilises at ~150 MB), but it means destroying an engine
+does not return the OpenCL buffers. At ~150 MiB per context, that matters when
+several engines are alive: `Store.commitment()` builds a second L2 engine on
+demand and never frees it.
 
 ---
 
-## Relevância: usando a exatidão do Madhava para ranquear melhor
+## Relevance: using Madhava's exactness to rank better
 
-Problema concreto: um prompt seu (`"analyze o benchmark de forma profunda"`) é
-um **pedido**. Uma observação (`"recall subiu de 0.87 para 0.99 após aumentar
-stage1_dim para 128"`) é um **achado**. Os dois ficam perto de uma consulta
-sobre benchmarks, então a similaridade de cosseno coloca o pedido na frente —
-ao contrário do que você quer lembrar.
+Concrete problem: one of your prompts (`"analyze the benchmark deeply"`) is a
+**request**. An observation (`"recall went from 0.87 to 0.99 after raising
+stage1_dim to 128"`) is a **finding**. Both sit close to a query about benchmarks,
+so cosine similarity puts the request first — the opposite of what you want to
+remember.
 
-### Duas tentativas que falharam (medidas, não supostas)
+### Two attempts that failed (measured, not assumed)
 
-| Abordagem | Resultado |
+| Approach | Result |
 |---|---|
-| Pesar os vetores no índice + motor `speed` | **ignora os pesos** — o speed engine renormaliza internamente |
-| Pesar os vetores no índice + motor L2 estagiado | honra os pesos, mas o bound de Cauchy-Schwarz assume vetor unitário: **recall caiu para 0,83** |
+| Weight the vectors in the index + `speed` engine | **ignores the weights** — the speed engine renormalises internally |
+| Weight the vectors in the index + staged L2 engine | honours the weights, but the Cauchy-Schwarz bound assumes a unit vector: **recall dropped to 0.83** |
 
-A segunda é a perigosa: o bound reportava `0 violations` enquanto errava.
+The second is the dangerous one: the bound reported `0 violations` while being
+wrong.
 
-### O que é feito
+### What is done
 
-O índice guarda **vetores unitários sem peso** (a exatidão do Madhava vale
-integralmente). A reponderação acontece na consulta, com certificado:
+The index stores **unweighted unit vectors** (Madhava's exactness applies in
+full). Reweighting happens at query time, with a certificate:
 
-1. recupera o top-N exato por cosseno — a garantia do motor
-2. pontua esses N por **peso × cosseno** — aritmética exata em Python
-3. mantém o top-k
-4. **prova** que nada de fora pode entrar: `max_weight × cosseno_do_N-ésimo < k-ésimo_score`
+1. retrieve the exact top-N by cosine — the engine's guarantee
+2. score those N by **weight × cosine** — exact arithmetic in Python
+3. keep the top-k
+4. **prove** that nothing outside can enter: `max_weight × cosine_of_Nth < kth_score`
 
-O passo 4 é a parte que dá para auditar: se um documento ficou abaixo do
-N-ésimo recuperado, seu score ponderado é no máximo `max_weight × c_N`. Se o
-k-ésimo escolhido vence isso, nada de fora o desloca. O certificado imprime os
-dois números — e diz `proven: false` em vez de mentir quando não dá.
+Step 4 is the auditable part: if a document ranked below the N-th retrieved, its
+weighted score is at most `max_weight × c_N`. If the k-th chosen beats that,
+nothing outside displaces it. The certificate prints both numbers — and says
+`proven: false` instead of lying when it cannot.
 
-### Resultado medido
+### Measured result
 
-60 consultas reais, k=10, **mesmo índice** (medição original):
+60 real queries, k=10, **same index** (original measurement):
 
-| Política | memórias destiladas no top-10 | certificado |
+| Policy | distilled memories in the top-10 | certificate |
 |---|---|---|
 | `neutral` | 162 | 60/60 |
 | `balanced` | **300** (+85%) | 60/60 |
 
-O recall do motor permanece **1,000**. Custo: profundidade de recuperação
-12 em vez de 10, ~1,5 ms/consulta.
+Engine recall stays **1.000**. Cost: retrieval depth 12 instead of 10, ~1.5 ms per
+query.
 
-**Re-medido em 2026-11-08 — o custo é maior do que parecia.** 40 consultas
-reais, k=15, este índice:
+**Re-measured 2026-11-08 — the cost is larger than it looked.** 40 real queries,
+k=15, this index:
 
-| Política | top-1 correto | posição mediana do doc exato | certificado |
+| Policy | correct top-1 | median position of the exact doc | certificate |
 |---|---|---|---|
 | `neutral` | **39/40** | **1** | 39/40 |
 | `balanced` | 13/40 | 3 | 35/40 |
 
-A margem entre o 1º e o 2º colocado é estável (mediana 0,201, nenhum empate
-abaixo de 0,01), e as duas políticas usam a mesma profundidade (60 em k=15) —
-nada disso é ruído de desempate. A razão de peso `observer`/`user-prompt` é
-1,5x: qualquer documento de fonte privilegiada com cosseno a menos de 1,5x do
-vencedor o ultrapassa. O `balanced` ganha curadoria e paga **top-1 errado em
-2 de cada 3 consultas**. Por isso o default passou a ser `neutral`;
-`balanced` continua disponível por nome para quem quiser a curadoria.
+The margin between 1st and 2nd place is stable (median 0.201, no tie below 0.01),
+and both policies use the same depth (60 at k=15) — none of this is tie-breaking
+noise. The `observer`/`user-prompt` weight ratio is 1.5×: any document from the
+privileged source with a cosine within a factor of 1.5 of the winner overtakes it.
+`balanced` gains curation and pays with a **wrong top-1 in 2 of every 3 queries**.
+That is why the default became `neutral`; `balanced` remains available by name for
+those who want the curation.
 
-### Duas coisas medidas e descartadas
+### Two things measured and discarded
 
-- **Cross-encoder (`bge-reranker-v2-m3`)**: 71 → 70 memórias destiladas em 20
-  consultas, a **1156 ms** por consulta. Não entrou.
-- **Diversidade MMR**: com λ=0.12 deu −1, com λ=0.25 deu 0. A redundância que
-  *parece* ruim (`"voce deve fazer..."` aparece 175 vezes) já está bem separada
-  por cosseno. O código existe, `DIVERSITY_LAMBDA = 0.0`.
+- **Cross-encoder (`bge-reranker-v2-m3`)**: 71 → 70 distilled memories over 20
+  queries, at **1 156 ms** per query. Not adopted.
+- **MMR diversity**: λ=0.12 gave −1, λ=0.25 gave 0. The redundancy that *looks*
+  bad (`"you should do..."` appears 175 times) is already well separated by
+  cosine. The code exists, `DIVERSITY_LAMBDA = 0.0`.
 
-### O limite honesto
+### The honest limit
 
-Pesos consertam **ranking**, não **cobertura**. Se a memória que responde à sua
-pergunta não está entre as 12 melhores por cosseno, nenhum peso a traz. Medido:
-para `"recall do madhava subiu"`, a melhor observação pontua 0,497 contra 0,633
-do 10º colocado — uma lacuna de 0,14 que peso nenhum fecha. A resposta para
-isso é mais memória, não melhor ordenação.
+Weights fix **ranking**, not **coverage**. If the memory that answers your
+question is not among the 12 best by cosine, no weight brings it. Measured: for
+`"madhava recall went up"`, the best observation scores 0.497 against 0.633 for
+the 10th place — a gap of 0.14 that no weight closes. The answer to that is more
+memory, not better ordering.
 
-Para inspecionar as políticas: `men relevance`.
+To inspect the policies: `men relevance`.
 
 ---
 
 ## AAR — Agent Action Receipt
 
-O Madhava prova *retrieval*. O AAR prova *comportamento do agente*. São coisas
-diferentes e a maior parte do discurso de "IA auditável" confunde as duas.
+Madhava proves *retrieval*. AAR proves *agent behaviour*. They are different
+things, and most of the "auditable AI" discourse conflates the two.
 
-| | Madhava sozinho | com AAR |
+| | Madhava alone | with AAR |
 |---|---|---|
-| Prova | a busca estava completa | o agente fez a ação X, com parâmetros P, recebeu O, e depois fez Y |
-| Foco | retrieval | qualquer ação: busca, ferramenta, decisão, pagamento |
-| Caminho positivo | top-K correto | o que o agente fez |
-| Caminho negativo | o que não foi excluído errado | o que o agente **não** fez |
+| Proves | the search was complete | the agent performed action X, with parameters P, received O, and then did Y |
+| Focus | retrieval | any action: search, tool, decision, payment |
+| Positive path | correct top-K | what the agent did |
+| Negative path | what was not wrongly excluded | what the agent did **not** do |
 
-### Fluxo
+### Flow
 
 ```
-agente chama memory_search
-   -> Madhava executa (top-K exato)
-   -> devolve resultado + AuditCommitment
-   -> middleware AAR monta o recibo
-   -> grava no ledger encadeado (0600)
-   -> devolve resultado + recibo ao agente
+agent calls memory_search
+   -> Madhava executes (exact top-K)
+   -> returns result + AuditCommitment
+   -> AAR middleware assembles the receipt
+   -> writes to the chained ledger (0600)
+   -> returns result + receipt to the agent
 ```
 
-O `AuditCommitment` do Madhava vai **dentro** do recibo (`commitment_digest`).
-Sem isso o recibo prova o que o agente diz que aconteceu, não o que o motor fez.
+Madhava's `AuditCommitment` goes **inside** the receipt (`commitment_digest`).
+Without it, the receipt proves what the agent says happened, not what the engine
+did.
 
-### Estrutura
+### Structure
 
 ```json
 {
@@ -494,45 +495,45 @@ Sem isso o recibo prova o que o agente diz que aconteceu, não o que o motor fez
 }
 ```
 
-### Duas decisões que valem explicar
+### Two decisions worth explaining
 
-**A query não é gravada, só o digest.** Um recibo é audit trail, não keylogger.
-O `query_digest` amarra o recibo à consulta sem guardar o texto, que pode
-conter segredo.
+**The query is not recorded, only the digest.** A receipt is an audit trail, not a
+keylogger. `query_digest` binds the receipt to the query without storing text that
+may contain a secret.
 
-**O modo de cobertura é derivado, nunca presumido.** Neste corpus o motor
-examina todos os 4.815 candidatos e não poda nada. O recibo diz
-`exhaustive-scan` e explica: completude aqui é varredura exaustiva, não
-certificado de poda Cauchy-Schwarz. Um recibo anunciando "12.345 documentos
-excluídos, todos provados" seria mentira. Se a poda acontecer, o modo vira
-`pruned-with-proof` e os números aparecem.
+**The coverage mode is derived, never presumed.** On this corpus the engine
+examines all 4 815 candidates and prunes nothing. The receipt says
+`exhaustive-scan` and explains: completeness here is an exhaustive scan, not a
+Cauchy-Schwarz pruning certificate. A receipt announcing "12 345 documents
+excluded, all proven" would be a lie. If pruning does happen, the mode becomes
+`pruned-with-proof` and the numbers appear.
 
-### Uso
+### Usage
 
 ```bash
-men receipts              # últimos recibos
-men receipts --verify     # verifica a cadeia
-men log                   # atividade do MCP: inicializações e recuperações
+men receipts              # latest receipts
+men receipts --verify     # verifies the chain
+men log                   # MCP activity: startups and retrievals
 ```
 
 ### Statusline
 
-O Claude Code chama o comando da statusline a cada atualização da tela, então
-ele precisa ser barato. `men statusline` lê três coisas e nada mais: o
-manifest (JSON), as últimas linhas do log e o `nvidia-smi` — sem importar
-torch, numpy ou carregar o índice.
+Claude Code calls the statusline command on every screen refresh, so it has to be
+cheap. `men statusline` reads three things and nothing else: the manifest (JSON),
+the last lines of the log, and `nvidia-smi` — without importing torch, numpy or
+loading the index.
 
 ```bash
-men statusline            # 🧠 men 4819 · gpu · 14.9GB livre · 3 busca(s)
-men statusline --verbose  # + caminho do índice, dim e nº de inicializações
+men statusline            # 🧠 men 4819 · gpu · 14.9GB free · 3 search(es)
+men statusline --verbose  # + index path, dim and number of startups
 ```
 
-O campo `gpu`/`cpu` usa a **mesma regra do embedder** (`resolve_device`): cuda
-só quando há VRAM suficiente, e `WNNX_MEN_DEVICE=cpu|cuda` força a escolha. É
-o mesmo valor que o `startup` grava no log, então statusline e `men log`
-nunca discordam.
+The `gpu`/`cpu` field uses the **same rule as the embedder** (`resolve_device`):
+cuda only when there is enough VRAM, and `WNNX_MEN_DEVICE=cpu|cuda` forces the
+choice. It is the same value the `startup` entry writes to the log, so statusline
+and `men log` never disagree.
 
-Instalação em `~/.claude/settings.json`:
+Installation in `~/.claude/settings.json`:
 
 ```json
 {
@@ -543,96 +544,97 @@ Instalação em `~/.claude/settings.json`:
 }
 ```
 
-> **Nota de desempenho — e por que agora existe um binário nativo.**
+> **Performance note — and why there is now a native binary.**
 >
-> O comando em si custa ~20 ms, mas o que se mede na parede são **~0,83 s**:
-> nesta máquina um `torchvision_fix.pth` em `~/.local/lib/python3.10/site-packages`
-> faz `import torch` em *todo* processo Python do usuário. O `-S` não resolve,
-> porque `men` é um console-script e não repassa a flag ao interpretador.
+> The command itself costs ~20 ms, but what is measured on the wall is **~0.83 s**:
+> on this machine a `torchvision_fix.pth` in
+> `~/.local/lib/python3.10/site-packages` makes `import torch` run in *every*
+> Python process of the user. `-S` does not help, because `men` is a console
+> script and does not pass the flag to the interpreter.
 >
-> Isso importa porque a statusline do Claude Code é re-executada **a cada
-> atualização de tela**. Por isso existe `native/men_status.cpp`: mesma linha,
-> mesma regra de dispositivo, lidos dos mesmos três arquivos, sem interpretador.
+> This matters because Claude Code's statusline is re-executed **on every screen
+> refresh**. Hence `native/men_status.cpp`: same line, same device rule, read from
+> the same three files, without an interpreter.
 >
-> | Caminho | Por chamada |
+> | Path | Per call |
 > |---|---:|
-> | `men statusline` (Python) | 0,83 s |
-> | `native/men_status` (C++) | **0,025 s** |
-> | statusline completo do workspace, com o nativo | **0,03 s** |
+> | `men statusline` (Python) | 0.83 s |
+> | `native/men_status` (C++) | **0.025 s** |
+> | full workspace statusline, with the native one | **0.03 s** |
 >
 > ```bash
-> cd native && make && make install     # instala em ~/.winnex-men/bin/men_status
-> make test                             # falha se a saída divergir do Python
+> cd native && make && make install     # installs to ~/.winnex-men/bin/men_status
+> make test                             # fails if the output diverges from Python
 > ```
 >
-> O `men statusline` do Python delega ao binário quando ele existe
-> (`WNNX_MEN_STATUS_BIN` ou `native/men_status`) e continua funcionando sem ele.
-> `make test` compara os dois e **falha** em qualquer divergência: uma statusline
-> que mente é pior que uma lenta.
+> The Python `men statusline` delegates to the binary when it exists
+> (`WNNX_MEN_STATUS_BIN` or `native/men_status`) and keeps working without it.
+> `make test` compares the two and **fails** on any divergence: a statusline that
+> lies is worse than a slow one.
 
-### Log de atividade
+### Activity log
 
-Os recibos são a prova auditável; o log é o que se **olha** para saber o que
-o MCP andou fazendo. É escrito no início de cada sessão e a cada
-`memory_search`, em `~/.winnex-men/men.log` (0600, uma linha JSON por evento):
+Receipts are the auditable proof; the log is what you **look at** to know what the
+MCP has been doing. It is written at the start of each session and on every
+`memory_search`, to `~/.winnex-men/men.log` (0600, one JSON line per event):
 
 ```bash
-men log                   # últimos 30 eventos
-men log --event search    # só recuperações
-men log --event startup   # só inicializações
+men log                   # last 30 events
+men log --event search    # retrievals only
+men log --event startup   # startups only
 ```
 
 ```
-2026-11-08 07:11:22  STARTUP  4819 memórias · dim=1024 · claude-mem=263, user-prompt=4550, observer=6
-                      modelo=Qwen/Qwen3-Embedding-0.6B · construído=2026-11-08T06:35:27
-2026-11-08 07:11:25  BUSCA    34.8ms · 2 resultado(s) · ✔ violações=0 · índice=4819
+2026-11-08 07:11:22  STARTUP  4819 memories · dim=1024 · claude-mem=263, user-prompt=4550, observer=6
+                      model=Qwen/Qwen3-Embedding-0.6B · built=2026-11-08T06:35:27
+2026-11-08 07:11:25  SEARCH   34.8ms · 2 result(s) · ✔ violations=0 · index=4819
                       top=0.391 · user-prompt · prompt:3332, prompt:3301 · q#a0b097ce229c
 ```
 
-O texto da query **não** é gravado — só um digest de 12 caracteres, para
-correlacionar chamadas repetidas. É o mesmo contrato dos recibos: um registro
-auditável, não um keylogger.
+The query text is **not** recorded — only a 12-character digest, to correlate
+repeated calls. Same contract as the receipts: an auditable record, not a
+keylogger.
 
-O log vai para arquivo porque o MCP fala stdio com o Claude Code; escrever em
-stdout corromperia o protocolo. Também sai em stderr, que é seguro. Para
-desligar: `WNNX_MEN_LOG_ENABLED=0`. Para outro caminho: `WNNX_MEN_LOG`.
+The log goes to a file because the MCP speaks stdio with Claude Code; writing to
+stdout would corrupt the protocol. It also goes to stderr, which is safe. To
+disable: `WNNX_MEN_LOG_ENABLED=0`. For another path: `WNNX_MEN_LOG`.
 
-Ferramenta MCP: `memory_receipt_verify`.
+MCP tool: `memory_receipt_verify`.
 
-### Integridade da cadeia
+### Chain integrity
 
-Cada recibo commita o hash do anterior. Editar, reordenar ou apagar um recibo
-quebra a verificação. Testado: mudar `outcome.returned` de 3 para 999 produz
-`"receipt 1: content does not match its chain hash"`.
+Each receipt commits the hash of the previous one. Editing, reordering or deleting
+a receipt breaks verification. Tested: changing `outcome.returned` from 3 to 999
+produces `"receipt 1: content does not match its chain hash"`.
 
-Isso não é WORM de hardware — é uma cadeia detectável. Para prova legal você
-ainda quer assinatura Ed25519 (que o `tracer-gov` já tem) e storage
-append-only real.
+This is not hardware WORM — it is a detectable chain. For legal proof you still
+want an Ed25519 signature (which `tracer-gov` already has) and real append-only
+storage.
 
-## Licença
+## Licence
 
-BSL 1.1 — mesma do `winnex-madhava`.
+BSL 1.1 — the same as `winnex-madhava`.
 
 ---
 
-## Inicialização automática
+## Automatic startup
 
-Duas coisas sobem sozinhas, e as duas foram verificadas:
+Two things start on their own, and both were verified:
 
-**1. O servidor MCP está no escopo `user`** — fica disponível em **todos** os
-projetos, não só neste workspace:
+**1. The MCP server is in the `user` scope** — available in **all** projects, not
+just this workspace:
 
 ```bash
 claude mcp get winnex-men     # → Scope: User config (available in all your projects)
 ```
 
-**2. O observador roda como serviço de usuário**, habilitado e com `Linger=yes`
-(o `loginctl` já estava ativo), então sobe no boot sem precisar de login:
+**2. The observer runs as a user service**, enabled with `Linger=yes` (`loginctl`
+was already active), so it comes up at boot without a login:
 
 ```bash
 systemctl --user is-enabled winnex-men-observer   # → enabled
 systemctl --user status winnex-men-observer
 ```
 
-O serviço espera a GPU liberar (até 30 min) em vez de morrer com OOM quando
-outro processo — um treino, um jogo, um lote manual — está usando a placa.
+The service waits for the GPU to free up (up to 30 min) rather than dying with OOM
+when another process — a training run, a game, a manual batch — is using the card.
