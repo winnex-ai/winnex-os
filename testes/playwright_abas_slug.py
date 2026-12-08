@@ -38,7 +38,8 @@ from pathlib import Path
 from playwright.sync_api import sync_playwright
 
 BASE = os.environ.get("WINNEX_GATEWAY", "http://10.100.0.1:8084")
-SESSOES = Path(os.environ.get("WNNEX_SESSOES", "/home/wnnx_user/.winnex-agent/sessions"))
+SESSOES = Path(os.environ.get("WNNEX_SESSOES",
+                                 str(Path.home() / ".winnex-agent" / "sessions")))
 SENHA = "FrontEndDeTeste123"
 
 falhas: list[str] = []

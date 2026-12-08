@@ -27,7 +27,7 @@ fi
 
 # O CAMINHO NAO VAI ESCRITO NO HOOK. ELE E RESOLVIDO NA HORA DE RODAR.
 #
-# MEDIDO 2026-11-19: o hook gravava `exec "/home/wnnx_user/zenodo/winnex-code-cpp/
+# MEDIDO 2026-11-19: o hook gravava `exec "<árvore>/
 # tools/pre-commit-audit.sh"` — o caminho de ANTES da migracao para esta arvore.
 # Depois da mudanca todo `git commit` passou a falhar com
 #

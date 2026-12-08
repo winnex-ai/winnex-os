@@ -53,9 +53,12 @@ IMAGENS = {"X": "winnex-code-cpp:xy", "F": "winnex-code-cpp:xy",
            "Y": "men-exp:real", "M": "men-exp:real"}
 
 MEN_VENV = "/tmp/men_venv"
-MEN_HOME = "/home/wnnx_user/.winnex-men"
-MEN_SRC = "/home/wnnx_user/zenodo/winnex-claude-men"
-MEN_HF = "/home/wnnx_user/.cache/huggingface"
+MEN_HOME = os.environ.get("WINNEX_MEN_HOME",
+                       os.path.join(os.path.expanduser("~"), ".winnex-men"))
+MEN_SRC = os.environ.get("WINNEX_MEN_SRC",
+                      os.path.join(os.path.expanduser("~"), "winnex-claude-men"))
+MEN_HF = os.environ.get("HF_HOME",
+                      os.path.join(os.path.expanduser("~"), ".cache", "huggingface"))
 MEN_CONFIG = str(Path(__file__).parent / "mcp_container.json")
 
 # ---------------------------------------------------------------------------

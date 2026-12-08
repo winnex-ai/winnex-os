@@ -6,6 +6,7 @@ and the npm package — so a local file cannot make either side pass for the
 wrong reason. Both talk to the same DeepSeek endpoint with the same key, and
 both run one task per container so no task inherits another's state.
 """
+import os
 import json, os, subprocess, sys, time
 
 ENDPOINT = "http://host.docker.internal:3462"
@@ -164,7 +165,7 @@ def main():
                                    "seconds": secs, "detail": detail})
             print(f"  {agent:7} {tid:3} {'PASS' if ok else 'FAIL'}  {secs:5.1f}s  {detail[:60]}", flush=True)
 
-    json.dump(results, open("/home/wnnx_user/zenodo/winnex-code-cpp/bench/compare/result.json", "w"), indent=2)
+    json.dump(results, open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "result.json"), "w"), indent=2)
     print()
     for agent, items in results.items():
         ok = sum(1 for r in items if r["ok"])

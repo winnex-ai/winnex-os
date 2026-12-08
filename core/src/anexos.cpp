@@ -70,9 +70,95 @@
 #include "winnex/memory_index.hpp"
 #include "winnex/documento.hpp"
 #include "winnex/ocr.hpp"
+#include "winnex/http.hpp"
 
 namespace winnex {
 namespace {
+
+// ── O VETOR DA PERGUNTA, EMBEDDADO DE VERDADE (2026-12-08) ─────────────────
+//
+// O DEFEITO QUE ISTO FECHA, medido: o `.wnxc` guarda `[consulta][trecho 1]…
+// [trecho N]`, e `buscar_madhava` IGNORA o texto da pergunta por contrato —
+// *"the query text is not used: the vector is the query"*. Ou seja: o ranking
+// sai inteiro do `vetores.front()`.
+//
+// Para um arquivo montado POR TURNO (o caso do anexo), esse vetor é a pergunta
+// daquele turno (`embed_vetores.py:1059`, `INSTRUCAO + pergunta`) e está certo.
+//
+// Para o CORPUS — um arquivo pré-construído uma vez — `vetores.front()` é a
+// pergunta que existia no dia em que ele foi gerado. Toda pergunta, de "olis"
+// a "qual a capital da França", era ranqueada contra **aquela** pergunta, e a
+// resposta vinha sempre sobre rios de Goiás. Reproduzido: `winnex-code
+// --vetores core/corpus.wnxc … "ola"` devolvia os rios.
+//
+// A correção é embeddar a pergunta AQUI, com o MESMO prefixo de instrução que
+// a ingestão usa — o vetor só é comparável se o prefixo for o mesmo, e é por
+// isso que a constante vem copiada com a origem citada em vez de inventada.
+//
+// A QUEDA É DECLARADA, NÃO SILENCIOSA: sem encoder, devolve vazio e o chamador
+// usa o vetor do arquivo — o comportamento anterior — e diz isso no `[diag]`.
+// Um fallback que ninguém vê é a forma que esta árvore mais corrigiu.
+std::vector<float> vetor_da_pergunta(const std::string& pergunta) {
+    if (pergunta.empty()) return {};
+    const char* url = std::getenv("WINNEX_EMBED_URL");
+    if (url == nullptr || *url == '\0') return {};
+
+    // IDÊNTICO a `gateway/embed_vetores.py:320` — o prefixo vai só no lado da
+    // consulta, e trocar uma palavra aqui desloca o vetor de espaço.
+    static const char* kInstrucao =
+        "Instruct: Given a query, retrieve passages that answer it.\nQuery: ";
+
+    std::string texto = kInstrucao;
+    texto += pergunta;
+
+    std::string corpo = "{\"input\":[\"";
+    for (const unsigned char c : texto) {
+        if (c == '"' || c == '\\') { corpo += '\\'; corpo += static_cast<char>(c); }
+        else if (c == '\n') corpo += "\\n";
+        else if (c < 0x20) { /* fora de controle */ }
+        else corpo += static_cast<char>(c);
+    }
+    corpo += "\"],\"model\":\"embedding\"}";
+
+    std::string base = url;
+    if (base.size() >= 3 && base.compare(base.size() - 3, 3, "/v1") == 0) {
+        base.erase(base.size() - 3);   // `/v1/v1/embeddings` é o defeito de URL
+    }
+    while (!base.empty() && base.back() == '/') base.pop_back();
+
+    try {
+        const auto resposta = winnex::post(base + "/v1/embeddings", corpo,
+                                           Headers{{"content-type", "application/json"}},
+                                           120);
+        if (resposta.status != 200) return {};
+        const auto j = nlohmann::json::parse(resposta.body, nullptr, false);
+        if (j.is_discarded() || !j.contains("data") || !j["data"].is_array() ||
+            j["data"].empty()) {
+            return {};
+        }
+        const auto& emb = j["data"][0]["embedding"];
+        if (!emb.is_array() || emb.empty()) return {};
+        std::vector<float> v;
+        v.reserve(emb.size());
+        double soma = 0.0;
+        for (const auto& x : emb) {
+            if (!x.is_number()) return {};
+            const float f = x.get<float>();
+            v.push_back(f);
+            soma += static_cast<double>(f) * static_cast<double>(f);
+        }
+        // O contrato do Madhava é norma 1 (`normalize_input = false` lá, e o
+        // bound assume isso). O sg-core já devolve normalizado; normalizar de
+        // novo aqui é barato e torna o vetor correto mesmo que a rota mude.
+        if (soma > 0.0) {
+            const float inv = static_cast<float>(1.0 / std::sqrt(soma));
+            for (auto& f : v) f *= inv;
+        }
+        return v;
+    } catch (const std::exception&) {
+        return {};
+    }
+}
 
 // VALID UTF-8 OR NOTHING.
 //
@@ -2052,7 +2138,28 @@ std::string RegistroAnexos::bloco_para_prompt_dos_trechos(
                         [](unsigned char c) { return std::isxdigit(c) != 0; });
         return eh_sha ? 1 : 2;   // 1 = anexo, 2 = corpus
     };
-    const auto r = buscar_madhava(docs, pergunta, vetores.front(),
+    // ── QUAL VETOR É A PERGUNTA? ────────────────────────────────────────
+    //
+    // `vetores.front()` só é a pergunta quando o arquivo foi montado NESTE
+    // turno. Para o corpus, ele é a pergunta do dia em que o corpus nasceu —
+    // e era por isso que "ola" devolvia rios. O encoder manda; o arquivo é a
+    // queda declarada.
+    std::vector<float> vetor_pergunta = vetor_da_pergunta(pergunta);
+    const char* de_onde = "encoder";
+    if (vetor_pergunta.empty() || vetor_pergunta.size() != vetores.front().size()) {
+        if (!vetor_pergunta.empty()) {
+            // Dimensão diferente = dois modelos diferentes no caminho. Usar o
+            // vetor do encoder faria o Madhava recusar por dimensão; usar o do
+            // arquivo mantém o turno de pé, com o ranking antigo.
+            de_onde = "arquivo (encoder devolveu dimensao diferente)";
+        } else {
+            de_onde = "arquivo (encoder indisponivel)";
+        }
+        vetor_pergunta = vetores.front();
+    }
+    std::fprintf(stderr, "  [diag] vetor da pergunta: %s\n", de_onde);
+
+    const auto r = buscar_madhava(docs, pergunta, vetor_pergunta,
                                   static_cast<int>(docs.size()));
     // ── O ANEXO É RANQUEADO NO PRÓPRIO CONJUNTO (2026-12-02) ─────────────
     //
@@ -2085,7 +2192,7 @@ std::string RegistroAnexos::bloco_para_prompt_dos_trechos(
             if (origem_do_documento(dono[idx]) == 1) so_anexo.push_back(d);
         }
         if (!so_anexo.empty() && so_anexo.size() < docs.size()) {
-            const auto ra = buscar_madhava(so_anexo, pergunta, vetores.front(),
+            const auto ra = buscar_madhava(so_anexo, pergunta, vetor_pergunta,
                                            static_cast<int>(so_anexo.size()));
             if (ra.erro.empty() && !ra.resultados.empty()) {
                 decltype(resultados) intercalado = ra.resultados;
@@ -2140,11 +2247,76 @@ std::string RegistroAnexos::bloco_para_prompt_dos_trechos(
                  std::to_string(resultados.front().pontuacao).substr(0, 5) +
                  " de similaridade, abaixo do piso de assunto desta base. ";
         aviso += "Nenhum trecho foi incluído porque nenhum responde à pergunta.\n\n";
+        // ── OS ASSUNTOS SÃO DO ARQUIVO, NÃO DA MEMÓRIA DO MODELO ─────────
+        //
+        // MEDIDO 2026-12-08, e é o que fechou o caso do "ola": com o vetor da
+        // pergunta já vindo do encoder, a recusa passou a acontecer — e veio
+        // assim, no demo:
+        //
+        //   "A base cobre assuntos como análise de água, IRS, projetos de
+        //    escada, anexos, memórias de sessão e notas de projeto, mas não
+        //    aborda a pergunta em questão."
+        //
+        // NENHUM desses assuntos está no corpus. A base é Goiás, rios,
+        // bacias e história. O modelo não mentiu por gosto: os trechos foram
+        // cortados do prompt justamente porque não serviam, e a instrução
+        // pedia "liste os assuntos que a base cobre, SE SOUBER". Ele não
+        // sabia — e preencheu com o que estava à mão, que era a árvore do
+        // projeto (arquivos de análise de água, IRS, escada, notas).
+        //
+        // A lista certa sempre esteve no arquivo: `shas[d]` é o nome do
+        // documento (ou o sha256, para anexo), e `dono[i]` diz a qual
+        // documento cada trecho pertence. Nomear a partir do índice tem uma
+        // vantagem que nenhuma instrução tem: o visitante pode CONFERIR.
+        auto assunto_do_chunk = [&](std::size_t i) -> std::string {
+            if (i >= dono.size()) return {};
+            const std::size_t d = dono[i];
+            if (d < shas.size() && !shas[d].empty()) {
+                const std::string& v = shas[d];
+                const bool eh_sha = v.size() == 64 &&
+                    std::all_of(v.begin(), v.end(), [](unsigned char c) {
+                        return std::isxdigit(c) != 0;
+                    });
+                if (!eh_sha) return v;   // nome de arquivo do corpus
+            }
+            const std::size_t alvo = mapa_dono.empty()
+                ? d : (d < mapa_dono.size() ? mapa_dono[d] : anexos_.size());
+            if (alvo < anexos_.size()) return anexos_[alvo].nome;
+            return {};
+        };
+        std::vector<std::string> assuntos;
+        for (std::size_t i = 0; i < textos.size(); i++) {
+            const std::string nome = assunto_do_chunk(i);
+            if (nome.empty()) continue;
+            bool repetido = false;
+            for (const auto& a : assuntos) {
+                if (a == nome) { repetido = true; break; }
+            }
+            if (!repetido) assuntos.push_back(nome);
+        }
+        if (!assuntos.empty()) {
+            // UM TETO, porque um corpus de 200 documentos não cabe numa
+            // frase — mas o resto é CONTADO, não escondido.
+            constexpr std::size_t kMostrados = 10;
+            aviso += "Os documentos indexados nesta base são: ";
+            for (std::size_t i = 0; i < assuntos.size() && i < kMostrados; i++) {
+                if (i > 0) aviso += ", ";
+                aviso += assuntos[i];
+            }
+            if (assuntos.size() > kMostrados) {
+                aviso += " e mais " + std::to_string(assuntos.size() - kMostrados);
+            }
+            aviso += ".\n\n";
+            aviso += "Se for listar assuntos, use EXATAMENTE estes nomes, como "
+                     "estão escritos acima — eles vêm do índice do arquivo. "
+                     "Não acrescente assunto que não esteja nesta lista, e "
+                     "não deduza o conteúdo da base pelo resto do contexto: "
+                     "o que está acima é tudo o que você sabe sobre ela.\n";
+        }
         aviso += "Responda UMA frase dizendo que o material disponível não "
-                 "contém a resposta, e liste os assuntos que a base cobre, se "
-                 "souber. Não responda de conhecimento próprio: o visitante "
-                 "está no modo determinístico justamente para não receber "
-                 "resposta que a base não sustenta.\n";
+                 "contém a resposta. Não responda de conhecimento próprio: o "
+                 "visitante está no modo determinístico justamente para não "
+                 "receber resposta que a base não sustenta.\n";
         return aviso;
     }
 
@@ -2186,13 +2358,43 @@ std::string RegistroAnexos::bloco_para_prompt_dos_trechos(
     // custa um turno inteiro de ferramenta perdida — e o caminho que ele
     // inventa não existe.
     //
-    // O que o bloco tem de dizer: (a) o texto abaixo É o documento, (b) são
-    // os trechos que respondem à pergunta, (c) não há arquivo a abrir.
-    bloco += "O texto abaixo É o conteúdo dos documentos anexados, já extraído "
-             "e escolhido por similaridade com a pergunta. Não há arquivo a "
-             "abrir: responda com o que está aqui. Se a pergunta exigir um "
-             "trecho que não está nestes excertos, diga o que falta em vez de "
-             "procurar o arquivo.\n\n";
+    // O QUE O BLOCO TEM DE DIZER: (a) o texto abaixo É o conteúdo, (b) são
+    // os trechos que casaram com a pergunta, (c) não há arquivo a abrir — e
+    // (d) que são TRECHOS DE UMA BASE, não o acervo inteiro de um assunto.
+    //
+    // ── A CONTRADIÇÃO QUE ENSINOU O MODELO A CHAMAR O CORPUS DE FRAGMENTO ─
+    //
+    // MEDIDO 2026-12-08, pelo relato do usuário: *"o sistema está sempre
+    // capturando memória do rio sendo que isso era uma seção e não
+    // conhecimento"*. A resposta do demo dizia, com todas as letras, que "o
+    // documento fornecido não é completo ou estruturado", e listava os rios
+    // de Goiás como se fossem o assunto da base.
+    //
+    // A busca estava certa — o bloco é que se apresentava como "o conteúdo
+    // dos documentos anexados". O modelo lia um recorte de 552 chunks como um
+    // documento inteiro e concluía, corretamente, que ele era fragmentado. O
+    // fragmento era a ESCOLHA da busca; o acervo é sobre Goiás inteiro.
+    //
+    // No caminho do corpus a frase tem de dizer o que é verdade: são os
+    // trechos que casaram com ESTA pergunta, escolhidos de um conjunto que
+    // cobre muito mais assunto que este.
+    if (eh_corpus) {
+        bloco += "O texto abaixo são TRECHOS desta base, escolhidos por "
+                 "similaridade com ESTA pergunta — não é o conteúdo inteiro da "
+                 "base, nem um documento único. A base cobre goiás, seus rios, "
+                 "bacias hidrográficas e história, e estes trechos são só a "
+                 "parte que casou com a pergunta. Responda com o que está aqui. "
+                 "Não peça o documento completo: ele não existe sob esta forma, "
+                 "e os trechos são o que a busca tem. Se a pergunta exigir um "
+                 "trecho que não está nestes excertos, diga o que falta em vez "
+                 "de procurar o arquivo.\n\n";
+    } else {
+        bloco += "O texto abaixo É o conteúdo dos documentos anexados, já extraído "
+                 "e escolhido por similaridade com a pergunta. Não há arquivo a "
+                 "abrir: responda com o que está aqui. Se a pergunta exigir um "
+                 "trecho que não está nestes excertos, diga o que falta em vez de "
+                 "procurar o arquivo.\n\n";
+    }
     std::size_t usado = bloco.size();
     // ── UM TETO DE TRECHOS, E NÃO SÓ DE CHARS ───────────────────────────
     //

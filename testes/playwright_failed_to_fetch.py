@@ -4,7 +4,7 @@
 MEDIDO 2026-12-02. O visitante colou este endereço e recebeu "Failed to fetch"
 ao fazer a primeira pergunta:
 
-    http://174.138.179.218/demo/fd6a7f77-5719-4da7-8e5c-3e4316634a0a
+    http://<IP-DO-VPS>/demo/fd6a7f77-5719-4da7-8e5c-3e4316634a0a
 
 A página carregava (200, 85 KB) e o login funcionava. A pergunta morria no
 navegador, e NADA aparecia no journal — a requisição nunca chegava ao gateway.
@@ -51,7 +51,7 @@ BASE = os.environ.get("WINNEX_GATEWAY", "http://10.100.0.1:8084")
 SENHA = "FrontEndDeTeste123"
 LOG_REQUISICOES = os.environ.get(
     "WNNEX_REQUESTS_LOG",
-    "/home/wnnx_user/.local/state/winnex-chat/logs/requests.jsonl")
+    str(Path.home() / ".local" / "state" / "winnex-chat" / "logs" / "requests.jsonl"))
 
 falhas: list[str] = []
 

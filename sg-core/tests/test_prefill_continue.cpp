@@ -71,7 +71,7 @@ constexpr int kPrefixoMinimo = 64;
 }  // namespace
 
 int main(int argc, char** argv) {
-    std::string dir = "/home/wnnx_user/winnex-models/qwen3-4b";
+    std::string dir = std::getenv("SG_MODELO_DIR") ? std::getenv("SG_MODELO_DIR") : "";
     if (argc > 1) dir = argv[1];
     // Gate de dados: sem checkpoint, não há o que verificar.
     std::FILE* cfg_f = std::fopen((dir + "/config.json").c_str(), "rb");

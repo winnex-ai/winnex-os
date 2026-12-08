@@ -1445,7 +1445,7 @@ def docs_links():
     ── OS DOIS DEFEITOS QUE ESTA VERIFICAÇÃO PEGOU NO PRIMEIRO DIA ─────────
     MEDIDO 2026-11-25, ao dissolver dois `git worktree` esquecidos:
 
-        README.md:27     pip install "/home/wnnx_user/zenodo/.../python[tui]"
+        README.md:27     pip install "./python[tui]"
         README.md:53     [boot/WRITING-THE-STICK.md](boot/COMO-GRAVAR.md)
         docs/mds/README.md:27   o MESMO caminho absoluto morto
         docs/mds/README.md:52   o MESMO link quebrado

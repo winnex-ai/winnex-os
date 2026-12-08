@@ -62,7 +62,7 @@ endif()
 # Headers may live in the system prefix or in a vendored copy; both are tried.
 find_path(OPENSSL_INCLUDE openssl/ssl.h
           HINTS /usr/include
-                /home/wnnx_user/.cache/node-gyp/22.22.0/include/node)
+                $ENV{HOME}/.cache/node-gyp/22.22.0/include/node)
 if(NOT OPENSSL_INCLUDE)
   message(FATAL_ERROR "openssl/ssl.h not found")
 endif()
@@ -313,14 +313,14 @@ endif()
 # O QUE ESTAVA ERRADO. O RUNPATH do binario era um caminho ABSOLUTO escrito pela
 # regra automatica do CMake para as bibliotecas estaticas do llama.cpp:
 #
-#     RUNPATH  /home/wnnx_user/winnex-ai-os/ocr/llama.cpp/build/bin
+#     RUNPATH  <árvore>/ocr/llama.cpp/build/bin
 #
 # Duas consequencias, ambas medidas em 2026-11-19:
 #
 #   1. `TREE.md` §6 dizia "mover a arvore quebra o binario". Confirmado: o
 #      caminho morre dentro do `Dockerfile`, onde a arvore e `/src/core` e o
 #      OCR e `/build/llama.cpp`. O `readelf` do binario da imagem mostrava
-#      `/home/wnnx_user/...` — um diretorio que nao existe la.
+#      `<$HOME>/...` — um diretorio que nao existe la.
 #
 #   2. `cmake --install` nao copiava `libllama.so.1` nem `libmtmd.so.1`. O
 #      binario instalado morria em "error while loading shared libraries:
@@ -679,7 +679,7 @@ endif()
 #
 # MEDIDO 2026-11-19 13:00: `checklist.py` reprovava `versions.manifest` com
 #
-#     FALHA the installed engine (/home/wnnx_user/.local/bin/winnex-code)
+#     FALHA the installed engine (<$HOME>/.local/bin/winnex-code)
 #     differs from the one this tree builds (core/build/winnex-code)
 #
 # e o binario em producao estava 13 horas atras da arvore — sem a correcao do
@@ -753,7 +753,7 @@ endif()
 # MEDIDO 2026-11-26: o teste existir em `tests/` e nao estar registrado e' o
 # defeito que este laco existe para evitar — `ctest` reporta verde sem rodar.
 # Uma suite a mais aqui e' uma linha; uma suite fora daqui e' cobertura falsa.
-foreach(_suite anexo busca documento http_request madhava_bd roteador quota_trechos)
+foreach(_suite anexo busca documento http_request madhava_bd roteador quota_trechos recusa_nomeia_a_base)
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_${_suite}.cpp")
     add_executable(test_${_suite} tests/test_${_suite}.cpp)
     target_link_libraries(test_${_suite} PRIVATE winnex_code_cpp_core)

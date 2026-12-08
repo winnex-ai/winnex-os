@@ -204,14 +204,15 @@ endif()
 # O executavel de verificacao: carrega um modelo real, roda N passos e compara
 # com uma referencia gravada. Sem referencia ele RECUSA passar — "um teste que
 # nao pode falhar nao e um teste".
+#
+# O `add_executable` daqui saiu em 2026-12-08: ele aparecia DUAS vezes no
+# arquivo, e nenhuma das duas registrava `add_test`. O registro agora mora no
+# bloco do `SG_MODELO_DIR`, abaixo, junto dos outros que precisam de modelo —
+# um lugar so' para a mesma variavel de ambiente.
+#
 # O servidor: a peca que transforma a biblioteca em servico de inferencia.
 add_executable(sg-core src/serve.cpp)
 target_link_libraries(sg-core PRIVATE sg_core)
-
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_forward.cpp")
-  add_executable(sg_forward_check tests/test_forward.cpp)
-  target_link_libraries(sg_forward_check PRIVATE sg_core)
-endif()
 
 # ── O EMBEDDING ENTRA NO `ctest` PORQUE NÃO PRECISA DE MODELO ───────────
 #
@@ -309,6 +310,14 @@ if(BUILD_TESTING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_protocol.cpp
   set_tests_properties(sg_protocol PROPERTIES TIMEOUT 60)
 endif()
 
+# O DIRETORIO DO MODELO VEM DO AMBIENTE, nao do fonte.
+# Ate 2026-12-08 os dois testes abaixo carregavam um caminho absoluto de uma
+# maquina especifica — o que publica o nome de usuario de quem construiu. Agora
+# o teste pula (77) se SG_MODELO_DIR nao estiver definido, e o set_tests env
+# abaixo o define a partir do que o build conhece.
+set_tests_properties(sg_bpe_merge sg_prefill_continue PROPERTIES
+                     ENVIRONMENT "SG_MODELO_DIR=${SG_MODELO_DIR}")
+
 if(BUILD_TESTING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_prefill_continue.cpp")
   add_executable(test_prefill_continue tests/test_prefill_continue.cpp)
   target_link_libraries(test_prefill_continue PRIVATE sg_core)
@@ -396,19 +405,21 @@ endif()
 # O teste compara os dois modos com os valores que o onnxruntime 1.23.2
 # devolveu, para que a operação errada falhe em vez de suavizar o mapa.
 #
-# CONTINUA DESLIGADO, E AGORA SE SABE POR QUÊ (2026-12-02). Ele chama
-# `winnex_nano::resize` e `winnex_nano::desquantizar_int8_por_eixo`, que são
-# `static` dentro do anonymous namespace de `onnx.cpp`/`tensor_ops.cpp` — nunca
-# foram exportados. O teste NUNCA compilou; o `FALSE` escondia o erro de
-# compilação, não um problema de ambiente.
+# CONTINUA DESLIGADO — E O `FALSE` NÃO É O DEFEITO (conferido 2026-12-08).
 #
-# É a §177.49 outra vez: "o OCR entrou no build" quando a lib tinha o símbolo e
-# o servidor não linkava. Um teste desligado por `FALSE` tem o mesmo defeito na
-# direção oposta — ele parece existir na árvore e não roda.
+# O comentário de cima está certo sobre `resize`, e ficou CURTO sobre a
+# segunda: `winnex_nano::desquantizar_int8_por_eixo` não existe em lugar
+# nenhum do `src/`. Não é função `static` que falta exportar — é função que
+# nunca foi escrita. `tensor_ops.cpp` tem `quantize_int8` (f32 -> int8 com
+# escala por linha) e `dense_matmul_int8`; não tem o caminho de volta com
+# zero-point por eixo que o teste chama com `escala`, `zp` e `forma`.
 #
-# RELIGAR exige exportar as duas funções no header (decisão de API, não de
-# teste). Fica escrito para quem for fazer: o gabarito do onnxruntime 1.23.2
-# está no arquivo e continua válido.
+# Ou seja: o teste descreve uma API que ninguém decidiu construir. Religar
+# exige DUAS decisões — exportar `resize` (mudança de header) e ESCREVER
+# `desquantizar_int8_por_eixo` (mudança de produto, não de teste). Enquanto
+# nenhuma das duas for tomada, o teste fica fora e o `FALSE` fica dito aqui em
+# vez de escondido. O gabarito do onnxruntime 1.23.2 que ele carrega continua
+# válido para o dia em que alguém fizer isso.
 if(FALSE AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_ocr_ops.cpp")
   add_executable(test_ocr_ops tests/test_ocr_ops.cpp)
   target_link_libraries(test_ocr_ops PRIVATE sg_core)
@@ -485,13 +496,25 @@ endif()
 
 # O EXECUTOR ONNX CONTRA O ONNX RUNTIME, NOS GRAFOS REAIS (§150).
 #
-# Precisa dos modelos do OCRia em /tmp/ocria (ou no caminho do primeiro
-# argumento). Sem eles o teste devolve 77 e o CTest conta como SKIP — ausência
-# de entrada não é sucesso.
-if(FALSE AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_onnx.cpp")
+# RELIGADO EM 2026-12-08. Ele estava sob `if(FALSE, ...)`, e a razão escrita
+# era "os modelos não estão no /tmp/ocria" — que é ausência de ENTRADA, não de
+# código. O teste JÁ TRATA isso: sem gabarito ele devolve 77, e o CTest conta
+# como pulado. Um teste correto desligado por causa do ambiente é a mesma
+# classe do `add_executable` sem `add_test`.
+#
+# Não linka onnxruntime: ele lê o gabarito `.npy`-em-texto gravado ao lado dos
+# modelos. O que falta é o diretório, e `SG_OCRIA_DIR` resolve — declarado
+# AQUI e não no bloco do `ocr_pipeline`, porque este vem antes no arquivo e
+# uma variável usada antes de existir vira caminho vazio em silêncio.
+#
+# O QUE ELE NÃO COBRE, e fica dito: sem os modelos ele PULA. Um `ctest` verde
+# numa máquina sem `/tmp/ocria` não diz nada sobre o executor ONNX — e é por
+# isso que o relatório tem de mostrar o pulado, não só o verde.
+set(SG_OCRIA_DIR "/tmp/ocria" CACHE PATH "modelos do OCRia para o teste")
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_onnx.cpp")
   add_executable(test_onnx tests/test_onnx.cpp)
   target_link_libraries(test_onnx PRIVATE sg_core)
-  add_test(NAME sg_onnx COMMAND test_onnx /tmp/ocria)
+  add_test(NAME sg_onnx COMMAND test_onnx "${SG_OCRIA_DIR}")
   set_tests_properties(sg_onnx PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
 endif()
 
@@ -516,9 +539,8 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_ocr_pipeline.cpp")
   # avaliado no `cmake`, e quem exporta `WINNEX_OCRIA_DIR` no systemd o faz
   # depois — o teste recebia string vazia e saía com 77 sem nunca rodar.
   #
-  # `SG_OCRIA_DIR` na configuração; senão o padrão de sempre (/tmp/ocria), que
-  # é o que o próprio teste assume quando não recebe argumento.
-  set(SG_OCRIA_DIR "/tmp/ocria" CACHE PATH "modelos do OCRia para o teste")
+  # `SG_OCRIA_DIR` vem do bloco do `sg_onnx`, no alto do arquivo: uma
+  # declaração só, para os dois testes que leem o mesmo diretório.
   add_test(NAME sg_ocr_pipeline COMMAND test_ocr_pipeline "${SG_OCRIA_DIR}")
   set_tests_properties(sg_ocr_pipeline PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
 endif()
@@ -569,6 +591,8 @@ endif()
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_gpu_paridade.cpp")
   add_executable(sg_gpu_paridade tests/test_gpu_paridade.cpp)
   target_link_libraries(sg_gpu_paridade PRIVATE sg_core)
+  add_test(NAME sg_gpu_paridade COMMAND sg_gpu_paridade "${SG_MODELO_DIR}")
+  set_tests_properties(sg_gpu_paridade PROPERTIES SKIP_RETURN_CODE 2 TIMEOUT 900)
 endif()
 
 # A PARIDADE DO DECODE, QUE A DE PREFILL NAO COBRE.
@@ -591,6 +615,32 @@ endif()
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_gpu_decode.cpp")
   add_executable(sg_gpu_decode tests/test_gpu_decode.cpp)
   target_link_libraries(sg_gpu_decode PRIVATE sg_core)
+  add_test(NAME sg_gpu_decode COMMAND sg_gpu_decode "${SG_MODELO_DIR}")
+  # ── ESTE TESTE EXIGE A GPU INTEIRA, E POR ISSO NÃO PODE SER VERDE SEM ELA ─
+  #
+  # MEDIDO 2026-12-08 nesta máquina, com a produção no ar: a placa tem 15,9 GB
+  # e o `sg-core` de produção segura 11,0 GB — sobram 4,8 GB, e o
+  # `clEnqueueWriteBuffer` devolve -4 no L24 (o bf16 do 4B precisa de ~6,8 GB).
+  # `weight_mode` cai para `cpu`, e o teste FALHA de propósito em vez de
+  # comparar CPU com CPU.
+  #
+  # ESSA É A DECISÃO CERTA DELE, e o `FAIL` é o resultado honesto: um teste que
+  # se declara incapaz de medir não deve passar. Quem quiser o verde para a
+  # GPU precisa de uma janela sem produção — e a suíte inteira, pra rodar
+  # sozinha, precisa de `systemctl --user stop winnex-sg-core`.
+  #
+  # O QUE NÃO SE PODE É O `SKIP`: 4,8 GB livres não é "sem entrada", é
+  # "sem espaço", e um skip esconderia que a paridade do decode não foi
+  # medida nesta rodada. Quem lê o relatório vê `Failed` e sabe o motivo.
+  set_tests_properties(sg_gpu_decode PROPERTIES SKIP_RETURN_CODE 2 TIMEOUT 900)
+  # A ETIQUETA É O QUE TORNA ISSO OPERÁVEL. Com ela, a suíte tem DOIS comandos
+  # corretos, e nenhum dos dois mente:
+  #
+  #   ctest -LE gpu            # tudo que roda com a produção no ar
+  #   ctest                    # tudo, e o de GPU falha se a placa está ocupada
+  #
+  # É o que o `testes/run.py` deve chamar para a suíte barata.
+  set_tests_properties(sg_gpu_decode PROPERTIES LABELS "gpu;exige-placa-livre")
 endif()
 
 # O `lm_head` ESTA' NO DISPOSITIVO? (§165)
@@ -608,6 +658,8 @@ endif()
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_lm_head_gpu.cpp")
   add_executable(sg_lm_head_gpu tests/test_lm_head_gpu.cpp)
   target_link_libraries(sg_lm_head_gpu PRIVATE sg_core)
+  add_test(NAME sg_lm_head_gpu COMMAND sg_lm_head_gpu "${SG_MODELO_DIR}")
+  set_tests_properties(sg_lm_head_gpu PROPERTIES SKIP_RETURN_CODE 2 TIMEOUT 900)
 endif()
 
 # INSTRUMENTO (nao e' teste): separa "placa cheia" de "host apertado".
@@ -641,6 +693,33 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_attn.cpp")
   target_link_libraries(sg_bench_attn PRIVATE sg_core ${CMAKE_DL_LIBS})
 endif()
 
+# ── O DIRETORIO DO MODELO PARA OS TESTES QUE PRECISAM DE PESOS ──────────
+#
+# Cinco testes abaixo (forward, kv_residente, gpu_decode, lm_head_gpu,
+# desempenho) recebem o diretorio de um modelo de verdade como primeiro
+# argumento. Todos eles ja devolvem 2 quando o argumento falta — o contrato
+# "sem entrada nao e' sucesso" ja estava escrito dentro de cada um, e o que
+# faltava era alguem LER esse 2.
+#
+# O valor padrao e' o da producao desta arvore (o `config.json` da raiz aponta
+# para o mesmo). Sem o modelo no lugar, o ctest marca SKIP, nunca PASS:
+# `SKIP_RETURN_CODE 77` cobriria o 77, mas estes testes sairam com 2 desde que
+# foram escritos, entao a propriedade usa o codigo real.
+#
+# MEDIDO 2026-12-08: sete testes compilavam e nenhum estava registrado —
+# `grep -c add_test` contava 14, e o disco tinha 27 arquivos. O caminho que
+# esta' EM PRODUCAO (o KV residente) era um deles.
+set(SG_MODELO_DIR "$ENV{HOME}/winnex-models/qwen3-4b"
+    CACHE PATH "diretorio de um modelo (safetensors) para os testes de forward")
+
+# A GERACAO SEM HTTP (2026-12-02). Precisa de modelo real; sem ele, SKIP.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_forward.cpp")
+  add_executable(sg_forward_check tests/test_forward.cpp)
+  target_link_libraries(sg_forward_check PRIVATE sg_core)
+  add_test(NAME sg_forward_check COMMAND sg_forward_check "${SG_MODELO_DIR}")
+  set_tests_properties(sg_forward_check PROPERTIES SKIP_RETURN_CODE 2 TIMEOUT 900)
+endif()
+
 # O CAMINHO DE KV RESIDENTE AINDA DERRUBA? (§167)
 #
 # `forward.cpp` o desliga por padrao com a nota "double free or corruption
@@ -648,9 +727,16 @@ endif()
 # atencao virou 52% do token, e o custo dela e' o REENVIO do KV pelo
 # barramento. Este teste responde se o caminho que evita esse reenvio ainda
 # derruba o processo — em processo proprio, para nao derrubar quem o chamou.
+#
+# ELE NAO ESTAVA NO `ctest`, E O CAMINHO QUE ELE MEDE ESTA' LIGADO EM
+# PRODUCAO desde 2026-12-05 (`WINNEX_KV_RESIDENT=1` na unit do systemd). Um
+# teste que guarda o caminho no ar e' o ultimo que se pode deixar fora da
+# suite. O §212 fechou o defeito; este e' o teste que impede a volta.
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_kv_residente.cpp")
   add_executable(sg_kv_residente tests/test_kv_residente.cpp)
   target_link_libraries(sg_kv_residente PRIVATE sg_core)
+  add_test(NAME sg_kv_residente COMMAND sg_kv_residente "${SG_MODELO_DIR}")
+  set_tests_properties(sg_kv_residente PROPERTIES SKIP_RETURN_CODE 2 TIMEOUT 900)
 endif()
 
 # O CACHE DE PREFIXO SOBREVIVE A DOIS CLIENTES? (§168)
@@ -662,6 +748,10 @@ endif()
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_cache_sessao.cpp")
   add_executable(sg_cache_sessao tests/test_cache_sessao.cpp)
   target_link_libraries(sg_cache_sessao PRIVATE sg_core)
+  # ESTE NAO PRECISA DE MODELO: ele exercita a regra de prefixo, extraida
+  # para `winnex_nano/cache_prefixo.hpp` justamente para ser testavel sem
+  # subir servidor. Quem devolve 2 aqui e' um defeito, nao uma ausencia.
+  add_test(NAME sg_cache_sessao COMMAND sg_cache_sessao)
 endif()
 
 # ── A GERAÇÃO SEM HTTP (2026-12-02) ──────────────────────────────────────

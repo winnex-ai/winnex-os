@@ -123,14 +123,14 @@ publicar() {
   # não usar serviço de terceiros no caminho de dados; só WireGuard até o VPS.
   #
   # A publicação agora não é feita por este script: o nginx do VPS
-  # (174.138.179.218) expõe /health e /v1/ na 443 e faz proxy para
+  # (<IP-DO-VPS>) expõe /health e /v1/ na 443 e faz proxy para
   # 10.100.0.1:8084 pelo túnel. Apontar o site para lá é a publicação.
   cat <<'FIM'
 Publicação por serviço de terceiros foi removida (2026-11-15).
 
 O caminho público é o VPS por WireGuard, sem intermediário:
 
-  site  →  https://174.138.179.218/v1/chat/completions
+  site  →  https://<IP-DO-VPS>/v1/chat/completions
               │  nginx do VPS :443
               ▼
           10.100.0.1:8084   (gateway, pelo túnel wg0)
@@ -138,7 +138,7 @@ O caminho público é o VPS por WireGuard, sem intermediário:
 Para conferir que o caminho está de pé:
 
   ./start-demo.sh --status
-  curl -sk https://174.138.179.218/health
+  curl -sk https://<IP-DO-VPS>/health
 FIM
   return 0
 }

@@ -24,8 +24,10 @@ USAGE
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 
 RAIZ = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -173,10 +175,33 @@ def suite_sg_core():
     # relatorio que nunca sai.
     # 180 s e' o teto do teste quando o modelo cabe; passou disso ele esta'
     # disputando a placa com a producao, e isso e' resultado, nao silencio.
+    #
+    # ── E AGORA TAMBEM OS TESTES QUE EXIGEM A PLACA INTEIRA ─────────────
+    #
+    # MEDIDO 2026-12-08: sete testes do sg-core passaram a ser registrados (o
+    # `add_executable` existia e o `add_test` nao — ver §TREE). Quatro deles
+    # carregam o modelo na GPU, e com a producao no ar a placa tem 4,8 GB
+    # livres dos 15,9: o `clEnqueueWriteBuffer` devolve -4 e
+    # `sg_gpu_decode` falha de proposito em vez de comparar CPU com CPU.
+    #
+    # A etiqueta `gpu` e' o que separa as duas rodadas. Com producao no ar,
+    # `-LE gpu` e' a suite barata e honesta; sem producao, `ctest` inteiro
+    # roda e o teste da GPU tem de passar.
+    no_ar = rodar("systemctl --user is-active winnex-sg-core", timeout=10)[1].strip() == "active"
+
     geracao = {"sg_prefill_continue"}
     excluir = " ".join(f"-E {g}" for g in geracao)
+    if no_ar:
+        excluir += " -LE gpu"
+    # O TETO SUBIU DE 180 s PARA 600 s EM 2026-12-08. O motivo é medido: sete
+    # testes passaram a ser registrados no `add_test` (antes só existia o
+    # `add_executable`), e os que conferem o forward carregam o modelo de
+    # verdade — `sg_forward_check` sozinho leva 48 s. Com 180 s a suíte
+    # estourava e o relatório dizia "output not recognised: timeout", que não
+    # distingue "travou" de "não coube". 600 s é o teto real da rodada sem a
+    # GPU, medido.
     code, out, err, dur = rodar(f"ctest --output-on-failure {excluir}", cwd=build,
-                                timeout=180)
+                                timeout=600)
     m = re.search(r"(\d+) tests failed out of (\d+)", out)
     if not m:
         return {"suite": "sg-core.ctest", "ok": False,
@@ -218,7 +243,6 @@ def suite_sg_core():
     #   produção no ar  -> "caminho de geracao NAO medido (sg-core no ar);
     #                      rode com `systemctl --user stop winnex-sg-core`"
     #   produção parada -> o `ctest` inclui o teste e a suite exige que ele rode
-    no_ar = rodar("systemctl --user is-active winnex-sg-core", timeout=10)[1].strip() == "active"
     if no_ar:
         return {"suite": "sg-core.ctest", "ok": falhas == 0,
                 "detail": (f"{rodaram - falhas}/{rodaram} executadas passam"
@@ -369,6 +393,25 @@ def suite_papeis():
     m = re.search(r"(\d+)\s*/\s*(\d+)", out)
     detalhe = f"{m.group(1)}/{m.group(2)} passam" if m else f"exit {code}"
     return {"suite": "gateway.papeis", "ok": code == 0, "detail": detalhe,
+            "segundos": round(dur, 1)}
+
+
+def suite_memoria_da_conta():
+    """A memória do OPERADOR não chega ao visitante (§256).
+
+    Offline e barato: mede o ambiente que o gateway monta, não a resposta do
+    modelo. Uma resposta pode mudar com o humor da amostragem; o ambiente do
+    processo é determinístico, e é ele que decide qual arquivo o motor lê.
+    """
+    script = os.path.join(AQUI, "gateway", "test_memoria_da_conta.py")
+    if not os.path.exists(script):
+        return {"suite": "gateway.memoria", "ok": False, "detail": "missing"}
+    code, out, err, dur = rodar(f"python3 {script}", timeout=180)
+    m = re.search(r"(\d+)\s+falha", out)
+    ok = code == 0
+    detalhe = ("sem vazamento" if ok
+               else (f"{m.group(1)} falha(s)" if m else f"exit {code}"))
+    return {"suite": "gateway.memoria", "ok": ok, "detail": detalhe,
             "segundos": round(dur, 1)}
 
 
@@ -835,6 +878,143 @@ def suite_demo():
             "segundos": round(dur, 1)}
 
 
+def suite_ndp():
+    """O site do escritório — 24 arquivos de teste que nunca tiveram runner.
+
+    ── O DEFEITO QUE ESTA SUÍTE FECHA (§TREE 2026-12-08) ──────────────────
+    O subsistema com mais arquivos de teste da árvore (24) era o único sem um
+    comando que respondesse "está bem?". Os testes existiam, cada um com um
+    comentário dizendo como rodar À MÃO — `docker cp ... && docker exec ...`
+    no cabeçalho de cada um. Um teste cuja instrução é uma linha de shell que
+    ninguém digita não é um teste: é uma intenção.
+
+    ── O QUE RODA AQUI, E O QUE NÃO ──────────────────────────────────────
+    Só o que é OFFLINE e não precisa de rede:
+
+      Python   teste_provedor_ia · teste_tarefa_persistente · teste_teto_peca
+               teste_revisao_contexto · teste_agente_lock
+      PHP      os que só precisam do código (o contêiner `php:8.5-cli` é
+               efêmero, `--rm`, e monta o repo VIVO em /w: os `require_once
+               '/app/...'` do arquivo são reescritos para /w/site)
+
+    FICA FORA, de propósito e dito:
+      · `seguranca.py`, `teste_caso_proprio.py`, `teste_reenvio_documento.py`
+        e os quatro `playwright_*` atacam PRODUÇÃO. Rodá-los sem pedir faria
+        uma suíte "verde" mandar requisição para o site do escritório.
+      · os `teste_*.php` que abrem `ndp_db()` precisam do banco do site, que
+        não existe nesta máquina (`.privado/` é do servidor).
+
+    A saída diz quantos rodaram e quantos ficaram de fora com o motivo — o
+    §133.1 na forma que importa: contar sem dizer o que não rodou é o número
+    que já mentiu duas vezes nesta árvore.
+    """
+    pasta = os.path.join(RAIZ, "nosso-direito-previdenciario")
+    if not os.path.isdir(pasta):
+        return {"suite": "ndp.testes", "ok": False, "detail": "arvore ausente"}
+
+    py_offline = ["teste_provedor_ia.py", "teste_tarefa_persistente.py",
+                  "teste_teto_peca.py", "teste_revisao_contexto.py",
+                  "teste_agente_lock.py"]
+
+    # `pulados` reúne Python e PHP: os dois são "não rodou", e separá-los por
+    # linguagem faria o relatório esconder metade dos motivos.
+    pulados_php: list[str] = []
+    # ── PYTHON ──────────────────────────────────────────────────────────
+    ok_py, rodaram_py, falhas_py = 0, 0, []
+    for nome in py_offline:
+        arq = os.path.join(pasta, "testes", nome)
+        if not os.path.isfile(arq):
+            continue
+        code, out, err, _ = rodar(f"python3 {arq}", cwd=pasta, timeout=180)
+        # 77 é o código de "não rodou por ambiente" — a mesma convenção do
+        # CTest. Ele NÃO conta como aprovado: entra na lista de fora, com o
+        # motivo, porque um teste pulado e um teste verde são fatos diferentes.
+        if code == 77:
+            motivo = next((l.strip() for l in (out or "").splitlines()
+                           if l.strip().startswith("PULADO")), "pulado")
+            pulados_php.append(f"{nome} ({motivo[:70]})")
+            continue
+        rodaram_py += 1
+        if code == 0:
+            ok_py += 1
+        else:
+            ultima = [l for l in (out or "").splitlines() if "FALHA" in l]
+            falhas_py.append(f"{nome}" + (f" ({ultima[0].strip()[:60]})" if ultima else ""))
+
+    # ── PHP, NO CONTÊINER EFÊMERO ──────────────────────────────────────
+    ok_php, rodaram_php = 0, 0
+    if shutil.which("docker") is None:
+        pulados_php.append("docker ausente")
+    else:
+        # O `require_once '/app/...'` é do contêiner antigo (`ndp3`, cópia de
+        # 06/12). Aqui o repo é montado em /w e o caminho é reescrito na hora,
+        # num arquivo temporário — o teste original não é editado.
+        php_offline = ["teste_marca_dagua.php", "teste_confronto_peca.php",
+                       "teste_consulta_revisao.php", "teste_quebra_pdf.php"]
+        # O SCRIPT VAI NUM ARQUIVO, NÃO INTERPOLADO NUMA STRING DE SHELL.
+        #
+        # MEDIDO 2026-12-08: a primeira versão montava o laço dentro de
+        # `sh -c "..."` e o shell do host comia o `$f` antes de o contêiner
+        # vê-lo. A suíte lia zero blocos e devolvia "5/5 passam" — sem uma
+        # palavra sobre as PHP, que não tinham rodado. É a §133.1 na forma
+        # exata que ela descreve: contar só o que passou esconde o que não
+        # rodou.
+        corpo = "\n".join([
+            "set -e",
+            'for f in %s; do' % " ".join("testes/" + x for x in php_offline),
+            '  [ -f "$f" ] || { echo "== $f AUSENTE"; continue; }',
+            "  sed 's|/app/|/w/site/|g' \"$f\" > /tmp/rodando.php",
+            "  php /tmp/rodando.php >/tmp/saida.txt 2>&1",
+            '  eco=$?',
+            '  echo "== $f exit=$eco"',
+            "  tail -2 /tmp/saida.txt",
+            "done",
+        ])
+        with tempfile.NamedTemporaryFile("w", suffix=".sh", delete=False) as fh:
+            fh.write(corpo)
+            caminho_script = fh.name
+        try:
+            code, out, err, _ = rodar(
+                f'docker run --rm -v "{pasta}":/w:ro -v "{caminho_script}":/rodar.sh:ro '
+                f'-w /w php:8.5-cli sh /rodar.sh',
+                timeout=300)
+        finally:
+            try:
+                os.unlink(caminho_script)
+            except OSError:
+                pass
+        blocos = re.split(r"^== ", out or "", flags=re.M)[1:]
+        for bloco in blocos:
+            nome = bloco.split(" exit=")[0]
+            codigo = bloco.split("exit=")[1].split()[0] if "exit=" in bloco else "?"
+            rodaram_php += 1
+            if codigo == "0":
+                ok_php += 1
+            else:
+                ultima = bloco.strip().splitlines()[-1][:70] if bloco.strip() else ""
+                pulados_php.append(f"{nome} (exit {codigo}: {ultima})")
+        # O CONTÊINER EM SI PODE FALHAR (imagem ausente, sem rede). Isso
+        # precisa aparecer: zero blocos com exit != 0 é suíte que não mediu.
+        if not blocos and code != 0:
+            pulados_php.append(f"docker falhou (exit {code}): {(err or out)[-80:]}")
+
+    total = rodaram_py + rodaram_php
+    bons = ok_py + ok_php
+    if total == 0:
+        return {"suite": "ndp.testes", "ok": False,
+                "detail": "nenhum teste rodou (arquivos ausentes?)"}
+
+    detalhe = f"{bons}/{total} arquivos passam"
+    if falhas_py:
+        detalhe += " · falhou: " + ", ".join(falhas_py)
+    if pulados_php:
+        detalhe += " · fora: " + ", ".join(pulados_php)
+    # O QUE NÃO FOI COBERTO, SEMPRE DITO
+    detalhe += (" · NAO medidos: 7 de producao (seguranca, playwright, caso_proprio, "
+                "reenvio) e os .php que exigem o banco do site")
+    return {"suite": "ndp.testes", "ok": bons == total, "detail": detalhe}
+
+
 def suite_memoria():
     pasta = os.path.join(RAIZ, "memoria")
     if not os.path.isfile(MEMORIA_PY):
@@ -881,11 +1061,13 @@ def main():
     # incompleto.
     resultados = [suite_core(), suite_sg_core(), suite_memoria(),
                   suite_endpoints(), suite_extensoes(), suite_papeis(),
+                  suite_memoria_da_conta(),
                   suite_auditoria(), suite_conversas(), suite_turnos(),
                   suite_colapso(), suite_arraste(), suite_anexo_workspace(),
                   suite_vetores_chunks(),
                   suite_checklist(),
-                  suite_men_nano(), suite_men(), suite_demo()]
+                  suite_men_nano(), suite_men(), suite_demo(),
+                  suite_ndp()]
 
     if lento:
         resultados.append(suite_playwright())

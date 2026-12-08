@@ -55,3 +55,33 @@ driver/
 
 # Binários de build que caem na raiz do core
 core/winnex-code*
+
+# Configuração DESTA máquina, não do repositório.
+# Os dois arquivos carregam caminho absoluto de quem instalou (17 e 2
+# ocorrências de /home/<usuário>). O que vai para o repositório é o exemplo
+# com $HOME no lugar — quem instala copia e preenche.
+config.json
+.mcp.json
+
+# Logs e estado que nunca deveriam ter sido versionados
+*.log
+
+# Documentação interna de desenvolvimento. Fica no disco, não no repositório
+# público: são 63 arquivos de registro cronológico, análise de gargalo e
+# medição de máquina — 1,9 MB de TREE.md entre eles. O código é a fonte; o
+# diário de bordo não precisa viajar com ele.
+#
+# O que os .md de site NÃO sofrem esta regra: nosso-direito-previdenciario/
+# site/doc/ e docs-site/ são CONTEÚDO lido em runtime pelo PHP
+# (site/advogado/documentacao.php) — removê-los quebra a página de
+# documentação do produto. Eles continuam versionados.
+analises/
+core/docs/mds/
+core/analises/
+gateway/*.md
+men/*.md
+men-nano/*.md
+TREE.md
+nosso-direito-previdenciario/analises/
+ESTAGIOS.md
+MATEMATICA.md

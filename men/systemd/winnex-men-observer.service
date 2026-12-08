@@ -1,13 +1,13 @@
 [Unit]
 Description=winnex-men — memória local (observador de sessões, sem API)
-Documentation=file:///home/wnnx_user/zenodo/winnex-claude-men/README.md
+Documentation=file://%h/winnex-claude-men/README.md
 After=default.target
 
 [Service]
 Type=simple
 # Absolute paths on purpose: systemd --user has a minimal PATH and does not
 # read ~/.bashrc, so nothing here may depend on the shell environment.
-ExecStart=/home/wnnx_user/.venvs/winnex-men/bin/men observe --watch --interval 300
+ExecStart=%h/.venvs/winnex-men/bin/men observe --watch --interval 300
 Restart=on-failure
 RestartSec=60
 # No ExecStartPre guard: a `pgrep -f "men observe --watch"` guard matches its
@@ -18,7 +18,7 @@ NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict
 ProtectHome=read-only
-ReadWritePaths=/home/wnnx_user/.winnex-men
+ReadWritePaths=%h/.winnex-men
 ProtectKernelTunables=yes
 ProtectControlGroups=yes
 RestrictSUIDSGID=yes
@@ -27,8 +27,8 @@ RestrictSUIDSGID=yes
 Nice=10
 IOSchedulingClass=idle
 
-StandardOutput=append:/home/wnnx_user/.winnex-men/observer.log
-StandardError=append:/home/wnnx_user/.winnex-men/observer.log
+StandardOutput=append:%h/.winnex-men/observer.log
+StandardError=append:%h/.winnex-men/observer.log
 
 [Install]
 WantedBy=default.target

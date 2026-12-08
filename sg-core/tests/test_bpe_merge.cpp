@@ -33,6 +33,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <unordered_map>
@@ -87,7 +88,7 @@ double ms_de_encode(const winnex_nano::Bpe& bpe, const std::string& texto) {
 
 int main(int argc, char** argv) {
     std::string tokenizer = argc > 1 ? argv[1]
-        : "/home/wnnx_user/winnex-models/qwen3-4b/tokenizer.json";
+        : (std::getenv("SG_MODELO_DIR") ? std::string(std::getenv("SG_MODELO_DIR")) + "/tokenizer.json" : std::string());
     winnex_nano::Bpe bpe;
     if (!bpe.load(tokenizer)) {
         std::printf("SEM MODELO: %s nao carregou (%s)\n",

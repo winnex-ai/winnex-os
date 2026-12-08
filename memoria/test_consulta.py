@@ -319,3 +319,87 @@ class TestARANoTurno(Base):
         self.assertEqual(rec["action"]["params"]["query_length"], len(segredo))
         self.assertNotIn("query", rec["action"]["params"],
                          "o texto da pergunta foi gravado no recibo")
+
+
+#: O CORPUS QUE PRODUZIU O RELATO, reduzido. Uma seção sobre rios e outra
+#: sobre história — o mesmo artigo, dois assuntos.
+WIKI = (
+    "Goiás — Geografia\n\n"
+    "Os principais rios são: Paranaíba, Aporé, Araguaia, São Marcos, "
+    "Corumbá, Claro, Paranã, dos Bois, das Almas, Vermelho, Verdão e "
+    "Maranhão. A Bacia do rio Araguaia e uma pequena porção da Bacia do rio "
+    "São Francisco banham o estado.\n\n"
+    "Goiás — História\n\n"
+    "Somente em 1882 foi criada a primeira Escola Normal de Goiás. O Brasil "
+    "passou ao regime republicano em 15 de novembro de 1889, fazendo de "
+    "Goiás um estado.\n"
+)
+
+
+class TestPerguntaForaDoAssunto(Base):
+    """O piso tem de RECUSAR, e não só ordenar.
+
+    ── O DEFEITO, MEDIDO 2026-12-08 ───────────────────────────────────────
+    Relato: *"o sistema está sempre capturando memória do rio sendo que isso
+    era uma seção e não conhecimento"*.
+
+    Medido no índice de produção (`wiki-goias`, 193 chunks): a pergunta "o que
+    é um recurso administrativo?" devolvia TRÊS trechos sobre rios, com
+    cosseno 0,238 — e o piso era 0,22. O modelo recebia uma seção solta de um
+    artigo de enciclopédia e a apresentava ao visitante como "o documento
+    fornecido", concluindo que o acervo era fragmentado. O acervo não era: a
+    BUSCA era.
+
+    O que separa, medido nos dois conjuntos da árvore:
+
+        wiki-goias   DENTRO  0,552 · 0,586 · 0,644     FORA  0,238 · 0,266
+        contrato     DENTRO  0,4947                     FORA  0,2718
+
+    0,40 preserva todo acerto e recusa todo erro. Este teste cobra os dois
+    lados, com o MESMO índice — que é a regra do arquivo desde o topo.
+    """
+
+    def test_assunto_dentro_entra_e_assunto_fora_recusa(self) -> None:
+        self.subir("wiki", "goias.txt", WIKI, ["demo@winnex.ai"])
+
+        dentro, meta = consulta.bloco("quais são os principais rios de Goiás?",
+                                      "demo@winnex.ai")
+        self.assertIn("Araguaia", dentro, "a pergunta do assunto perdeu o trecho certo")
+        self.assertTrue(meta["trechos"], "meta sem trechos num acerto")
+
+        for fora in ("o que é um recurso administrativo?",
+                     "qual o prazo para pedir aposentadoria por idade?",
+                     "quanto custa uma passagem para Paris?"):
+            texto, meta_fora = consulta.bloco(fora, "demo@winnex.ai")
+            self.assertEqual(texto, "", f"pergunta fora do assunto recebeu memória: {fora!r}")
+            self.assertEqual(meta_fora["trechos"], [], f"meta trouxe trechos: {fora!r}")
+
+    def test_o_piso_nao_e_baixo_demais_por_configuracao(self) -> None:
+        # `WINNEX_MEMORIA_PISO` existe para trocar de encoder, não para
+        # desligar a recusa. 0,22 é o valor antigo, e é justamente o que
+        # deixava tudo passar neste corpus — o teste fixa o mínimo.
+        self.subir("wiki", "goias.txt", WIKI, ["demo@winnex.ai"])
+        texto, _ = consulta.bloco("o que é um recurso administrativo?",
+                                  "demo@winnex.ai", piso=0.40)
+        self.assertEqual(texto, "")
+
+    def test_o_cabecalho_nao_promete_o_conjunto_inteiro(self) -> None:
+        # A frase "Estes 3 trechos são os mais relevantes de 193 indexados"
+        # é verdadeira e enganosa: o modelo lê como "o acervo é isto". O
+        # cabeçalho tem de dizer que o conjunto cobre OUTROS assuntos.
+        self.subir("wiki", "goias.txt", WIKI, ["demo@winnex.ai"])
+        texto, _ = consulta.bloco("quais são os principais rios de Goiás?",
+                                  "demo@winnex.ai")
+        # A frase é "de todos os assuntos" / "de OUTROS assuntos" conforme o
+        # galho (com prova / sem prova). O teste cobra o CONCEITO, não a
+        # grafia de um dos dois caminhos — o primeiro que escrevi exigia
+        # "OUTROS assuntos" e falhou contra o galho com prova, que é o que
+        # responde quando a busca é exata.
+        # O texto é normalizado em minúsculas no caminho de serviço, então a
+        # comparação é sobre `texto.lower()` — a primeira versão deste teste
+        # exigia maiúscula e falhou contra o próprio conserto.
+        baixo = texto.lower()
+        self.assertTrue(any(t in baixo for t in ("todos os assuntos", "outros assuntos")),
+                        "o cabeçalho não avisa que o conjunto cobre mais assunto")
+        self.assertIn("esta pergunta", baixo,
+                      "o cabeçalho não amarra a seleção À PERGUNTA")

@@ -19,7 +19,7 @@ from pathlib import Path
 
 BASE = os.getenv("WNNEX_BASE", "http://10.100.0.1:8084")
 SESSOES = Path(os.getenv("WNNEX_SESSOES",
-                         "/home/wnnx_user/.local/state/winnex-chat/sessoes"))
+                         os.path.join(os.path.expanduser("~"), ".local/state/winnex-chat/sessoes")))
 
 falhas = 0
 

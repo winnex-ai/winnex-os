@@ -10,7 +10,7 @@
 #     <ip-publico-do-operador>:51820/UDP  →  192.168.1.50:51820/UDP
 #
 # Comprovado por captura de pacote na interface enp4s0:
-#     174.138.179.218.45423 > 192.168.1.50.51820: UDP, length 41
+#     <IP-DO-VPS>.45423 > 192.168.1.50.51820: UDP, length 41
 #
 # O wg0 do host já escuta nessa porta com estas chaves:
 #     public key : B61UjmC7NFPXPJlay3byv7oui+Pr7i3VMT3/YPkbUBs=

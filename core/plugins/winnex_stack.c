@@ -67,9 +67,22 @@ static void json_escape(const char* in, char* out, size_t capacity) {
 // The key resolution chain the vault documents, and nothing beyond it:
 // WSAFE_ENCRYPTION_KEY, then a key file. No silent generation.
 static const char* VAULT_KEY_ENV = "WSAFE_ENCRYPTION_KEY";
-static const char* VAULT_KEY_FILE = "/home/wnnx_user/winnex-stack/winnex-vault/.vault_key";
+// Caminho relativo ao HOME de quem instala. Constante absoluta num arquivo
+// versionado publica o nome de usuário de uma máquina específica.
+static const char* VAULT_KEY_FILE_REL = "/winnex-stack/winnex-vault/.vault_key";
+
+// Junta $HOME + sufixo num buffer do chamador. Sem HOME, o caminho fica vazio
+// e a checagem de access() falha como deve — nunca cai num caminho de outra
+// máquina.
+static void caminho_do_home(const char* sufixo, char* destino, size_t capacidade) {
+    const char* home = getenv("HOME");
+    if (!home || !*home) { destino[0] = '\0'; return; }
+    snprintf(destino, capacidade, "%s%s", home, sufixo);
+}
 
 static int vault_status(char* out, size_t capacity) {
+    char caminho[512];
+    caminho_do_home(VAULT_KEY_FILE_REL, caminho, sizeof(caminho));
     const char* env = getenv(VAULT_KEY_ENV);
     if (env && *env) {
         snprintf(out, capacity,
@@ -79,11 +92,11 @@ static int vault_status(char* out, size_t capacity) {
         return 0;
     }
 
-    if (access(VAULT_KEY_FILE, R_OK) == 0) {
+    if (caminho[0] && access(caminho, R_OK) == 0) {
         snprintf(out, capacity,
                  "{\"output\":\"vault: key file present at %s. "
                  "The vault can operate.\",\"is_error\":false}",
-                 VAULT_KEY_FILE);
+                 caminho);
         return 0;
     }
 
@@ -95,20 +108,27 @@ static int vault_status(char* out, size_t capacity) {
              "A key generated silently here would encrypt successfully and "
              "be unrecoverable after a restart, with no visible error — which "
              "is exactly why the vault refuses instead.\",\"is_error\":true}",
-             VAULT_KEY_ENV, VAULT_KEY_FILE);
+             VAULT_KEY_ENV, caminho);
     return 0;
 }
 
 // --- maestro ---------------------------------------------------------------
 
-static const char* MAESTRO_MODULES =
-    "/home/wnnx_user/winnex_maestro/winnex/backend/app/modules";
+static const char* MAESTRO_MODULES_REL =
+    "/winnex_maestro/winnex/backend/app/modules";
 
 static int maestro_modules(char* out, size_t capacity) {
+    char caminho[512];
+    caminho_do_home(MAESTRO_MODULES_REL, caminho, sizeof(caminho));
+    if (!caminho[0]) {
+        snprintf(out, capacity,
+                 "{\"output\":\"maestro: $HOME is not set\",\"is_error\":true}");
+        return 0;
+    }
     char command[512];
     snprintf(command, sizeof(command),
              "ls -1 %s 2>/dev/null | grep -v '^__' | grep -v '\\.pyc' | head -40",
-             MAESTRO_MODULES);
+             caminho);
 
     FILE* pipe = popen(command, "r");
     if (!pipe) {
@@ -136,14 +156,15 @@ static int maestro_modules(char* out, size_t capacity) {
 
 // --- apis ------------------------------------------------------------------
 
-static const char* API_REGISTRY =
-    "/home/wnnx_user/winnex_maestro/winnex/backend/app/utils/registry.py";
+static const char* API_REGISTRY_REL =
+    "/winnex_maestro/winnex/backend/app/utils/registry.py";
 
 static int api_registry(char* out, size_t capacity) {
-    if (access(API_REGISTRY, R_OK) != 0) {
+    char API_REGISTRY[512];
+    caminho_do_home(API_REGISTRY_REL, API_REGISTRY, sizeof(API_REGISTRY));
+    if (!API_REGISTRY[0] || access(API_REGISTRY, R_OK) != 0) {
         snprintf(out, capacity,
-                 "{\"output\":\"the Maestro registry is not present at %s\",\"is_error\":true}",
-                 API_REGISTRY);
+                 "{\"output\":\"the Maestro registry is not present (set $HOME and install Maestro)\",\"is_error\":true}");
         return 0;
     }
     snprintf(out, capacity,

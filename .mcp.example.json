@@ -22,10 +22,10 @@
   "mcpServers": {
     "winnex-men": {
       "type": "stdio",
-      "command": "/home/wnnx_user/.venvs/winnex-men/bin/python",
+      "command": "$HOME/.venvs/winnex-men/bin/python",
       "args": ["-m", "winnex_claude_men.server"],
       "env": {
-        "WNNX_MEN_HOME": "/home/wnnx_user/.winnex-men",
+        "WNNX_MEN_HOME": "$HOME/.winnex-men",
         "WNNX_MEN_VERSION": "0.1.0"
       }
     }

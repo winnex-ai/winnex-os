@@ -128,7 +128,45 @@ LIMITE_TRECHO = int(os.getenv("WINNEX_MEMORIA_TRECHO_CHARS", "1200"))
 #: operador, que é o lugar dela enquanto o discriminador relativo não existir:
 #:
 #:     WINNEX_MEMORIA_PISO=0.50    (para o dataset da Wikipédia)
-PISO = float(os.getenv("WINNEX_MEMORIA_PISO", "0.22"))
+#:
+#: ── O PADRÃO SOBE PARA 0,40, E AGORA É MEDIDO NOS DOIS CONJUNTOS (2026-12-08) ─
+#:
+#: O relato que abriu isto: *"o sistema está sempre capturando memória do rio
+#: sendo que isso era uma seção e não conhecimento"*. O sintoma é o piso — e a
+#: causa é mais grave que o número.
+#:
+#: MEDIDO com o índice de produção (`wiki-goias`, 193 chunks), por cosseno do
+#: top-1:
+#:
+#:   pergunta                                   classe   top-1
+#:   "quais são os principais rios de Goiás?"   DENTRO   0,586
+#:   "o rio Araguaia passa por quais estados?"  DENTRO   0,644
+#:   "qual é a capital de Goiás?"               DENTRO   0,552
+#:   "o que é um recurso administrativo?"       FORA     0,238
+#:   "como peço aposentadoria por idade?"       FORA     0,266
+#:   "quais os maiores monumentos do mundo?"    FORA     0,266
+#:
+#: E com o fixture do contrato (o outro dataset, o que motivou o 0,4947):
+#:
+#:   "qual a multa por atraso?"                 DENTRO   0,4947
+#:   "quanto custa uma passagem para Paris?"    FORA     0,2718
+#:
+#: A separação é limpa e vale nos DOIS conjuntos: 0,35–0,45 preserva todo
+#: acerto medido e recusa todo erro medido. O padrão fica em 0,40.
+#:
+#: Por que não o z-score, que a nota acima sugeria: MEDIDO, ele NÃO separa
+#: neste corpus — "os maiores monumentos do mundo" dá z = 9,19 e o rio
+#: Araguaia, que é acerto, dá 9,31. Com 193 chunks do mesmo artigo, a
+#: distribuição dos OUTROS trechos é curta e ruidosa, e a razão top-1/média
+#: mede o corpus, não a relevância. O cosseno absoluto separa porque a
+#: pergunta fora de assunto não tem vizinho próximo de nenhum chunk.
+#:
+#: O QUE ISSO AINDA NÃO RESOLVE, e fica dito: uma pergunta DENTRO do assunto
+#: que peça algo que o corpus não tem ("qual a vazão do rio Araguaia?")
+#: devolve trechos que falam de rio sem responder. O piso decide "assunto",
+#: não "responde" — e a frase de cobertura que vai no prompt continua sendo a
+#: única defesa contra isso.
+PISO = float(os.getenv("WINNEX_MEMORIA_PISO", "0.40"))
 
 
 def grupos_da_conta(email: str) -> list[str]:
@@ -561,19 +599,42 @@ def bloco(pergunta: str, email: str, *, trechos: int = TRECHOS,
         isinstance(_corte, (int, float)) and _corte >= piso)
     if _indexados and _devolvidos:
         if _provado is True and _relevante:
+            # A PROVA É SOBRE A BUSCA, NÃO SOBRE O ACERVO. "Os mais
+            # relevantes de 193" é verdade e induz ao erro: 193 conta chunks
+            # de TODOS os assuntos, e o modelo lia isso como "o conjunto tem
+            # 193 pedaços e eu recebi os 3 que importam" — inclusive quando os
+            # 3 eram de um assunto só e a pergunta era de outro (§2026-12-08).
             linhas.append(
                 f"Estes {_devolvidos} trechos são, com prova, os mais relevantes "
-                f"de {_indexados} indexados: nenhum outro documento alcança a "
+                f"que este conjunto tem para ESTA pergunta: nenhum outro dos "
+                f"{_indexados} pedaços indexados (de todos os assuntos) alcança a "
                 f"pontuação do último trecho incluído.")
         else:
             # Sem prova: diz o que É verdade, sem afirmar cobertura. O
             # `kth_score` existe mesmo aqui, e é o número que deixa o modelo
             # perceber que o corte é um corte.
+            # ── "DE N INDEXADOS" NÃO DIZ O QUE PARECE (2026-12-08) ───────
+            #
+            # O `indexed` conta CHUNKS, não documentos, e conta o índice
+            # INTEIRO — inclusive os que são de outro assunto. A frase "3
+            # trechos de 193 indexados" fez o modelo concluir que tinha o
+            # conjunto completo e que um pedaço avulso (uma seção sobre rios)
+            # era tudo o que existia sobre qualquer assunto. Ele respondeu ao
+            # visitante que "o documento fornecido é fragmentado", quando o
+            # fragmento era a escolha da busca, não o acervo.
+            #
+            # A frase agora diz as duas coisas que importam e são verdade: de
+            # onde os trechos vêm, e que o acervo é de OUTROS assuntos.
             _corte = _escopo.get("kth_score")
             linhas.append(
-                f"Estes são {_devolvidos} trechos de {_indexados} indexados."
-                + (f" O último atinge {_corte:.3f} de similaridade."
-                   if isinstance(_corte, (int, float)) else ""))
+                f"Estes são os {_devolvidos} trechos mais próximos desta pergunta "
+                f"no conjunto indexado."
+                + (f" O último deles pontua {_corte:.3f} de similaridade com a "
+                   f"pergunta." if isinstance(_corte, (int, float)) else ""))
+            linhas.append(
+                f"O conjunto tem {_indexados} pedaços no total, e eles são de "
+                f"OUTROS assuntos também — o que está acima é só a parte que "
+                f"casou com esta pergunta.")
         linhas.append(
             "Se a resposta exigir material que não está acima, diga o que "
             "procuraria — não presuma que o conjunto diz mais do que isto.")

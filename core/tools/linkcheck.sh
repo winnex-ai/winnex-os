@@ -2,7 +2,7 @@
 # Encontra links markdown relativos cujo alvo nao existe.
 #
 # POR QUE ESTE ARQUIVO EXISTE: `README.md` tinha dois defeitos que ninguem via —
-# um caminho absoluto de outra maquina (`/home/wnnx_user/zenodo/...`) e um link
+# um caminho absoluto de outra maquina (um caminho absoluto de outra árvore) e um link
 # para `boot/COMO-GRAVAR.md`, que nao existe. Um link quebrado nao quebra build
 # nem teste; ele quebra quem tenta seguir as instrucoes.
 #

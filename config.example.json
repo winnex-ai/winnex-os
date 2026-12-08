@@ -17,20 +17,20 @@
   ],
   "models": {
     "ocr": {
-      "path": "/home/wnnx_user/winnex-models/deepseek-ocr/DeepSeek-OCR-Q8_0.gguf",
-      "mmproj": "/home/wnnx_user/winnex-models/deepseek-ocr/mmproj-DeepSeek-OCR-Q8_0.gguf",
+      "path": "$HOME/winnex-models/deepseek-ocr/DeepSeek-OCR-Q8_0.gguf",
+      "mmproj": "$HOME/winnex-models/deepseek-ocr/mmproj-DeepSeek-OCR-Q8_0.gguf",
       "bytes": 3126139712,
       "how": "in-process, libllama, CPU (WINNEX_OCR_GPU_LAYERS=0)",
       "used_by": "core: anexos.cpp, when a PDF has no usable text layer"
     },
     "nano": {
-      "path": "/home/wnnx_user/winnex-models/qwen3-4b",
+      "path": "$HOME/winnex-models/qwen3-4b",
       "how": "in-process, winnex_men_nano.server on 10.100.0.1:8091",
       "used_by": "men-nano: the memory index and local inference"
     },
     "sg_core": {
-      "binary": "/home/wnnx_user/winnex-ai-os/sg-core/build/sg-core",
-      "source": "/home/wnnx_user/winnex-ai-os/sg-core",
+      "binary": "$HOME/winnex-ai-os/sg-core/build/sg-core",
+      "source": "$HOME/winnex-ai-os/sg-core",
       "how": "motor de inferencia nativo em C++: ForwardEngine + Safetensors por mmap + OpenCL (headers vendorizados, dlopen). Sem Python, sem CUDA, sem container.",
       "routes": [
         "/v1/models",
@@ -42,8 +42,8 @@
       "port": 30001
     },
     "asr": {
-      "path": "/home/wnnx_user/winnex-models/qwen3-asr/Qwen3-ASR-0.6B-Q8_0.gguf",
-      "mmproj": "/home/wnnx_user/winnex-models/qwen3-asr/mmproj-Qwen3-ASR-0.6B-Q8_0.gguf",
+      "path": "$HOME/winnex-models/qwen3-asr/Qwen3-ASR-0.6B-Q8_0.gguf",
+      "mmproj": "$HOME/winnex-models/qwen3-asr/mmproj-Qwen3-ASR-0.6B-Q8_0.gguf",
       "how": "llama.cpp mtmd (llama-server) - fala -> texto. O MESMO llama.cpp do OCR, sem dependencia nova.",
       "used_by": "gateway: /demo/voz/transcrever (a construir)",
       "route": "/v1/audio/transcriptions",
@@ -51,8 +51,8 @@
       "state": "medido 2026-11-22: 0,40 s para 4 s de audio; erra 'Winnex' -> 'Winx' e 'apolice vence' -> 'Apolicevence' (modelo 0.6B; o 1.7B existe)"
     },
     "tts": {
-      "path": "/home/wnnx_user/winnex-models/qwen3-tts/Qwen3-TTS-12Hz-1.7B-Base-Q8_0.gguf",
-      "mmproj": "/home/wnnx_user/winnex-models/qwen3-tts/mmproj-Qwen3-TTS-12Hz-1.7B-Base-Q8_0.gguf",
+      "path": "$HOME/winnex-models/qwen3-tts/Qwen3-TTS-12Hz-1.7B-Base-Q8_0.gguf",
+      "mmproj": "$HOME/winnex-models/qwen3-tts/mmproj-Qwen3-TTS-12Hz-1.7B-Base-Q8_0.gguf",
       "how": "llama.cpp mtmd (llama-server) - texto -> fala",
       "used_by": "gateway: /demo/voz/falar (a construir)",
       "route": "/v1/audio/speech",
@@ -61,12 +61,12 @@
     }
   },
   "engine": {
-    "binary": "/home/wnnx_user/.local/bin/winnex-code",
-    "source": "/home/wnnx_user/winnex-ai-os/core",
+    "binary": "$HOME/.local/bin/winnex-code",
+    "source": "$HOME/winnex-ai-os/core",
     "part_of_tree": true
   },
   "runtime": {
-    "ocr_libraries": "/home/wnnx_user/winnex-ai-os/ocr/llama.cpp/build/bin",
+    "ocr_libraries": "$HOME/winnex-ai-os/ocr/llama.cpp/build/bin",
     "part_of_tree": true,
     "_note": "linked into the engine, resolved at run time by RUNPATH"
   },
@@ -83,7 +83,7 @@
     },
     "demo": {
       "unit": "winnex-demo",
-      "workspace": "/home/wnnx_user/winnex-ai-os/demo/workspace"
+      "workspace": "$HOME/winnex-ai-os/demo/workspace"
     },
     "asr": {
       "port": 30003,
@@ -101,19 +101,19 @@
   "outside_the_tree": {
     "_comment": "Things the system uses that were deliberately not moved. Each states why.",
     "winnex-mail": {
-      "path": "/home/wnnx_user/winnex-mail",
+      "path": "$HOME/winnex-mail",
       "why": "separate product: mail intake and prospecting, not part of the agent"
     },
     "credentials": {
-      "path": "/home/wnnx_user/.config/winnex-code/credentials",
+      "path": "$HOME/.config/winnex-code/credentials",
       "why": "user data, mode 0600, never in version control"
     },
     "state": {
-      "path": "/home/wnnx_user/.winnex-agent",
+      "path": "$HOME/.winnex-agent",
       "why": "the audit chain and the attachment registry: written at run time"
     },
     "gateway_env": {
-      "path": "/home/wnnx_user/.config/winnex-demo/env",
+      "path": "$HOME/.config/winnex-demo/env",
       "why": "secrets for the demo daemon; reading it from the tree would put it in version control"
     }
   }

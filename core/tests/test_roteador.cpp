@@ -95,7 +95,18 @@ int main() {
     // (`paginas_do_pdf`), não de um número escolhido. Com um caminho
     // morto o host não escolhe nada — que é o comportamento correto e
     // faria o teste falhar pelo motivo errado.
-    const std::vector<std::string> um_pdf{"/home/wnnx_user/.local/state/winnex-chat/uploads/05f8e673d36b4844/410bc8df042139f2/DozeSemanasdeSil__ncio-doze-semanas-silencio.pdf"};
+    // O caminho é de QUEM RODA o teste, não do repositório. Constante
+    // absoluta aqui publicaria o nome de usuário de uma máquina e o nome de
+    // um documento de cliente. WINNEX_TESTE_PDF aponta para qualquer PDF.
+    std::vector<std::string> um_pdf;
+    if (const char* pdf = std::getenv("WINNEX_TESTE_PDF")) {
+        if (*pdf) um_pdf.emplace_back(pdf);
+    }
+    if (um_pdf.empty()) {
+        std::printf("  PULADO  defina WINNEX_TESTE_PDF com o caminho de um PDF\n");
+        std::printf("\n%d falha(s)\n", falhas);
+        return falhas == 0 ? 0 : 1;
+    }
     if (!std::filesystem::exists(um_pdf.front())) {
         std::printf("  PULADO  o PDF de referencia nao existe (%s)\n",
                     um_pdf.front().c_str());

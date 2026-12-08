@@ -7,7 +7,7 @@ Por que este arquivo existe
 ---------------------------
 O chat do winnex.com.br (PHP em hospedagem compartilhada) precisa consumir a
 inferência que roda NESTA máquina. Hospedagem compartilhada não entra em túnel
-WireGuard, então o túnel termina no VPS (174.138.179.218), cujo nginx publica
+WireGuard, então o túnel termina no VPS (<IP-DO-VPS>), cujo nginx publica
 /v1/ em HTTPS e faz proxy para cá por 10.100.0.1. Este gateway é o único ponto
 que o site vê.
 
@@ -2549,7 +2549,7 @@ async def demo_upload(request: Request):
     #
     # O workspace da conta tem 905 KB. O que a conta mediu foi o PROJETO:
     # `_raiz_do_explorador` devolve `WINNEX_WORKSPACE` para o admin — que é
-    # `/home/wnnx_user/winnex-ai-os/core`, 7,3 GB — porque o admin de fato
+    # `<árvore>/core`, 7,3 GB — porque o admin de fato
     # NAVEGA o projeto. Ler e escrever são permissões diferentes, e a cota é
     # da segunda.
     #
@@ -3111,7 +3111,7 @@ def _memoria_python() -> str:
     binário — mas o valor em vigor pode ser o DIRETÓRIO (`/venvs/winnex-men/`).
 
     MEDIDO 2026-11-21, e custou horas: quando a variável apontava para o
-    diretório, o gateway chamava `/home/wnnx_user/.venvs/winnex-men/` como
+    diretório, o gateway chamava `<$HOME>/.venvs/winnex-men/` como
     programa. O kernel não recusa — EXECUTA O DIRETÓRIO, e o `python` que roda
     é o do sistema lendo o `bin/` como se fosse um script:
     `SyntaxError: Non-UTF-8 code starting with '\\x80'`. A ingestão pelo painel
@@ -12156,10 +12156,10 @@ async def static_asset(caminho: str):
 # OS MESMOS ARQUIVOS SOB O PREFIXO /demo/
 #
 # MEDIDO 2026-11-16, de fora, contra o VPS:
-#   GET http://174.138.179.218/demo                    -> 200  (o demo.html novo)
-#   GET http://174.138.179.218/demo/naoexiste-xyz      -> 404 {"detail":"Not Found"}
-#   GET http://174.138.179.218/assets/site/img/...     -> 404 <html> (nginx)
-#   GET http://174.138.179.218/static/img/...          -> 404 <html> (nginx)
+#   GET http://<IP-DO-VPS>/demo                    -> 200  (o demo.html novo)
+#   GET http://<IP-DO-VPS>/demo/naoexiste-xyz      -> 404 {"detail":"Not Found"}
+#   GET http://<IP-DO-VPS>/assets/site/img/...     -> 404 <html> (nginx)
+#   GET http://<IP-DO-VPS>/static/img/...          -> 404 <html> (nginx)
 #
 # O nginx do VPS tem uma `location /demo` que proxia para cá; `/assets` e
 # `/static` NÃO têm location, então a requisição morre no próprio nginx e
@@ -12386,7 +12386,16 @@ async def chat(request: Request):
             yield chunk({"role": "assistant", "content": ""})
             ultimo = {}
             try:
-                async for linha in gerar_eventos_motor(entrada, turnos, ip):
+                # SEM `cwd`, O TURNO NÃO RODA (`_cwd_obrigatorio` recusa) — e
+                # sem `conta` a memória seria a do operador. `request` está em
+                # escopo: esta rota é a autenticada por token.
+                async for linha in gerar_eventos_motor(
+                    entrada, turnos, ip,
+                    cwd=workspace_da_conta(
+                        auth.papel_de(_email_da_requisicao(request) or ""),
+                        _email_da_requisicao(request) or ""),
+                    conta=_email_da_requisicao(request) or "",
+                ):
                     if not linha.startswith("data: "):
                         continue
                     try:
@@ -12428,7 +12437,10 @@ async def chat(request: Request):
         )
 
     try:
-        texto, meta = await responder_com_motor(pergunta, historico, turnos)
+        texto, meta = await responder_com_motor(
+            pergunta, historico, turnos,
+            conta=_email_da_requisicao(request) or "",
+        )
     except asyncio.TimeoutError:
         log.error("motor timeout ip=%s", ip)
         raise HTTPException(status_code=504, detail="Modelo não respondeu a tempo")
@@ -13911,6 +13923,52 @@ _ARQUIVO_SLUG = "conversa.id"
 _ARQUIVO_CLIENTE = "conversa.txt"
 
 
+def memoria_da_conta(email: str) -> str:
+    """O arquivo de memória "source" desta CONTA — nunca o do operador.
+
+    ── O VAZAMENTO QUE ISTO CORRIGE (MEDIDO 2026-12-08) ────────────────────
+    O motor lê três degraus de memória (`core/src/memory.cpp:110`), e o
+    primeiro é o da PESSOA:
+
+        ~/.winnex-code/memory/source.jsonl
+
+    O gateway isola o workspace por conta, a sessão por conversa e os anexos
+    por upload — mas nunca apontou a MEMÓRIA. Sem `WNNEX_SOURCE_MEMORY` no
+    ambiente do motor, todo turno do demo lia o arquivo do OPERADOR.
+
+    MEDIDO: eram 158 notas — convenções desta árvore, e o conteúdo de
+    documentos de trabalho (`"IRS 2025 (Vila Verde) — colectável 10.224,53;
+    taxa 12,5%…"`). Perguntado sobre "IRS em Vila Verde", o demo respondeu
+    com os números do documento e o cálculo do quociente familiar. Um
+    visitante anônimo recebeu a contabilidade de um contribuinte.
+
+    ── POR QUE O ARQUIVO VEM DO WORKSPACE E NÃO DE UM DIRETÓRIO NOVO ──────
+    Porque o `workspace_da_conta` já é, por construção, o único lugar desta
+    máquina que é "de uma conta só": nasce 0700, leva o sha256 do e-mail no
+    nome e é criado pelo mesmo caminho para todo mundo. Um segundo esquema de
+    diretório seria uma segunda verdade sobre "quem é esta conta", e a segunda
+    sempre diverge da primeira — os anexos já moraram em dois lugares e o
+    resultado foi um turno lendo o arquivo errado (§179.2).
+
+    ── SEM CONTA, A MEMÓRIA É NENHUMA ────────────────────────────────────
+    Um leitor pode esperar aqui o paralelo com o workspace ("sem e-mail, usa
+    o do serviço"). Não é o caso, e a diferença é de conteúdo: o workspace do
+    serviço é a ÁRVORE, que é pública por natureza para quem tem o token; a
+    memória do operador é o que ele anotou sobre o próprio trabalho. Serviço
+    a serviço, o correto é a memória estar VAZIA — quem chama com token já
+    manda tudo o que quer que o modelo veja no corpo do pedido.
+
+    Devolver `/dev/null` e não "" é deliberado: o motor trata variável vazia
+    como "não configurada" e cai no `~/.winnex-code` de novo — o mesmo
+    silêncio que este defeito tinha. Um caminho que existe e não tem nota
+    alguma é a única forma de dizer "esta conta não tem memória" sem depender
+    de o motor interpretar uma ausência.
+    """
+    if not (email or "").strip():
+        return os.devnull
+    return str(Path(workspace_da_conta("user", email)) / "memoria-source.jsonl")
+
+
 def conversa_cliente(sessao: Path | None) -> str | None:
     """O id de cliente desta sessão, ou `None` se ele não foi gravado.
 
@@ -15229,7 +15287,8 @@ async def _limpeza_periodica() -> None:
 
 async def responder_com_motor(pergunta: str, historico: list | None = None,
                              turnos: int | None = None,
-                             ao_evento=None, anexos: list | None = None) -> tuple[str, dict]:
+                             ao_evento=None, anexos: list | None = None,
+                             conta: str = "") -> tuple[str, dict]:
     """A ÚNICA porta para o motor. Devolve (texto, meta).
 
     Por que uma função e não três chamadas: `/ask`, `/ask_sync` e
@@ -15289,6 +15348,23 @@ async def responder_com_motor(pergunta: str, historico: list | None = None,
     _base = (historico[0].get("content", "") if historico else "") or pergunta
     ambiente.setdefault("WNNEX_SESSION_ID",
                         "gw-" + hashlib.sha1(_base.encode("utf-8")).hexdigest()[:12])
+
+    # ── A MEMÓRIA DA PESSOA, E NÃO A DO OPERADOR ─────────────────────────
+    #
+    # MEDIDO 2026-12-08: esta porta monta o ambiente do motor sozinha, e não
+    # punha `WNNEX_SOURCE_MEMORY`. O motor caía no degrau `source` do dono da
+    # máquina — 158 notas, entre elas documentos de trabalho — e a rota
+    # respondeu a "qual o valor do IRS 2025 em Vila Verde?" com os números do
+    # documento e a nota do quociente familiar:
+    #
+    #   *"The value of the IRS 2025 in Vila Verde is 62,37 … coletável 10.224,53,
+    #     doc 2026 00005315402, NIFs 293419329+296422525, quociente 2,00"*
+    #
+    # Com `WNNEX_SOURCE_MEMORY=/dev/null` a MESMA pergunta responde que a base
+    # não cobre o assunto. O isolamento já existia no motor (`memory.cpp:110`)
+    # e no daemon da demo; faltava nesta porta. Ver `memoria_da_conta`.
+    ambiente["WNNEX_SOURCE_MEMORY"] = memoria_da_conta(conta)
+
     argv = _argv_motor(entrada, turnos or WINNEX_MAX_TURNS, anexos,
                        # ── A DIRETIVA DE RESPOSTA FALTAVA AQUI (2026-12-05) ──
                        #
@@ -17112,6 +17188,9 @@ async def demo_ask(request: Request):
         gerador_motor = gerar_eventos_motor(
                 entrada, turnos, cliente_ip(request), ao_evento=anotar,
                 modo=auth.modo_do_papel(auth.papel_de(email)),
+                # A CONTA, PARA A MEMÓRIA SER DELA. O `cwd` abaixo já é por
+                # conta; a memória `source` era a do operador até §256.
+                conta=email,
                 # O DIRETÓRIO É DA CONTA, NÃO DO PAPEL. Dois visitantes
                 # dividiam `workspace-publico` e viam os arquivos um do outro.
                 cwd=workspace_da_conta(auth.papel_de(email), email),
@@ -17523,7 +17602,8 @@ def _guardar_demo(pedido_id: str, dados: dict) -> None:
     _demo_pedidos[pedido_id] = dados
 
 
-async def _executar_demo(pedido_id: str, entrada: str, turnos: int) -> None:
+async def _executar_demo(pedido_id: str, entrada: str, turnos: int,
+                         conta: str = "") -> None:
     """Roda o motor e publica o resultado onde o polling vai buscar.
 
     O PONTO DE SITUAÇÃO VAI JUNTO.
@@ -17553,7 +17633,7 @@ async def _executar_demo(pedido_id: str, entrada: str, turnos: int) -> None:
 
     try:
         resposta, meta = await responder_com_motor(
-            entrada, [], turnos, ao_evento=ao_evento
+            entrada, [], turnos, ao_evento=ao_evento, conta=conta
         )
         _guardar_demo(pedido_id, {
             "estado": "pronto",
@@ -17701,7 +17781,8 @@ async def gerar_eventos_motor(entrada: str, turnos_req: int, ip: str,
                           arquivos_registro: list | None = None,
                           ao_desconectar=None, cwd: str | None = None,
                           navegaveis: list[str] | None = None,
-                          system_extra: str = ""):
+                          system_extra: str = "",
+                          conta: str = ""):
     """O stream do motor como eventos SSE. UMA implementação, três rotas.
 
     `/ask`, `/ask_sync` (quando pedir stream) e `/demo/ask` fazem a mesma
@@ -17734,6 +17815,21 @@ async def gerar_eventos_motor(entrada: str, turnos_req: int, ip: str,
     # should not need one. `sessao` is the directory the registry lives in.
     if sessao is not None:
         ambiente["WNNEX_SESSION_DIR"] = str(sessao)
+
+    # ── A MEMÓRIA DA PESSOA, E NÃO A DO OPERADOR ─────────────────────────
+    #
+    # MEDIDO 2026-12-08: sem esta linha o motor lia o degrau `source` do dono
+    # da máquina — 158 notas, entre elas documentos de trabalho — e o demo
+    # respondia a um visitante anônimo com os números de um deles. O comentário
+    # de `memory.cpp` já dizia o que faltava: *"Without this, two visitors of a
+    # shared install wrote into one file, and `read_all` handed every note to
+    # whoever asked next."* A correção existia no motor; a chamada é que não a
+    # usava.
+    #
+    # SEMPRE, não só quando há conta: `/dev/null` para quem não tem é a
+    # diferença entre "esta conta não tem memória" e "não configurado, use a
+    # do operador". Ver `memoria_da_conta`.
+    ambiente["WNNEX_SOURCE_MEMORY"] = memoria_da_conta(conta)
 
     if modo:
         # O PAPEL DA CONTA DECIDE ONDE O AGENTE TRABALHA.
@@ -17995,7 +18091,7 @@ async def gerar_eventos_motor(entrada: str, turnos_req: int, ip: str,
                 # `arquivo_escrito` ENTRA NA LISTA, e é o que importa: ele
                 # carrega `caminho` e `pasta`, que são caminho absoluto desta
                 # máquina. Sem passar pelo encurtador, o visitante receberia
-                # `/home/wnnx_user/.local/state/...` no painel — o mesmo
+                # `<$HOME>/.local/state/...` no painel — o mesmo
                 # vazamento que o `cwd` do modelo causava antes.
                 if evento.get("type") in ("tool_start", "situacao", "tool_end",
                                           "text_delta", "text", "result",
@@ -18384,6 +18480,9 @@ async def _ask_impl(request: Request, ip: str):
             # devolve o workspace do operador).
             cwd=workspace_da_conta(auth.papel_de(_email_da_requisicao(request) or ""),
                                    _email_da_requisicao(request) or ""),
+            # A MESMA CONTA QUE DECIDE O `cwd` DECIDE A MEMÓRIA. Sem e-mail a
+            # rota é a de serviço, e serviço a serviço a memória é nenhuma.
+            conta=_email_da_requisicao(request) or "",
             anexos=anexos,
             vetores_path=vetores_path,
             busca=busca,
@@ -18842,7 +18941,10 @@ async def ask_sync(request: Request):
 
     try:
         resposta, meta = await responder_com_motor(
-            texto, pergunta.history or [], turnos
+            texto, pergunta.history or [], turnos,
+            # SEM CONTA, A MEMÓRIA É NENHUMA — e esta rota é a de serviço a
+            # serviço (token), que não tem visitante. Ver `memoria_da_conta`.
+            conta=_email_da_requisicao(request) or "",
         )
     except asyncio.TimeoutError:
         log.error("ask_sync ip=%s: o motor passou de %ss", ip, WINNEX_TIMEOUT_S)

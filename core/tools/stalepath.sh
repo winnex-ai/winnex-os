@@ -2,7 +2,7 @@
 # Caminhos absolutos de outra maquina, em INSTRUCAO VIVA.
 #
 # MEDIDO 2026-11-25: `README.md` e `docs/mds/README.md` mandavam
-#   pip install "/home/wnnx_user/zenodo/winnex-code-cpp/python[tui]"
+#   pip install "<árvore>/python[tui]"
 # — caminho absoluto de outro endereco da arvore, dentro do comando de
 # instalacao. Quem seguisse o README pedia um diretorio que nao existe.
 #

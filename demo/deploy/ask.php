@@ -8,7 +8,7 @@
  * portas 80/443/8443 do IP público estão fechadas.
  *
  * ATUALIZAÇÃO 2026-11-15 — existe caminho direto agora, e é o melhor:
- * o gateway local é publicado em `https://174.138.179.218/` pelo nginx do VPS,
+ * o gateway local é publicado em `o VPS/` pelo nginx do VPS,
  * sobre WireGuard (10.100.0.1:8084). Não há mais serviço de terceiros: o
  * Tailscale foi removido. Quem quiser o caminho direto preenche
  * `WINNEX_TUNNEL` abaixo com essa URL e `WINNEX_GATEWAY_TOKEN` com o token do
@@ -25,7 +25,7 @@
  *
  *   1. TÚNEL (preferido). POST direto ao gateway pelo WireGuard, streaming.
  *      Ativo assim que a URL for preenchida (hoje: o VPS por WireGuard): basta
- *      apontar WINNEX_TUNNEL para https://174.138.179.218/ask_sync, e o nginx
+ *      apontar WINNEX_TUNNEL para o VPS/ask_sync, e o nginx
  *      do VPS precisa rotear /ask_sync (hoje ele só roteia /health e /v1/).
  *      Um `HEAD /health` decide, com resultado memorizado por 60 s — para não
  *      pagar uma tentativa de conexão em cada pergunta.
@@ -196,7 +196,7 @@ function pedidos_da_conta_hoje(string $email): int {
 // A ponte por FTPS (data/pedidos.jsonl + daemon) continua existindo como
 // reserva, mas deixou de ser o caminho normal — ela depende de um serviço FTP
 // que já caiu uma vez (medido: porta 21 em timeout em 2026-11-15 19:53).
-const WINNEX_TUNNEL = 'https://174.138.179.218';
+const WINNEX_TUNNEL = 'https://demo.winnex.ai';
 // Token do gateway (diferente do token de sessão do visitante). Lido de um
 // arquivo 0600 fora do docroot: o valor nunca entra neste arquivo, que é
 // versionado, nem no repositório do site.

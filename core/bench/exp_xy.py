@@ -75,10 +75,12 @@ IMAGENS = {
 # produto é justamente o contrário. O men é um serviço: monta-se o venv e o
 # índice, e o agente fala com ele por stdio. É o desenho real de produção.
 MEN_VENV = "/tmp/men_venv"
-MEN_HOME = "/home/wnnx_user/.winnex-men"
+MEN_HOME = os.environ.get("WINNEX_MEN_HOME",
+                       os.path.join(os.path.expanduser("~"), ".winnex-men"))
 MEN_CONFIG = str(Path(__file__).parent / "mcp_container.json")
 # O pacote está instalado em editable no venv; o fonte precisa ir junto.
-MEN_SRC = "/home/wnnx_user/zenodo/winnex-claude-men"
+MEN_SRC = os.environ.get("WINNEX_MEN_SRC",
+                      os.path.join(os.path.expanduser("~"), "winnex-claude-men"))
 
 # Fixtures. Idênticos nas duas condições: são o estado inicial do diretório.
 FIXTURES = {
@@ -221,7 +223,7 @@ def rodar(condicao, tarefa, base):
         argv += ["-v", f"{MEN_VENV}:/men/venv:ro",
                  "-v", f"{MEN_HOME}:/men/home:rw",
                  "-v", f"{MEN_SRC}:/men/src:ro",
-                 "-v", "/home/wnnx_user/.cache/huggingface:/men/hf:ro",
+                 "-v", f"{MEN_HF}:/men/hf:ro",
                  # O arquivo de configuração do MCP também precisa entrar.
                  # Sem esta linha o motor avisa "MCP cannot read /men/mcp.json"
                  # e o agente simplesmente não tem as ferramentas — o run
