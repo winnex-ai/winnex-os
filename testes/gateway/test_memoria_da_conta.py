@@ -15,9 +15,11 @@ do motor, TODO turno do serviço lia o arquivo do dono da máquina.
 MEDIDO, com o serviço no ar:
 
     "qual o valor do IRS 2025 em Vila Verde?"
-    → "The value of the IRS 2025 in Vila Verde is 62,37 … coletável
-       10.224,53, doc 2026 00005315402, NIFs 293419329+296422525,
-       quociente 2,00"
+    → "The value of the IRS 2025 in Vila Verde is XX,XX … coletável
+       AA.AAA,AA, doc <número>, NIFs <nif>+<nif>, quociente N,NN"
+
+(valores redigidos: são de um contribuinte identificável, e este arquivo é
+versionado. O que o teste prova é o ISOLAMENTO, não os números.)
 
 Esses números não estão na base pública — estão numa nota de trabalho privada
 do operador. Um visitante anônimo recebeu a contabilidade de um contribuinte.

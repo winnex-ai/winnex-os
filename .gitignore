@@ -85,3 +85,24 @@ TREE.md
 nosso-direito-previdenciario/analises/
 ESTAGIOS.md
 MATEMATICA.md
+
+# Documentos fiscais e pessoais. NUNCA versionados.
+# `core/aviso_recibo_extraido.txt` é o aviso de seguro automóvel de uma pessoa
+# real: nome, endereço completo, NIF, matrícula do veículo e número de apólice.
+# Entrou no primeiro commit como corpus de teste de OCR por descuido.
+AVISO*.txt
+core/aviso_recibo_extraido.txt
+
+# Documentação de produto: FONTE, não artefato publicado.
+# `docs-site/`, `conteudo/` e `docs/` são lidos pelo `sincronizar_docs.py`, que
+# gera `site/doc/`. O que sobe por FTP é `site/` — `publicar.py` recusa
+# qualquer coisa fora dele. Versionar fonte E artefato é o que produz a versão
+# de terça em produção na sexta.
+nosso-direito-previdenciario/docs-site/
+nosso-direito-previdenciario/conteudo/
+nosso-direito-previdenciario/docs/
+nosso-direito-previdenciario/site/doc/*.md
+
+# Nenhum .md versionado além de README. Ver a regra no fim deste arquivo.
+demo/workspace/*.md
+nosso-direito-previdenciario/.privado.exemplo/

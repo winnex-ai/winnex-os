@@ -13937,8 +13937,9 @@ def memoria_da_conta(email: str) -> str:
     ambiente do motor, todo turno do demo lia o arquivo do OPERADOR.
 
     MEDIDO: eram 158 notas — convenções desta árvore, e o conteúdo de
-    documentos de trabalho (`"IRS 2025 (Vila Verde) — colectável 10.224,53;
-    taxa 12,5%…"`). Perguntado sobre "IRS em Vila Verde", o demo respondeu
+    documentos de trabalho (`"IRS 2025 (<localidade>) — colectável AA.AAA,AA;
+    taxa NN,N%…"` — redigido: são valores de um contribuinte identificável).
+    Perguntado sobre "IRS em Vila Verde", o demo respondeu
     com os números do documento e o cálculo do quociente familiar. Um
     visitante anônimo recebeu a contabilidade de um contribuinte.
 
@@ -15357,8 +15358,13 @@ async def responder_com_motor(pergunta: str, historico: list | None = None,
     # respondeu a "qual o valor do IRS 2025 em Vila Verde?" com os números do
     # documento e a nota do quociente familiar:
     #
-    #   *"The value of the IRS 2025 in Vila Verde is 62,37 … coletável 10.224,53,
-    #     doc 2026 00005315402, NIFs 293419329+296422525, quociente 2,00"*
+    #   *"The value of the IRS 2025 in Vila Verde is XX,XX … coletável
+    #     AA.AAA,AA, doc <número>, NIFs <nif>+<nif>, quociente N,NN"*
+    #
+    # Os valores são reais; a citação aqui é REDIGIDA de propósito. Reproduzir
+    # os números de um contribuinte identificável num arquivo que vai para um
+    # repositório público transformaria o registro de um defeito na repetição
+    # do defeito.
     #
     # Com `WNNEX_SOURCE_MEMORY=/dev/null` a MESMA pergunta responde que a base
     # não cobre o assunto. O isolamento já existia no motor (`memory.cpp:110`)
