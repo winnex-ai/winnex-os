@@ -66,15 +66,30 @@ int main(int argc, char** argv) {
     auto cfg = load_config(dir + "/config.json");
     Safetensors st(dir + "/model.safetensors");
     ForwardEngine motor(cfg, st);
+    // ── PULAR NAO E' PASSAR (2026-12-08) ────────────────────────────────
+    //
+    // MEDIDO: as duas saidas abaixo imprimiam "[SKIP]" e devolviam 0, e o
+    // `ctest` lia 0 como PASSOU. O relatorio dizia `sg_kv_residente Passed`
+    // para um teste que NAO EXECUTOU o caminho que ele existe para guardar —
+    // e esse caminho esta' LIGADO EM PRODUCAO (`WINNEX_KV_RESIDENT=1`). Um
+    // teste que guarda o caminho no ar e' o ultimo que pode mentir.
+    //
+    // 2 e' o `SKIP_RETURN_CODE` desta entrada no `CMakeLists.txt` — o mesmo
+    // codigo que este teste ja' devolve quando falta o modelo. Os dois casos
+    // sao a mesma coisa: o teste nao rodou, e o ctest nao pode contar verde.
     try {
         motor.enable_gpu();
     } catch (const std::exception& e) {
-        std::printf("  [SKIP] sem OpenCL: %s\n\nPASSED\n", e.what());
-        return 0;
+        std::printf("  [SKIP] sem OpenCL: %s\n\nNAO RODOU\n", e.what());
+        return 2;
     }
-    if (!motor.gpu_enabled()) {
-        std::printf("  [SKIP] o motor nao ligou a GPU\n\nPASSED\n");
-        return 0;
+    if (!motor.gpu_enabled() || motor.weight_mode() != "device") {
+        // O modo importa: com a placa ocupada por outro processo o motor sobe
+        // em `cpu`, e comparar CPU com CPU mediria exatamente nada.
+        std::printf("  [SKIP] o motor nao ficou em `device` (modo %s)\n"
+                    "  %s\n\nNAO RODOU\n", motor.weight_mode().c_str(),
+                    motor.gpu_refusal().c_str());
+        return 2;
     }
 
     // ── O PASSO QUE O PROCESSO ANTIGO MORRIA ────────────────────────────

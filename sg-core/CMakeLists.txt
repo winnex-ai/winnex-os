@@ -335,8 +335,31 @@ if(BUILD_TESTING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_prefill_cont
   add_test(NAME sg_prefill_continue COMMAND test_prefill_continue)
   # 77 e' o skip do CTest: sem modelo o teste nao roda, e o relatorio diz isso
   # em vez de contar um "passou" que nao verificou nada.
+  #
+  # ── `RESOURCE_LOCK modelo_8gb`: UM TESTE DE MODELO POR VEZ (§203) ───────
+  #
+  # MEDIDO 2026-12-08, e o estrago foi nao so' na suite: rodar o `ctest`
+  # inteiro derrubou o `sg-core` DE PRODUCAO.
+  #
+  #   Out of memory: Killed process 3639568 (test_prefill_co) anon-rss 8,1 GB
+  #   Out of memory: Killed process 3639718 (sg-core)         anon-rss 7,7 GB
+  #   Out of memory: Killed process 3639746 (sg_kv_residente) anon-rss 7,9 GB
+  #
+  # A maquina tem 31 GB. Cada teste que carrega o Qwen3-4B mapeia 8,04 GB de
+  # `model.safetensors` e, sem GPU, materializa uma copia f32 das matrizes —
+  # porque o caminho de CPU sem cast reconverte por camada. Sete entradas do
+  # `ctest` fazem isso. O `ctest` roda `-j` em paralelo por padrao, entao tres
+  # delas subiram juntas: 24 GB de testes sobre 31 GB de maquina que ja' tinha
+  # producao, gateway e observador. O OOM killer escolheu as maiores, e uma
+  # delas era o servico.
+  #
+  # A propriedade e' a resposta certa e nao um paliativo: estes testes
+  # DISPUTAM um recurso unico (a RAM para um modelo de 8 GB), e um lock e' como
+  # o CTest serializa disputa por recurso. Efeito colateral: a suite fica um
+  # pouco mais lenta, e nunca mais derruba o que esta' no ar.
   set_tests_properties(sg_prefill_continue PROPERTIES SKIP_RETURN_CODE 77
                        TIMEOUT 1800
+                       RESOURCE_LOCK modelo_8gb
                        ENVIRONMENT "SG_MODELO_DIR=${SG_MODELO_DIR}")
 endif()
 
@@ -345,6 +368,11 @@ if(BUILD_TESTING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_bpe_merge.cp
   target_link_libraries(test_bpe_merge PRIVATE sg_core)
   add_test(NAME sg_bpe_merge COMMAND test_bpe_merge)
   # Sem tokenizer.json o teste sai com 77 (skip) em vez de contar um "passou".
+  #
+  # SEM `RESOURCE_LOCK`, e a distincao importa: ele le `tokenizer.json` (11 MB),
+  # nao o `model.safetensors` de 8 GB. Trancar aqui serializaria um teste de
+  # 11 MB contra os de 8 GB e pagaria tempo de suite por uma protecao que nao
+  # existe — o lock e' para quem disputa a RAM do checkpoint, e ele nao disputa.
   set_tests_properties(sg_bpe_merge PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300
                        ENVIRONMENT "SG_MODELO_DIR=${SG_MODELO_DIR}")
 endif()
@@ -401,7 +429,7 @@ if(BUILD_TESTING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_gguf.cpp")
   add_executable(test_gguf tests/test_gguf.cpp)
   target_link_libraries(test_gguf PRIVATE sg_core)
   add_test(NAME sg_gguf COMMAND test_gguf)
-  set_tests_properties(sg_gguf PROPERTIES TIMEOUT 1800)
+  set_tests_properties(sg_gguf PROPERTIES TIMEOUT 1800 RESOURCE_LOCK modelo_8gb)
 endif()
 
 if(BUILD_TESTING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_audio.cpp")
@@ -605,7 +633,8 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_gpu_paridade.cpp")
   add_executable(sg_gpu_paridade tests/test_gpu_paridade.cpp)
   target_link_libraries(sg_gpu_paridade PRIVATE sg_core)
   add_test(NAME sg_gpu_paridade COMMAND sg_gpu_paridade "${SG_MODELO_DIR}")
-  set_tests_properties(sg_gpu_paridade PROPERTIES SKIP_RETURN_CODE 2 TIMEOUT 900)
+  set_tests_properties(sg_gpu_paridade PROPERTIES SKIP_RETURN_CODE 2 TIMEOUT 900
+                       RESOURCE_LOCK modelo_8gb)
 endif()
 
 # A PARIDADE DO DECODE, QUE A DE PREFILL NAO COBRE.
@@ -642,10 +671,28 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_gpu_decode.cpp")
   # GPU precisa de uma janela sem produção — e a suíte inteira, pra rodar
   # sozinha, precisa de `systemctl --user stop winnex-sg-core`.
   #
-  # O QUE NÃO SE PODE É O `SKIP`: 4,8 GB livres não é "sem entrada", é
-  # "sem espaço", e um skip esconderia que a paridade do decode não foi
-  # medida nesta rodada. Quem lê o relatório vê `Failed` e sabe o motivo.
-  set_tests_properties(sg_gpu_decode PROPERTIES SKIP_RETURN_CODE 2 TIMEOUT 900)
+  # ── `SKIP_RETURN_CODE`: AS DUAS DECISÕES ESTAVAM EM CONFLITO (§204) ─────
+  #
+  # O parágrafo acima diz "não se pode é o SKIP". A linha abaixo diz
+  # `SKIP_RETURN_CODE 2` desde que o teste foi escrito, e o teste devolve 2
+  # quando falta o modelo. As duas coisas nunca se encontraram porque o caso
+  # "faltou VRAM" saía com 1 e o skip era inalcançável na prática.
+  #
+  # Encontradas em 2026-12-08, e a resolução é a do parágrafo de cima, que é a
+  # mais recente e a mais forte: a placa ocupada NÃO vira skip. O código 2 fica
+  # para o que ele já significava — sem modelo, não há o que medir — e nada
+  # mais. A consequência aceita: numa máquina com produção no ar, a suíte
+  # completa tem UM vermelho, e ele se explica sozinho na saída.
+  #
+  # `sg_lm_head_gpu` e `sg_kv_residente` TÊM A DECISÃO OPOSTA, e é de propósito:
+  # eles devolvem 2 quando a placa não comporta, porque o que eles medem não é
+  # um número que precisa de janela exclusiva — é "o caminho de device está
+  # ligado?". Sem VRAM a resposta honesta é "não deu para ver", e o relatório
+  # diz `Skipped`, que é diferente de `Failed`. `sg_gpu_decode` mede a paridade
+  # do decode, e uma paridade não medida não pode sair da rodada como se
+  # tivesse passado nem como se tivesse sido dispensada.
+  set_tests_properties(sg_gpu_decode PROPERTIES SKIP_RETURN_CODE 2 TIMEOUT 900
+                       RESOURCE_LOCK modelo_8gb)
   # A ETIQUETA É O QUE TORNA ISSO OPERÁVEL. Com ela, a suíte tem DOIS comandos
   # corretos, e nenhum dos dois mente:
   #
@@ -654,6 +701,36 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_gpu_decode.cpp")
   #
   # É o que o `testes/run.py` deve chamar para a suíte barata.
   set_tests_properties(sg_gpu_decode PROPERTIES LABELS "gpu;exige-placa-livre")
+endif()
+
+# ── O MOTOR SABE QUANTO A PLACA TEM LIVRE? (§202, 2026-12-08) ───────────────
+#
+# O `sg_gpu_decode` reprovava porque a placa estava ocupada, e a investigação
+# levou ao defeito de verdade: `weights_fit()` respondia pelo TOTAL da placa
+# quando o driver não informava o livre, e o total descreve uma placa VAZIA.
+# Numa placa compartilhada ele prometia 8,05 GB que outro processo já tinha, e
+# a falha saía no `clEnqueueWriteBuffer` do `lm_head` — longe da decisão.
+#
+# Este teste é a guarda desse conserto, e ele cabe na suíte barata: não carrega
+# modelo nem sobe pesos, só abre o dispositivo e lê dois números. A etiqueta
+# `gpu` o tira de `ctest -LE gpu` porque ele exige falar com a placa.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_vram_livre.cpp")
+  add_executable(sg_vram_livre tests/test_vram_livre.cpp)
+  target_link_libraries(sg_vram_livre PRIVATE sg_core)
+  add_test(NAME sg_vram_livre COMMAND sg_vram_livre)
+  # 77 e' o skip do CTest: placa vazia nao permite distinguir "leu o livre" de
+  # "leu o total", e um verde ali afirmaria mais do que se mediu.
+  set_tests_properties(sg_vram_livre PROPERTIES SKIP_RETURN_CODE 77
+                       TIMEOUT 120 LABELS "gpu")
+
+  # O MESMO BINARIO, SEM O NVML. E' o ramo de toda placa que nao e' NVIDIA (e
+  # de todo container sem o driver montado): ele tem de degradar para "nao sei"
+  # sem abortar e sem inventar numero. Sem esta entrada, o ramo so' seria
+  # exercitado na maquina de outra pessoa.
+  add_test(NAME sg_vram_sem_nvml COMMAND sg_vram_livre)
+  set_tests_properties(sg_vram_sem_nvml PROPERTIES SKIP_RETURN_CODE 77
+                       TIMEOUT 120 LABELS "gpu"
+                       ENVIRONMENT "WINNEX_SEM_NVML=1")
 endif()
 
 # O `lm_head` ESTA' NO DISPOSITIVO? (§165)
@@ -672,7 +749,8 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_lm_head_gpu.cpp")
   add_executable(sg_lm_head_gpu tests/test_lm_head_gpu.cpp)
   target_link_libraries(sg_lm_head_gpu PRIVATE sg_core)
   add_test(NAME sg_lm_head_gpu COMMAND sg_lm_head_gpu "${SG_MODELO_DIR}")
-  set_tests_properties(sg_lm_head_gpu PROPERTIES SKIP_RETURN_CODE 2 TIMEOUT 900)
+  set_tests_properties(sg_lm_head_gpu PROPERTIES SKIP_RETURN_CODE 2 TIMEOUT 900
+                       RESOURCE_LOCK modelo_8gb)
 endif()
 
 # INSTRUMENTO (nao e' teste): separa "placa cheia" de "host apertado".
@@ -730,7 +808,8 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_forward.cpp")
   add_executable(sg_forward_check tests/test_forward.cpp)
   target_link_libraries(sg_forward_check PRIVATE sg_core)
   add_test(NAME sg_forward_check COMMAND sg_forward_check "${SG_MODELO_DIR}")
-  set_tests_properties(sg_forward_check PROPERTIES SKIP_RETURN_CODE 2 TIMEOUT 900)
+  set_tests_properties(sg_forward_check PROPERTIES SKIP_RETURN_CODE 2 TIMEOUT 900
+                       RESOURCE_LOCK modelo_8gb)
 endif()
 
 # O CAMINHO DE KV RESIDENTE AINDA DERRUBA? (§167)
@@ -749,7 +828,8 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_kv_residente.cpp")
   add_executable(sg_kv_residente tests/test_kv_residente.cpp)
   target_link_libraries(sg_kv_residente PRIVATE sg_core)
   add_test(NAME sg_kv_residente COMMAND sg_kv_residente "${SG_MODELO_DIR}")
-  set_tests_properties(sg_kv_residente PROPERTIES SKIP_RETURN_CODE 2 TIMEOUT 900)
+  set_tests_properties(sg_kv_residente PROPERTIES SKIP_RETURN_CODE 2 TIMEOUT 900
+                       RESOURCE_LOCK modelo_8gb)
 endif()
 
 # O CACHE DE PREFIXO SOBREVIVE A DOIS CLIENTES? (§168)

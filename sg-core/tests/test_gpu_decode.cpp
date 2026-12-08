@@ -47,6 +47,7 @@
 #include <vector>
 #include <algorithm>
 #include "winnex_nano/forward.hpp"
+#include "winnex_nano/forward_gpu.hpp"
 #include "winnex_nano/safetensors.hpp"
 using namespace winnex_nano;
 
@@ -99,19 +100,66 @@ int main(int argc, char** argv) {
     ForwardEngine cpu(cfg, st);
     auto lc = cpu.prefill(ids, 0);
 
+    // ── GUARDA 0: A PLACA TEM ESPACO? (2026-12-08) ────────────────────
+    //
+    // MEDIDO: com um sg-core de producao segurando 9,4 GB dos 16,3 GB desta
+    // placa, o modo `device` precisa de 7,27 GB de pesos + 0,78 GB de
+    // `lm_head` = 8,05 GB, e so havia 6,4 GB livres. O `clEnqueueWriteBuffer`
+    // devolvia -4 no `lm_head` — DEPOIS de a alocacao ter dado certo — e o
+    // teste saia VERMELHO.
+    //
+    // Vermelho aqui e uma mentira sobre o codigo: nada esta errado, a placa e
+    // que esta ocupada. A convencao da arvore ja resolve isso (o `ctest`
+    // distingue 77 de falha), e um teste que nao rodou tem de dizer que nao
+    // rodou — nunca falhar, e nunca passar.
+    //
+    // A CONSULTA E FEITA PELO PROPRIO MOTOR, e a correcao foi nele: ate
+    // 2026-12-08 `weights_fit()` respondia pelo TOTAL da placa quando o driver
+    // nao informava o livre, e o total descreve uma placa VAZIA. Numa placa
+    // compartilhada ele prometia 8,05 GB que outro processo ja' tinha. O
+    // motor passou a perguntar ao NVML (o mesmo que o `nvidia-smi` le), e
+    // esta guarda usa essa resposta — se o motor diz que nao cabe, e' porque
+    // perguntou, nao porque desistiu.
+    //
+    // O MESMO MOTOR E' O QUE MEDE. Construir um so' para perguntar e outro
+    // para medir subiria os 7,27 GB de pesos DUAS vezes — e num teste cujo
+    // problema e' justamente a placa estar cheia, a guarda nao pode ser a
+    // primeira a gastá-la.
     ForwardEngine gpu(cfg, st);
     gpu.enable_gpu();
 
-    // ── GUARDA 1: O TESTE TEM DE ESTAR MEDINDO GPU ────────────────────
-    const std::string modo = gpu.weight_mode();
-    printf("weight_mode da GPU = %s\n", modo.c_str());
-    if (modo != "device") {
-        printf("\nNAO E UMA MEDIDA: o segundo motor nao esta em `device`.\n"
-               "Comparar CPU contra CPU da max|d| = 0 e um verde falso — foi o\n"
-               "que aconteceu em 2026-12-02, quando `clEnqueueWriteBuffer`\n"
-               "devolveu -4 e `warm_device_weights()` engoliu o erro num catch.\n"
-               "Verifique VRAM livre e `WINNEX_GPU_DEBUG_MODE=1`.\n");
-        return 1;
+    {
+        const size_t livre = gpu.device_free_bytes();
+        const size_t total = gpu.device_total_bytes();
+        const size_t precisa = gpu.estimate_resident_bytes() / 2.0;
+        // No modo `cpu` o motor ja' liberou o dispositivo (`delete gpu_`), e as
+        // duas perguntas devolvem 0. Imprimir "0.00 GB" ao lado de um modelo
+        // que pede 7,27 sugeriria uma placa vazia — o oposto do que aconteceu.
+        // O numero real esta' na recusa, que e' o que o motor mediu antes de
+        // desistir.
+        if (gpu.weight_mode() == "device")
+            printf("VRAM: livre=%.2f GB total=%.2f GB pesos(bf16)=~%.2f GB\n",
+                   livre / 1e9, total / 1e9, precisa / 1e9);
+        else
+            printf("VRAM: dispositivo liberado pelo motor (modo %s); "
+                   "pesos(bf16)=~%.2f GB\n", gpu.weight_mode().c_str(),
+                   precisa / 1e9);
+        if (gpu.weight_mode() != "device") {
+            // FALHA, NAO SKIP — e a razao esta' escrita e datada no
+            // `CMakeLists.txt`: um skip esconderia que a paridade do decode
+            // NAO foi medida nesta rodada. Quem opera tem o rotulo
+            // `exige-placa-livre` para rodar a suite barata (`ctest -LE gpu`);
+            // o que nao se pode e' o relatorio dizer "passou".
+            printf("\nNAO E UMA MEDIDA: o segundo motor nao esta em `device`.\n"
+                   "  Motivo registrado pelo motor:\n    %s\n"
+                   "  Se outro processo esta' usando a placa (um sg-core de\n"
+                   "  producao, um treino, um jogo), isto NAO e' defeito do\n"
+                   "  motor: rode `ctest -LE gpu`, ou pare a producao\n"
+                   "  (`systemctl --user stop winnex-sg-core`) e repita.\n",
+                   gpu.gpu_refusal().empty() ? "(nenhuma recusa registrada)"
+                                             : gpu.gpu_refusal().c_str());
+            return 1;
+        }
     }
 
     auto lg = gpu.prefill(ids, 0);

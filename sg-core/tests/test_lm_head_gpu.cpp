@@ -82,17 +82,30 @@ int main(int argc, char** argv) {
     auto cfg = load_config(dir + "/config.json");
     Safetensors st(dir + "/model.safetensors");
     ForwardEngine motor(cfg, st);
+    // ── PULAR NAO E' PASSAR (2026-12-08) ────────────────────────────────
+    //
+    // As saidas abaixo imprimiam "[SKIP]" e devolviam 0, e o `ctest` lia 0
+    // como PASSOU. Um teste que nao rodou nao pode contar verde: o relatorio
+    // diria que o `lm_head` foi verificado no dispositivo quando ninguem o
+    // viu. 2 e' o `SKIP_RETURN_CODE` desta entrada no `CMakeLists.txt`.
     try {
         motor.enable_gpu();
     } catch (const std::exception& e) {
-        // Sem dispositivo não há o que afirmar: o teste diz isso e passa. Um
-        // teste que falha por não haver GPU treina a pessoa a ignorá-lo.
-        std::printf("  [SKIP] sem dispositivo OpenCL: %s\n\nPASSED\n", e.what());
-        return 0;
+        // Sem dispositivo não há o que afirmar: o teste diz isso e nao conta
+        // verde. Um teste que falha por não haver GPU treina a pessoa a
+        // ignorá-lo — mas um que passa sem medir ensina pior.
+        std::printf("  [SKIP] sem dispositivo OpenCL: %s\n\nNAO RODOU\n", e.what());
+        return 2;
     }
     if (!motor.gpu_enabled()) {
-        std::printf("  [SKIP] o motor nao ligou a GPU\n\nPASSED\n");
-        return 0;
+        // O motor ABRIU o dispositivo e o RECUSOU: nao ha VRAM para manter os
+        // pesos, e ele liberou tudo em vez de ficar pela metade. "Nao ligou a
+        // GPU" descreveria mal — ele ligou e mediu. A recusa dele e' o motivo.
+        std::printf("  [SKIP] o motor recusou o dispositivo (modo %s)\n"
+                    "  %s\n\nNAO RODOU\n", motor.weight_mode().c_str(),
+                    motor.gpu_refusal().empty() ? "(sem recusa registrada)"
+                                                : motor.gpu_refusal().c_str());
+        return 2;
     }
     ok("o dispositivo OpenCL esta ativo");
 
@@ -159,11 +172,23 @@ int main(int argc, char** argv) {
     // driver declara.
     const size_t em_uso = motor.gpu_device_bytes_in_use();
     const size_t total = motor.gpu_device_total_bytes();
-    const size_t sobra = total > em_uso ? total - em_uso : 0;
+    // ── `total - em_uso` E' A CONTA ERRADA, E ELA E' O DEFEITO ─────────
+    //
+    // `em_uso` conta SO' o que ESTE processo alocou. Subtrair isso do total
+    // descreve uma placa onde so' existe este processo — e o teste entao
+    // conclui "sobra 6 GB" numa placa em que outro sg-core segura 9,4 GB. A
+    // conclusao seguinte seria a pior possivel: com "sobra" grande, a falta de
+    // VRAM deixa de ser desculpa e o teste REPROVA o motor por um problema que
+    // nao e' dele.
+    //
+    // A pergunta certa e' quanto ha' livre AGORA, e quem a responde e' o motor
+    // (OpenCL quando o driver informa, NVML quando nao — ver `forward_gpu.cpp`).
+    const size_t livre = motor.gpu_device_free_bytes();
+    const size_t sobra = livre > 0 ? livre : (total > em_uso ? total - em_uso : 0);
     std::snprintf(linha, sizeof(linha),
-                  "VRAM: %.2f GB em uso de %.2f GB, sobram %.2f GB; "
-                  "a tabela precisa de %.2f GB",
-                  em_uso / 1e9, total / 1e9, sobra / 1e9, tabela_bytes / 1e9);
+                  "VRAM: %.2f GB livres (de %.2f GB, %.2f GB alocados por este "
+                  "processo); a tabela precisa de %.2f GB",
+                  livre / 1e9, total / 1e9, em_uso / 1e9, tabela_bytes / 1e9);
     nota(linha);
 
     if (!motor.lm_head_na_cpu()) {
@@ -177,8 +202,11 @@ int main(int argc, char** argv) {
                     "         Rode com a placa livre para exercitar o caminho "
                     "de device.\n",
                     sobra / 1e9, tabela_bytes / 1e9);
-        std::printf("\nSKIP (VRAM insuficiente no momento da medicao)\n");
-        return 0;
+        std::printf("\nNAO RODOU (VRAM insuficiente no momento da medicao)\n");
+        // 2, nunca 0: a pergunta deste teste — "o lm_head subiu para o
+        // dispositivo?" — ficou SEM RESPOSTA. Devolver 0 aqui fez o `ctest`
+        // imprimir `Passed` para uma pergunta que ninguem respondeu.
+        return 2;
     } else {
         falha("o lm_head esta' no dispositivo depois do prefill",
               "caiu para a CPU COM " + std::to_string(sobra / 1e9) +

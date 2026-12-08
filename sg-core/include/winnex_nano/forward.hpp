@@ -663,6 +663,21 @@ public:
     size_t gpu_device_total_bytes() const;
 
     /**
+     * VRAM LIVRE AGORA — de todos os processos, não só deste.
+     *
+     * `gpu_device_bytes_in_use()` responde "quanto o sg-core ocupa", que é a
+     * pergunta do painel. Esta responde outra: "quanto ainda cabe", que é a
+     * pergunta de quem vai alocar. As duas juntas é que descrevem a placa;
+     * `total - em_uso` sozinho descreve uma placa onde só existe este processo,
+     * e é essa conta que fazia o motor prometer memória que outro processo já
+     * tinha.
+     *
+     * Zero significa "não sei" (nenhum dispositivo, ou driver que não
+     * responde), nunca "nada livre" — quem chama tem de distinguir.
+     */
+    size_t gpu_device_free_bytes() const;
+
+    /**
      * As marcas de raciocínio que o MODELO declara (vazio quando não declara).
      *
      * Vêm do `chat_template` do `tokenizer_config.json`, lidas em

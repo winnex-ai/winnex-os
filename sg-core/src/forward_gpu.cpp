@@ -155,6 +155,122 @@ struct GpuProf {
 };
 GpuProf g_prof;
 
+// ── VRAM FREE ON A SHARED CARD: WHAT OPENCL WILL NOT SAY, NVML WILL ────────
+//
+// MEASURED 2026-12-08. This is the defect the `sg_gpu_decode` test kept
+// reporting as its own failure, and it was never the test's:
+//
+//   card                     16311 MiB
+//   held by another process   9411 MiB   (a production sg-core, not a test)
+//   actually free             6438 MiB
+//   the weights need          8052 MiB
+//
+// `weight buffer failed (-4) for lm_head` — after the allocation had already
+// succeeded, on the WRITE. The engine had promised 8.05 GB because
+// `weights_fit()` could only answer from `CL_DEVICE_GLOBAL_MEM_FREE_MEMORY`,
+// and NVIDIA returns 0 for that query (see the long note at `should_use_bf16`).
+// The code then fell back to the card's TOTAL — a number that describes an
+// empty card, and the card was not empty. The engine said yes, the driver said
+// no, and the difference landed on whoever was watching the exit code.
+//
+// NVML answers it. It is the interface `nvidia-smi` itself reads, it reports
+// free memory across ALL processes (which is exactly the question), and it
+// costs one dlopen. It is loaded the same optional way as OpenCL: a machine
+// without it — AMD, Intel, pocl, or a container without the driver mounted —
+// simply keeps the old behaviour, because a missing probe must not be fatal.
+//
+// WHY BY NAME AND NOT BY INDEX 0: OpenCL picks the first GPU on the first
+// platform that has one, and NVML indexes are in the driver's own order. On a
+// one-card machine those agree and the matter ends. On a two-card machine they
+// need not, and charging this process's budget to the other card's free memory
+// would be worse than not answering at all — so the match is made on the
+// device NAME, and no match means no answer.
+//
+// MEASURED 2026-12-08 on the RTX 5060 Ti, and it is why the match is not made
+// on size: OpenCL reports 16617766912 bytes total (16.62 GB) and NVML reports
+// 17103323136 (17.10 GB) for the SAME card — 2.9% apart, because one is the
+// usable heap and the other is the die. The name matches exactly.
+struct NvmlApi {
+    int (*init)(void) = nullptr;
+    int (*get_count)(unsigned int*) = nullptr;
+    int (*get_handle)(unsigned int, void**) = nullptr;
+    int (*get_mem)(void*, void*) = nullptr;
+    int (*get_name)(void*, char*, unsigned int) = nullptr;
+    bool ok = false;
+};
+
+// nvmlMemory_t — total, free, used, all unsigned long long. Defined here
+// because the header is not installed on every machine that has the library
+// (it is not on this one), and the struct is part of NVML's ABI.
+struct NvmlMemory { unsigned long long total, free, used; };
+
+NvmlApi& nvml() {
+    // Inicialização dentro de um `static` local: a linguagem garante que ela
+    // acontece UMA vez, mesmo com várias threads chamando ao mesmo tempo (o
+    // "magic static" do C++11). Uma flag `tried` separada não daria isso —
+    // duas threads poderiam passar pelo teste e fazer dois `dlopen`. Aqui o
+    // servidor sobe vários motores em paralelo, então a diferença é real.
+    static NvmlApi api = [] {
+        NvmlApi a;
+        // ── `WINNEX_SEM_NVML=1`: O CAMINHO DE QUEM NÃO TEM A BIBLIOTECA ──
+        //
+        // A ausência do NVML é o caso de AMD, Intel, pocl, e de um container
+        // sem o driver NVIDIA montado. Ela tem de degradar para o
+        // comportamento antigo, nunca abortar — e um caminho que só é
+        // exercitado na máquina de outra pessoa não é um caminho testado.
+        // Com a variável, a suíte prova o ramo nesta placa também.
+        if (const char* off = std::getenv("WINNEX_SEM_NVML"))
+            if (std::string(off) == "1") return a;
+        void* h = fg_open("libnvidia-ml.so.1");
+        if (h == nullptr) h = fg_open("libnvidia-ml.so");
+        if (h == nullptr) return a;   // sem driver NVIDIA: caminho antigo
+
+        a.init      = (decltype(a.init))      fg_sym(h, "nvmlInit_v2");
+        a.get_count = (decltype(a.get_count)) fg_sym(h, "nvmlDeviceGetCount_v2");
+        a.get_handle = (decltype(a.get_handle))
+            fg_sym(h, "nvmlDeviceGetHandleByIndex_v2");
+        a.get_mem   = (decltype(a.get_mem))   fg_sym(h, "nvmlDeviceGetMemoryInfo");
+        a.get_name  = (decltype(a.get_name))  fg_sym(h, "nvmlDeviceGetName");
+        if (a.init == nullptr || a.get_count == nullptr ||
+            a.get_handle == nullptr || a.get_mem == nullptr)
+            return a;
+        if (a.init() != 0) return a;
+        a.ok = true;
+        return a;
+    }();
+    return api;
+}
+
+/**
+ * Free VRAM, in bytes, for the card whose OpenCL name is `cl_name`.
+ *
+ * `cl_name` may be empty, in which case the first card is used — the caller
+ * has no better handle on the question.
+ *
+ * Returns 0 when there is no answer — never a guess, because a guess is what
+ * this function exists to remove. The caller must treat 0 as "unknown", not as
+ * "nothing free".
+ */
+size_t nvml_free_for_device(const char* cl_name) {
+    NvmlApi& api = nvml();
+    if (!api.ok) return 0;
+    unsigned int n = 0;
+    if (api.get_count(&n) != 0 || n == 0) return 0;
+    for (unsigned int i = 0; i < n; ++i) {
+        void* d = nullptr;
+        if (api.get_handle(i, &d) != 0 || d == nullptr) continue;
+        if (cl_name != nullptr && *cl_name != '\0' && api.get_name != nullptr) {
+            char nm[128] = {0};
+            if (api.get_name(d, nm, sizeof nm) == 0 && std::strcmp(nm, cl_name) != 0)
+                continue;   // a different card: not the one OpenCL opened
+        }
+        NvmlMemory m{0, 0, 0};
+        if (api.get_mem(d, &m) != 0 || m.total == 0) continue;
+        return (size_t)m.free;
+    }
+    return 0;
+}
+
 void load_opencl(const std::string& explicit_lib) {
     if (g_api) return;
 
@@ -1171,6 +1287,19 @@ struct ForwardGpu::Impl {
                                    sizeof(freeb), &freeb, &got) == CL_SUCCESS &&
             (size_t)freeb > 0)
             device_free_bytes = (size_t)freeb;
+        // ── O DRIVER CALOU: O NVML RESPONDE (2026-12-08) ────────────────
+        //
+        // Toda a conta abaixo depende de saber quanto a placa tem LIVRE, e o
+        // ramo "não sei" decide f32 — o formato que ocupa o dobro. Uma decisão
+        // de 7 GB tomada por falta de informação, quando a informação existe a
+        // um `dlsym` de distância, é a que este bloco remove. A nota longa
+        // sobre por que a NVIDIA devolve 0 está em `weights_fit()`.
+        //
+        // O nome do dispositivo é o identificador: o total do OpenCL e o do
+        // NVML diferem 2,9% para a MESMA placa (medido), então casar por
+        // tamanho escolheria a placa errada ou nenhuma.
+        if (device_free_bytes == 0)
+            device_free_bytes = nvml_free_for_device(dev_name);
 
         // ── A NVIDIA NAO RESPONDE `GLOBAL_MEM_FREE_MEMORY` ──────────────
         //
@@ -1757,6 +1886,16 @@ ForwardGpu::ForwardGpu(const std::string& opencl_lib) : impl_(new Impl) {
         if (g_api->clGetDeviceInfo(dev, CL_DEVICE_GLOBAL_MEM_FREE_MEMORY,
                                    sizeof(freeb), &freeb, &got) == CL_SUCCESS)
             impl_->dev_free = (size_t)freeb;
+        // ── QUANDO O DRIVER NÃO RESPONDE, O NVML RESPONDE ──────────────
+        //
+        // A NVIDIA devolve 0 em `CL_DEVICE_GLOBAL_MEM_FREE_MEMORY`; ver a nota
+        // longa em `should_use_bf16`. Zero aqui não é "nada livre", é "não
+        // sei", e o código abaixo trata assim — mas "não sei" é uma resposta
+        // pior do que a que o NVML dá, e é ela que decide se o modelo cabe.
+        // Uma pergunta que muda uma decisão de 8 GB não pode ficar sem
+        // resposta quando há uma disponível.
+        if (impl_->dev_free == 0)
+            impl_->dev_free = nvml_free_for_device(impl_->dev_name);
     }
     impl_->k_gemm = g_api->clCreateKernel(impl_->prog, "gemm_bias", &err);
     if (err == CL_SUCCESS)
@@ -2565,9 +2704,34 @@ void ForwardGpu::matmul_device(const char* tag, const float* A, int seq,
 
 bool ForwardGpu::weights_fit(size_t total_f32_bytes) const {
     if (!impl_) return false;
-    // NVIDIA does not answer CL_DEVICE_GLOBAL_MEM_FREE_MEMORY (it returns 0),
-    // so fall back to the total. The card is otherwise idle when this runs.
-    const size_t avail = impl_->dev_free > 0 ? impl_->dev_free : impl_->dev_total;
+    // ── A PERGUNTA É FEITA AGORA, NÃO NO CONSTRUTOR ────────────────────
+    //
+    // `dev_free` é lido uma vez no construtor. Isso basta quando a placa não
+    // muda, e é falso exatamente no caso que interessa: outro processo sobe
+    // DEPOIS e toma a memória. Aqui a pergunta é refeita, e o NVML é a única
+    // fonte que a responde na NVIDIA (o OpenCL devolve 0 — ver a nota em
+    // `should_use_bf16`).
+    //
+    // MEDIDO 2026-12-08: o número do construtor dizia "a placa está vazia",
+    // 9,4 GB de um sg-core de produção subiram em seguida, e o motor prometeu
+    // 8,05 GB que não existiam. A falha saiu no `clEnqueueWriteBuffer`, longe
+    // da decisão que a causou.
+    size_t livre_agora = impl_->dev_free;
+    if (impl_->dev != nullptr) {
+        cl_ulong freeb = 0;
+        size_t got = 0;
+        if (g_api->clGetDeviceInfo != nullptr &&
+            g_api->clGetDeviceInfo(impl_->dev, CL_DEVICE_GLOBAL_MEM_FREE_MEMORY,
+                                   sizeof(freeb), &freeb, &got) == CL_SUCCESS &&
+            (size_t)freeb > 0)
+            livre_agora = (size_t)freeb;
+    }
+    if (livre_agora == 0) livre_agora = nvml_free_for_device(impl_->dev_name);
+    // Sem resposta de ninguém, o total é a única informação — e é uma mentira
+    // de um jeito conhecido (descreve uma placa vazia). Fica como está porque
+    // recusar sem ter perguntado seria pior; mas o caminho do NVML acima é o
+    // que responde na placa que o produto usa.
+    const size_t avail = livre_agora > 0 ? livre_agora : impl_->dev_total;
     if (avail == 0) return true;   // driver will not say; let the upload decide
 
     // 95%, leaving room for activations, the KV cache and the output buffers.
@@ -2605,7 +2769,12 @@ bool ForwardGpu::weights_fit(size_t total_f32_bytes) const {
 // budget says. Verified on Qwen3-4B: before this, 13.54 GB in f32; after, the
 // same model in bf16 at ~6.8 GB, with identical throughput and perplexity.
 bool ForwardGpu::should_force_bf16(size_t total_f32_bytes) const {
-    const size_t avail = impl_->dev_free > 0 ? impl_->dev_free : impl_->dev_total;
+    // Same question as weights_fit(), asked the same way and at the same time:
+    // the two MUST NOT decide from different numbers, or they disagree and the
+    // upload fails at a size neither of them predicted.
+    size_t livre_agora = impl_->dev_free;
+    if (livre_agora == 0) livre_agora = nvml_free_for_device(impl_->dev_name);
+    const size_t avail = livre_agora > 0 ? livre_agora : impl_->dev_total;
     if (avail == 0) return false;
     if (const char* env = std::getenv("WINNEX_GPU_DTYPE")) {
         if (std::string(env) == "f32") return false;
@@ -2849,7 +3018,14 @@ int ForwardGpu::kv_positions_that_fit(int layers, int kv_heads, int head_dim) co
     if (cabe == 0 || cabe > 1000000) return 0;
     return (int)cabe;
 }
-size_t ForwardGpu::device_memory_free() const  { return impl_ ? impl_->dev_free : 0; }
+size_t ForwardGpu::device_memory_free() const {
+    if (!impl_) return 0;
+    // O construtor guardou o que havia naquele instante. Quando o driver não
+    // respondeu, o NVML é perguntado AGORA — porque "livre" é a única destas
+    // grandezas que muda sozinha, e um número de minutos atrás já não é ela.
+    if (impl_->dev_free > 0) return impl_->dev_free;
+    return nvml_free_for_device(impl_->dev_name);
+}
 
 size_t ForwardGpu::device_weight_bytes() const {
     if (!impl_) return 0;

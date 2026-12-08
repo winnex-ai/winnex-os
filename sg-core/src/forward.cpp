@@ -2287,6 +2287,9 @@ size_t ForwardEngine::gpu_device_bytes_in_use() const {
 size_t ForwardEngine::gpu_device_total_bytes() const {
     return gpu_ ? gpu_->device_memory_total() : 0;
 }
+size_t ForwardEngine::gpu_device_free_bytes() const {
+    return gpu_ ? gpu_->device_memory_free() : 0;
+}
 
 void ForwardEngine::relatar_fallback() const {
     // ── O LOG QUE FALTAVA ─────────────────────────────────────────────────
@@ -2689,17 +2692,30 @@ void ForwardEngine::enable_gpu(const std::string& opencl_lib) {
                 // upload camada a camada.
             } else {
                 const double need_gb = estimate_resident_bytes() / 2.0 / 1073741824.0;
-                const double have_gb = gpu_->device_memory_total() / 1073741824.0;
+                // ── O NÚMERO DO ERRO É O LIVRE, NÃO O TOTAL ───────────────
+                //
+                // MEDIDO 2026-12-08: a mensagem dizia "device has 15.5 GB"
+                // enquanto outro processo segurava 9,4 GB dela. Ela responde a
+                // pergunta errada — o operador lê "a placa é grande, o modelo
+                // é pequeno, então por que não coube?" e vai procurar o
+                // defeito no motor. O livre é o número que decide, e é ele que
+                // tem de aparecer ao lado do que o modelo pede.
+                const double have_gb = gpu_->device_memory_free() / 1073741824.0;
+                const double total_gb = gpu_->device_memory_total() / 1073741824.0;
                 delete gpu_;
                 gpu_ = nullptr;
                 weight_mode_ = "cpu";
-                char buf[512];
+                char buf[640];
                 std::snprintf(buf, sizeof buf,
                     "model does not fit the device: needs %.1f GB at bf16, "
-                    "device has %.1f GB. Running on the CPU, which is FASTER "
+                    "and the device has %.1f GB FREE of %.1f GB total. "
+                    "Running on the CPU, which is FASTER "
                     "than the stream fallback for an oversized model (measured "
-                    "90.8 s against 67.0 s on the 7B). Set WINNEX_WEIGHT_MODE="
-                    "stream to force the stream path.", need_gb, have_gb);
+                    "90.8 s against 67.0 s on the 7B). If the free figure is "
+                    "the smaller one because another process is using the card, "
+                    "that process is the cause, not the engine. Set "
+                    "WINNEX_WEIGHT_MODE=stream to force the stream path.",
+                    need_gb, have_gb, total_gb);
                 gpu_refusal_ = buf;
             }
         }
