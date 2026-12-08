@@ -184,16 +184,34 @@ fi
 #
 # O QUE ELE LEVA AGORA, e a escolha é MEDIDA (não estimada):
 #
-#   sg-core (binário)   0,6 MB
+#   sg-core (binário)   0,4 MB
 #   gateway.py          776 KB
 #   .wnxf do 4B         3,8 GB  -> a imagem inteira fica em ~4,0 GB, e cabe
 #                                 num pendrive de 8 GB com espaço para dados
-#   safetensors do 4B   7,5 GB  -> 8,3 GB, NÃO cabe em 8 GB
+#   safetensors do 4B   7,5 GB  -> precisa de pendrive de 16 GB
 #
-# Por isso o padrão é o `.wnxf`: é a única opção que cabe no meio mais barato.
-# O preço — 2,6× mais lento (§124.4) — está declarado na saída do script, para
-# que ninguém escolha a troca sem saber que ela existe.
-MODELO="${MODELO:-$TREE/sg-core/build/model.wnxf}"
+# ── O PADRÃO PASSOU A SER O SAFETENSORS, E ISSO FOI MEDIDO (2026-12-08) ──
+#
+# O `.wnxf` era o padrão por caber em 8 GB, com "2,6× mais lento" declarado
+# como o preço. A medição mostrou que o preço NÃO é lentidão: é a resposta.
+#
+#   produção, safetensors, :30001   "A capital do Brasil e"
+#     -> "A capital do Brasil é **Bras"   em 0,5 s   HTTP 200
+#
+#   pendrive, .wnxf, mesma pergunta, temperatura 0,1, repetition_penalty 1,3
+#     -> "do do do do"                    em 39 s    HTTP 200
+#
+# HTTP 200 nos dois. O `.wnxf` carrega os 398 tensores sem corromper, abre a
+# porta, conta tokens — e degenera. É a mesma classe que o MAPA_WINNEX.md
+# registra para o winnex-nano: "produz lixo sem fine-tuning". O TREE já dizia
+# que o `.wnxf` está "fora da produção"; agora se sabe por quê.
+#
+# Um pendrive que responde lixo com HTTP 200 é pior que um que não responde:
+# o segundo diz que falhou.
+#
+# O custo honesto: 7,5 GB exige pendrive de 16 GB. Quem tiver só 8 GB pode
+# ainda usar `MODELO=<caminho>/model.wnxf`, com o aviso acima impresso.
+MODELO="${MODELO:-$HOME/winnex-models/qwen3-4b/model.safetensors}"
 SG_CORE_BIN="${SG_CORE_BIN:-$TREE/sg-core/build/sg-core}"
 mkdir -p "$ROOTFS/opt/winnex/bin" "$ROOTFS/opt/winnex/modelos"
 
@@ -234,8 +252,19 @@ else
 fi
 
 if [ -f "$MODELO" ]; then
-    cp "$MODELO" "$ROOTFS/opt/winnex/modelos/model.wnxf" || die "não copiei o modelo"
-    say "modelo: model.wnxf ($(du -h "$ROOTFS/opt/winnex/modelos/model.wnxf" | cut -f1))"
+    # O NOME É PRESERVADO: o sg-core escolhe o leitor pelo que encontra no
+    # diretório (`model.safetensors` ou `model.wnxf`). Renomear um para o
+    # outro faria o motor usar o leitor errado — que é como o `.wnxf` chegou
+    # ao pendrive com aparência de pronto.
+    cp "$MODELO" "$ROOTFS/opt/winnex/modelos/$(basename "$MODELO")" \
+        || die "não copiei o modelo"
+    say "modelo: $(basename "$MODELO") ($(du -h "$ROOTFS/opt/winnex/modelos/$(basename "$MODELO")" | cut -f1))"
+    case "$MODELO" in
+        *.wnxf)
+            say "AVISO: .wnxf MEDIDO HOJE COMO DEGENERADO (responde 'do do do' onde"
+            say "       o safetensors responde 'Brasília'). Use só se não houver"
+            say "       pendrive de 16 GB. Ver o bloco de escolha acima." ;;
+    esac
 
     # ── O TOKENIZER VAI JUNTO, E ISSO FOI MEDIDO (§146.55) ──────────────
     #
@@ -269,7 +298,7 @@ if [ -f "$MODELO" ]; then
     fi
     say "tokenizer: config.json + tokenizer.json de $_TOK_DIR"
     # A prova, e não a mensagem: o diretório entregue ao motor tem o que ele lê.
-    for _f in model.wnxf config.json tokenizer.json; do
+    for _f in "$(basename "$MODELO")" config.json tokenizer.json; do
         [ -f "$ROOTFS/opt/winnex/modelos/$_f" ] \
             || die "/opt/winnex/modelos/$_f ausente — o pendrive subiria sem inferir"
     done
