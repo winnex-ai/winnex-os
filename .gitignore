@@ -106,3 +106,15 @@ nosso-direito-previdenciario/site/doc/*.md
 # Nenhum .md versionado além de README. Ver a regra no fim deste arquivo.
 demo/workspace/*.md
 nosso-direito-previdenciario/.privado.exemplo/
+
+# --- REGRA GERAL: nenhum .md versionado além de README ---------------------
+# A exceção é README.md, que todo diretório pode ter. Todo o resto — análise,
+# registro, passo a passo de deploy, arquitetura — fica no disco.
+#
+# Isto é `*` e não uma lista: lista envelhece a cada arquivo novo, e a regra
+# volta a ser violada em silêncio. README é a única exceção declarada.
+*.md
+!README.md
+
+# Exceções que o `*` acima não deve pegar (nenhuma hoje, mantido explícito
+# para quem for editar).
