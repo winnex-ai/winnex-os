@@ -82,7 +82,7 @@ a sessão for do mesmo e-mail. Ter o `id` não basta.
 
 O `ask.php` também sabe falar pelo caminho direto (`WINNEX_TUNNEL`): hoje a
 URL é o gateway publicado pelo nginx do VPS sobre WireGuard
-(`https://174.138.179.218/`), sem serviço de terceiros. Falta o nginx do VPS
+(`https://<IP-DO-VPS>/`), sem serviço de terceiros. Falta o nginx do VPS
 rotear `/ask_sync` (ele só roteia `/health` e `/v1/`); até lá o caminho por
 FTPS é o que está em uso.
 

@@ -538,7 +538,7 @@ Instalação em `~/.claude/settings.json`:
 {
   "statusLine": {
     "type": "command",
-    "command": "/home/wnnx_user/.venvs/winnex-men/bin/men statusline"
+    "command": "$HOME/.venvs/winnex-men/bin/men statusline"
   }
 }
 ```

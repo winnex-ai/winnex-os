@@ -87,13 +87,13 @@ para `.removido-tailscale-20261115/`). O caminho é WireGuard direto até o VPS,
 e o nginx dele publica:
 
 ```
-site/consumidor → https://174.138.179.218/v1/chat/completions
+site/consumidor → https://<IP-DO-VPS>/v1/chat/completions
                         │  nginx do VPS :443
                         ▼
                   10.100.0.1:8084   (este gateway, por wg0)
 ```
 
-O VPS (`174.138.179.218`, Ubuntu 26.04) é o **cliente** WireGuard
+O VPS (`<IP-DO-VPS>`, Ubuntu 26.04) é o **cliente** WireGuard
 (`10.100.0.2`), não o servidor: ele disca para cá com `PersistentKeepalive`
 porque esta máquina está atrás de NAT com IP dinâmico. Ver `setup-wg-peer.sh`.
 
