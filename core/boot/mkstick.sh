@@ -300,9 +300,15 @@ if ! command -v grub-mkimage >/dev/null 2>&1; then
 fi
 
 BOOTDIR="$OUT/boot-efi"
-rm -rf "$BOOTDIR" && mkdir -p "$BOOTDIR/EFI/BOOT"
-cp "$KERNEL" "$BOOTDIR/vmlinuz"
-[ -n "$INITRD" ] && cp "$INITRD" "$BOOTDIR/initramfs.img"
+# O KERNEL MORA EM /boot/ DENTRO DA p1, e o grub.cfg aponta para lá.
+# MEDIDO 2026-12-08, lendo a p1 da imagem de 14/nov com um leitor de FAT32:
+# o layout que BOOTA é /boot/vmlinuz + /boot/initramfs.img + /EFI/BOOT/.
+# A versão anterior deste script escrevia /vmlinuz na raiz da p1 — um layout
+# diferente do que o `grub.cfg` da imagem em uso descreve, e do que o `/init`
+# do initramfs espera encontrar ao procurar a partição squashfs.
+rm -rf "$BOOTDIR" && mkdir -p "$BOOTDIR/EFI/BOOT" "$BOOTDIR/boot"
+cp "$KERNEL" "$BOOTDIR/boot/vmlinuz"
+[ -n "$INITRD" ] && cp "$INITRD" "$BOOTDIR/boot/initramfs.img"
 
 cat > "$BOOTDIR/grub.cfg" <<GRUBCFG
 set timeout=3
@@ -311,9 +317,9 @@ menuentry "Winnex AI OS" {
     insmod part_gpt
     insmod fat
     insmod linux
-    search --no-floppy --file --set=root /vmlinuz
-    linux /vmlinuz root=/dev/ram0 rw console=tty0
-    initrd /initramfs.img
+    search --no-floppy --file --set=root /boot/vmlinuz
+    linux /boot/vmlinuz root=/dev/ram0 rw console=tty0
+    initrd /boot/initramfs.img
 }
 GRUBCFG
 
@@ -333,19 +339,16 @@ grub-mkimage -O x86_64-efi -o "$BOOTDIR/EFI/BOOT/BOOTX64.EFI" \
 # monta em qualquer Linux.
 BOOTMNT="$OUT/mnt-boot"
 if command -v mcopy >/dev/null 2>&1; then
-    mcopy -s -i "${LOOP}p1" "$BOOTDIR/vmlinuz" "$BOOTDIR/grub.cfg" ::/ \
-        || die "não copiei kernel/grub.cfg para a p1"
-    [ -n "$INITRD" ] && { mcopy -i "${LOOP}p1" "$BOOTDIR/initramfs.img" ::/initramfs.img \
-        || die "não copiei o initramfs para a p1"; }
+    mcopy -s -i "${LOOP}p1" "$BOOTDIR/boot" "$BOOTDIR/grub.cfg" ::/ \
+        || die "não copiei boot/ e grub.cfg para a p1"
     mcopy -s -i "${LOOP}p1" "$BOOTDIR/EFI" ::/EFI \
         || die "não copiei EFI/BOOT/BOOTX64.EFI para a p1"
 else
     say "mcopy ausente: montando a p1 para copiar o bootloader"
     rm -rf "$BOOTMNT" && mkdir -p "$BOOTMNT"
     mount "${LOOP}p1" "$BOOTMNT" || die "não montei a p1 (precisa de root)"
-    cp "$BOOTDIR/vmlinuz" "$BOOTDIR/grub.cfg" "$BOOTMNT/" \
-        || { umount "$BOOTMNT"; die "não copiei kernel/grub.cfg para a p1"; }
-    [ -n "$INITRD" ] && cp "$BOOTDIR/initramfs.img" "$BOOTMNT/initramfs.img"
+    cp -r "$BOOTDIR/boot" "$BOOTDIR/grub.cfg" "$BOOTMNT/" \
+        || { umount "$BOOTMNT"; die "não copiei boot/ e grub.cfg para a p1"; }
     cp -r "$BOOTDIR/EFI" "$BOOTMNT/" \
         || { umount "$BOOTMNT"; die "não copiei EFI/BOOT/BOOTX64.EFI para a p1"; }
     sync

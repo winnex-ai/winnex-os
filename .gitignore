@@ -124,3 +124,13 @@ nosso-direito-previdenciario/.privado.exemplo/
 
 # Exceções que o `*` acima não deve pegar (nenhuma hoje, mantido explícito
 # para quem for editar).
+
+# Estado de runtime do gateway: sessões, anexos de visitante, trilha WORM e
+# memória do projeto. São DADOS, não código — e são de visitantes reais.
+# Ficaram versionados do primeiro commit até 2026-12-08 (sessão de 19/11).
+gateway/.anexos/
+gateway/.winnex/
+
+# Vetores de teste e diretório de sandbox com sufixo aleatório.
+gateway/*.f32
+gateway/nv.*
