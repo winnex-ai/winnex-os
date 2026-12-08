@@ -310,14 +310,6 @@ if(BUILD_TESTING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_protocol.cpp
   set_tests_properties(sg_protocol PROPERTIES TIMEOUT 60)
 endif()
 
-# O DIRETORIO DO MODELO VEM DO AMBIENTE, nao do fonte.
-# Ate 2026-12-08 os dois testes abaixo carregavam um caminho absoluto de uma
-# maquina especifica — o que publica o nome de usuario de quem construiu. Agora
-# o teste pula (77) se SG_MODELO_DIR nao estiver definido, e o set_tests env
-# abaixo o define a partir do que o build conhece.
-set_tests_properties(sg_bpe_merge sg_prefill_continue PROPERTIES
-                     ENVIRONMENT "SG_MODELO_DIR=${SG_MODELO_DIR}")
-
 if(BUILD_TESTING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_prefill_continue.cpp")
   add_executable(test_prefill_continue tests/test_prefill_continue.cpp)
   target_link_libraries(test_prefill_continue PRIVATE sg_core)
@@ -325,7 +317,8 @@ if(BUILD_TESTING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_prefill_cont
   # 77 e' o skip do CTest: sem modelo o teste nao roda, e o relatorio diz isso
   # em vez de contar um "passou" que nao verificou nada.
   set_tests_properties(sg_prefill_continue PROPERTIES SKIP_RETURN_CODE 77
-                       TIMEOUT 1800)
+                       TIMEOUT 1800
+                       ENVIRONMENT "SG_MODELO_DIR=${SG_MODELO_DIR}")
 endif()
 
 if(BUILD_TESTING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_bpe_merge.cpp")
@@ -333,7 +326,8 @@ if(BUILD_TESTING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_bpe_merge.cp
   target_link_libraries(test_bpe_merge PRIVATE sg_core)
   add_test(NAME sg_bpe_merge COMMAND test_bpe_merge)
   # Sem tokenizer.json o teste sai com 77 (skip) em vez de contar um "passou".
-  set_tests_properties(sg_bpe_merge PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  set_tests_properties(sg_bpe_merge PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300
+                       ENVIRONMENT "SG_MODELO_DIR=${SG_MODELO_DIR}")
 endif()
 
 # O FILTRO DE RACIOCÍNIO NÃO PODE PARTIR CARACTERE.

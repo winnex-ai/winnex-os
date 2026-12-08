@@ -236,6 +236,43 @@ fi
 if [ -f "$MODELO" ]; then
     cp "$MODELO" "$ROOTFS/opt/winnex/modelos/model.wnxf" || die "não copiei o modelo"
     say "modelo: model.wnxf ($(du -h "$ROOTFS/opt/winnex/modelos/model.wnxf" | cut -f1))"
+
+    # ── O TOKENIZER VAI JUNTO, E ISSO FOI MEDIDO (§146.55) ──────────────
+    #
+    # MEDIDO 2026-12-08: o `sg-core` carrega os pesos do `.wnxf` e então
+    # precisa de `tokenizer.json` NO MESMO DIRETÓRIO. Sem ele:
+    #
+    #   [sg-core] carregando .../model.wnxf
+    #   [sg-core] tokenizer: cannot read .../model.wnxf/tokenizer.json
+    #
+    # O motor sobe, abre a porta, e não tokeniza nada. O script copiava só o
+    # `.wnxf` — um pendrive que "tem modelo" e não consegue ler uma pergunta.
+    #
+    # O diretório de origem do tokenizer é o do safetensors do mesmo modelo;
+    # `TOKENIZER_DIR` permite apontar outro.
+    _TOK_DIR="${TOKENIZER_DIR:-$HOME/winnex-models/qwen3-4b}"
+    _faltando=""
+    for _f in config.json tokenizer.json tokenizer_config.json; do
+        if [ -f "$_TOK_DIR/$_f" ]; then
+            cp "$_TOK_DIR/$_f" "$ROOTFS/opt/winnex/modelos/" || die "não copiei $_f"
+        else
+            _faltando="$_faltando $_f"
+        fi
+    done
+    # generation_config/merges/vocab são opcionais para o motor, mas evitam
+    # que ele reconstrua o BPE do zero a cada boot.
+    for _f in generation_config.json merges.txt vocab.json; do
+        [ -f "$_TOK_DIR/$_f" ] && cp "$_TOK_DIR/$_f" "$ROOTFS/opt/winnex/modelos/" || true
+    done
+    if [ -n "$_faltando" ]; then
+        die "tokenizer incompleto em $_TOK_DIR — falta:$_faltando (o motor não tokeniza sem isso)"
+    fi
+    say "tokenizer: config.json + tokenizer.json de $_TOK_DIR"
+    # A prova, e não a mensagem: o diretório entregue ao motor tem o que ele lê.
+    for _f in model.wnxf config.json tokenizer.json; do
+        [ -f "$ROOTFS/opt/winnex/modelos/$_f" ] \
+            || die "/opt/winnex/modelos/$_f ausente — o pendrive subiria sem inferir"
+    done
     say "         formato próprio: 2,6× mais lento que o safetensors (§124.4)"
 else
     say "warning: modelo ausente em $MODELO; o pendrive sobe SEM inferência"
