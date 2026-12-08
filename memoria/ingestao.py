@@ -76,7 +76,7 @@ class Texto:
 
 #: Onde o OCR nativo do motor responde (§177.52). Mesmo host do encoder: o
 #: `sg-core` é o processo que tem os `.onnx` carregados.
-URL_OCR = os.getenv("WINNEX_OCR_URL", "http://10.100.0.1:30001").strip()
+URL_OCR = os.getenv("WINNEX_OCR_URL", "http://127.0.0.1:30001").strip()
 
 
 def _ocr_do_pdf(caminho: Path) -> tuple[str, str]:
@@ -502,7 +502,7 @@ ENCODER = os.getenv("WNNEX_MEMORIA_ENCODER", "nativo").strip().lower()
 # O default acompanha o serviço que existe. Um default que aponta para um
 # serviço desligado é a §6 desta árvore — oito dias de retry silencioso, 24,5%
 # dos turnos na faixa de 10-20 s.
-URL_EMBED = os.getenv("WINNEX_EMBED_URL", "http://10.100.0.1:30001").strip()
+URL_EMBED = os.getenv("WINNEX_EMBED_URL", "http://127.0.0.1:30001").strip()
 
 
 class _EncoderNativo:

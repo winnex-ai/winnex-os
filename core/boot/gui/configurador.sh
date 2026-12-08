@@ -53,7 +53,13 @@ configurador_tela() {
         --field="Wi-Fi (SSID):" "" \
         --field="Wi-Fi (password):H" "" \
         --field="Provider:CB" "sg-core!anthropic!openai-local!other" \
-        --field="Endpoint:" "http://10.100.0.1:30001" \
+        # ── O PADRÃO É O MOTOR LOCAL, NÃO UM TÚNEL (corrigido 2026-12-08) ──
+        # Era `http://10.100.0.1:30001`, o endereço do motor dentro de uma VPN
+        # concreta. O pendrive carrega o próprio motor e o próprio modelo: um
+        # padrão que aponta para fora faz o produto pedir rede a quem o comprou
+        # justamente para não depender dela. Este valor é o único que funciona
+        # numa máquina que acabou de ligar sem configuração nenhuma.
+        --field="Endpoint:" "http://127.0.0.1:30001" \
         --field="Model:" "qwen3-4b" \
         --field="API key:H" "" \
         --button="Cancel:1" --button="Apply:0" \
@@ -160,7 +166,7 @@ configurar_texto() {
     printf '  Endpoint: '; read -r endpoint
     printf '  Model: '; read -r model
     printf '  API key: '; read -r key
-    write_config "${prov:-sg-core}" "${endpoint:-http://10.100.0.1:30001}" \
+    write_config "${prov:-sg-core}" "${endpoint:-http://127.0.0.1:30001}" \
                  "${model:-qwen3-4b}" "$key"
     apply_network "${net:-dhcp}" "" "" "" "1.1.1.1" "" "" || true
 }

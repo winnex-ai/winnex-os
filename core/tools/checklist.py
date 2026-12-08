@@ -31,7 +31,7 @@ import sys
 import urllib.error
 import urllib.request
 
-GATEWAY = os.environ.get("WINNEX_GATEWAY", "http://10.100.0.1:8084")
+GATEWAY = os.environ.get("WINNEX_GATEWAY", "http://127.0.0.1:8084")
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # Each entry: (identifier, required, what it answers).

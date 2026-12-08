@@ -8,7 +8,7 @@ Por que este arquivo existe
 O chat do winnex.com.br (PHP em hospedagem compartilhada) precisa consumir a
 inferência que roda NESTA máquina. Hospedagem compartilhada não entra em túnel
 WireGuard, então o túnel termina no VPS (<IP-DO-VPS>), cujo nginx publica
-/v1/ em HTTPS e faz proxy para cá por 10.100.0.1. Este gateway é o único ponto
+/v1/ em HTTPS e faz proxy para cá pelo endereço do túnel. Este gateway é o único ponto
 que o site vê.
 
 O Tailscale (que em 2026-11-11 era o caminho previsto) foi REMOVIDO em
@@ -21,7 +21,9 @@ O antigo recebia `Authorization: Bearer …` e IGNORAVA o header. Também subia 
 0.0.0.0. Com a porta exposta, aquilo seria acesso aberto. Aqui:
 
   1. Toda requisição de inferência exige token válido (compare_digest).
-  2. O processo escuta APENAS em 10.100.0.1 (interface WireGuard), não em 0.0.0.0.
+  2. O processo escuta APENAS no endereço do túnel (interface WireGuard),
+     não em 0.0.0.0. O padrão do código é loopback; quem expõe escolhe o
+     endereço por `WINNEX_BIND`, e não por um valor que veio junto no fonte.
   3. Rate limit por IP de origem.
   4. Limite de tamanho de corpo e de tokens.
   5. CORS restrito aos domínios do site.
@@ -29,7 +31,7 @@ O antigo recebia `Authorization: Bearer …` e IGNORAVA o header. Também subia 
 
 Configuração por ambiente:
   WINNEX_GATEWAY_TOKEN   token exigido do cliente (obrigatório)
-  WINNEX_BIND            IP de escuta           (padrão 10.100.0.1)
+  WINNEX_BIND            IP de escuta           (padrão 127.0.0.1)
   WINNEX_PORT            porta                  (padrão 8084)
   WINNEX_ENGINE          o motor winnex-code    (padrão build/winnex-code)
   WINNEX_WORKSPACE       corpus que ele lê      (padrão winnex_demo/workspace)
@@ -108,7 +110,18 @@ from pydantic import BaseModel, Field
 # Configuração
 # --------------------------------------------------------------------------
 TOKEN = os.getenv("WINNEX_GATEWAY_TOKEN", "").strip()
-BIND = os.getenv("WINNEX_BIND", "10.100.0.1")
+# ── O PADRÃO É LOOPBACK, NÃO O IP DE UM TÚNEL (corrigido em 2026-12-08) ──
+#
+# Era `10.100.0.1`, o endereço deste gateway dentro de um túnel WireGuard
+# concreto. Num clone, `uvicorn.run(host="10.100.0.1")` falha com
+# "Cannot assign requested address" — a máquina não tem essa interface —, e a
+# mensagem não diz que o problema é um padrão que só valia na máquina de
+# origem.
+#
+# Loopback é o padrão que funciona em qualquer máquina e não expõe nada. Quem
+# precisa do túnel exporta `WINNEX_BIND` no serviço, que é onde a decisão de
+# topologia pertence.
+BIND = os.getenv("WINNEX_BIND", "127.0.0.1")
 PORT = int(os.getenv("WINNEX_PORT", "8084"))
 
 # ---------------------------------------------------------------------------
@@ -3804,8 +3817,8 @@ async def demo_memoria_limpar(request: Request):
 # o llama-server diretamente: quem chama o ASR e o TTS é este serviço, depois de
 # conferir a sessão — o mesmo portão do `/demo/ask`. Sem isso, as duas rotas
 # seriam GPU de graça para quem descobrisse a 30003.
-VOZ_ASR_URL = os.getenv("WINNEX_ASR_URL", "http://10.100.0.1:30003").rstrip("/")
-VOZ_TTS_URL = os.getenv("WINNEX_TTS_URL", "http://10.100.0.1:30004").rstrip("/")
+VOZ_ASR_URL = os.getenv("WINNEX_ASR_URL", "http://127.0.0.1:30003").rstrip("/")
+VOZ_TTS_URL = os.getenv("WINNEX_TTS_URL", "http://127.0.0.1:30004").rstrip("/")
 #: Teto de áudio aceito: 60 s de gravação. O TTS em CPU leva ~4 a 7 s por frase,
 #: e o ASR é tempo real — mas o teto existe para a requisição não ser infinita,
 #: não porque a transcrição se importe com o tamanho.
@@ -13055,14 +13068,15 @@ WINNEX_ALIAS_URL = os.getenv("WINNEX_ALIAS_URL", "").strip()
 #: ── POR QUE ESTA CONSTANTE EXISTE AGORA (2026-11-25) ────────────────────
 #: Havia `WINNEX_ALIAS_URL` apontando para 127.0.0.1:8085, e o processo que
 #: morava lá foi removido em 2026-11-19 — a variável ficou, o servidor não.
-#: O sg-core é o dono da inferência e escuta em 10.100.0.1:30001; quem monta
-#: o prompt precisa perguntar a ele quantos tokens cabem, e não havia
-#: endereço por onde perguntar.
+#: O sg-core é o dono da inferência; quem monta o prompt precisa perguntar a
+#: ele quantos tokens cabem, e não havia endereço por onde perguntar.
 #:
-#: É uma variável de ambiente porque a porta pode mudar numa instalação — e
-#: o default é o desta árvore, medido, não um palpite.
+#: É uma variável de ambiente porque a porta pode mudar numa instalação. O
+#: padrão é LOOPBACK (corrigido em 2026-12-08): era o IP deste gateway dentro
+#: de um túnel WireGuard concreto, e um clone sem esse túnel não alcança nada —
+#: o motor parecia fora do ar quando o que faltava era topologia.
 WINNEX_SG_CORE_URL = os.getenv("WINNEX_SG_CORE_URL",
-                               "http://10.100.0.1:30001").strip()
+                               "http://127.0.0.1:30001").strip()
 
 # Espelho do executável: só passa o que não é padrão. Um argv com as mesmas
 # flags do binário é um modo de inferência, não o modo do binário.
