@@ -7,7 +7,7 @@
 # ----------------------------------
 # O port forwarding do roteador JÁ EXISTE e funciona:
 #
-#     <ip-publico-do-operador>:51820/UDP  →  192.168.1.50:51820/UDP
+#     <ip-publico-do-operador>:51820/UDP  →  <ip-da-lan>:51820/UDP
 #
 # Comprovado por captura de pacote na interface enp4s0:
 #     <IP-DO-VPS>.45423 > 192.168.1.50.51820: UDP, length 41
@@ -108,5 +108,5 @@ wg show "$WG_IF"
 
 echo
 info "Aguardando handshake com o VPS (keepalive de 25 s)..."
-info "O VPS está discando para <ip-publico-do-operador>:51820. Se o túnel subir,"
+info "O VPS está discando para o IP público do operador:51820. Se o túnel subir,"
 info "latest-handshake deixa de ser 0 e 'transfer' mostra bytes recebidos."

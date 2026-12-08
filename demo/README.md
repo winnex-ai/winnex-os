@@ -51,9 +51,10 @@ gravado como sha256 — o valor em claro só existe no e-mail.
    `EHLO` antes de mandar `STARTTLS`, e o Exim responde em várias linhas. O
    **TLS implícito da 465** funciona e é o que está em uso.
 
-> `pay@winnex.ai` é um **alias** que encaminha para `<caixa-externa>`
+> `pay@winnex.ai` é um **alias** que encaminha para uma caixa externa
 > (confirmado por `Email/trace_delivery`). Um e-mail enviado para lá não fica
-> no servidor — chega no Gmail.
+> no servidor de origem. O destino é configuração de DNS do domínio, não um
+> fato deste repositório.
 
 Qualquer e-mail sintaticamente válido cria conta (não há verificação de
 propriedade além do clique no link). O que limita abuso é a cota:

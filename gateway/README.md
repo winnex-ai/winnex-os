@@ -15,7 +15,7 @@ compatível com a API da OpenAI — para que um cliente que já fala
 | O motor sobe **um processo por pergunta** | fila com teto (`WINNEX_CONCORRENCIA`) |
 | Cada pergunta custa token | cota diária em arquivo + cache de 10 min |
 | O motor não fala HTTP | três endpoints sobre a mesma função interna |
-| O binário não é alcançável de fora | bind no IP do túnel WireGuard (10.100.0.1) |
+| O binário não é alcançável de fora | bind no IP do túnel WireGuard (<ip-do-tunel>) |
 
 ## Endpoints
 
@@ -61,7 +61,7 @@ passaria a rodar apontando para o vazio.
 | `WNNEX_CONFIG` | credenciais do provedor de IA (obrigatório) |
 | `WNNEX_PROVIDERS` | lista de provedores (obrigatório) |
 | `WINNEX_GATEWAY_TOKEN` | token que o cliente apresenta |
-| `WINNEX_BIND` / `WINNEX_PORT` | onde escuta (padrão `10.100.0.1:8084`) |
+| `WINNEX_BIND` / `WINNEX_PORT` | onde escuta (padrão `<ip-do-tunel>:8084`) |
 | `WINNEX_CONCORRENCIA` | processos simultâneos (padrão 4) |
 | `WINNEX_CACHE_S` | validade do cache (padrão 600 s) |
 | `WINNEX_DAILY_CAP` | perguntas por dia (padrão 300) |
@@ -90,11 +90,11 @@ e o nginx dele publica:
 site/consumidor → https://<IP-DO-VPS>/v1/chat/completions
                         │  nginx do VPS :443
                         ▼
-                  10.100.0.1:8084   (este gateway, por wg0)
+                  <ip-do-tunel>:8084   (este gateway, por wg0)
 ```
 
 O VPS (`<IP-DO-VPS>`, Ubuntu 26.04) é o **cliente** WireGuard
-(`10.100.0.2`), não o servidor: ele disca para cá com `PersistentKeepalive`
+(`<ip-do-peer>`), não o servidor: ele disca para cá com `PersistentKeepalive`
 porque esta máquina está atrás de NAT com IP dinâmico. Ver `setup-wg-peer.sh`.
 
 Só `/health` e `/v1/` são roteados pelo nginx. `/ask` e `/ask_sync` chegam
