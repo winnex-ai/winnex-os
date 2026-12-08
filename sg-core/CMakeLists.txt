@@ -310,6 +310,25 @@ if(BUILD_TESTING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_protocol.cpp
   set_tests_properties(sg_protocol PROPERTIES TIMEOUT 60)
 endif()
 
+# A NORMA E O BIAS QUE NAO CHEGAVAM NOS CAMINHOS QUANTIZADOS.
+#
+# MEDIDO 2026-12-08: o Qwen3-4B servido de `.wnxf` respondia "\n do\n do" com o
+# arquivo provadamente correto (cosseno 0,99989 tensor a tensor). A causa era o
+# `q_norm`/`k_norm` — o RMSNorm por cabeca do Qwen3 — carregado DENTRO do ramo
+# f32 do `load_layer`, e portanto ausente em todo caminho quantizado. O mesmo
+# bloco levava os biases do Qwen2/2.5.
+#
+# Este teste NAO le o fonte: ele constroi um modelo falso em memoria e pergunta
+# a funcao real, pelo caminho real, nos quatro ramos. Roda em milissegundos.
+# A primeira versao lia o fonte e PASSAVA com o defeito reintroduzido — um
+# teste que nao reprova o defeito que o motivou nao protege nada.
+if(BUILD_TESTING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_ramos_de_carga.cpp")
+  add_executable(test_ramos_de_carga tests/test_ramos_de_carga.cpp)
+  target_link_libraries(test_ramos_de_carga PRIVATE sg_core)
+  add_test(NAME sg_ramos_de_carga COMMAND test_ramos_de_carga)
+  set_tests_properties(sg_ramos_de_carga PROPERTIES TIMEOUT 120)
+endif()
+
 if(BUILD_TESTING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_prefill_continue.cpp")
   add_executable(test_prefill_continue tests/test_prefill_continue.cpp)
   target_link_libraries(test_prefill_continue PRIVATE sg_core)

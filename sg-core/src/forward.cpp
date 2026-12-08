@@ -730,38 +730,6 @@ void ForwardEngine::load_layer(int layer, LayerWeights& w) {
     w.k_w = load_dense_or_gptq_scales(*st_, L + "self_attn.k_proj", is_gptq);
     w.v_w = load_dense_or_gptq_scales(*st_, L + "self_attn.v_proj", is_gptq);
     w.o_w = load_dense_or_gptq_scales(*st_, L + "self_attn.o_proj", is_gptq);
-    // BUG FIX (attention bias): Qwen2/Qwen2.5 store a bias on q_proj, k_proj
-    // and v_proj. This loader read only ".weight", so every projection ran
-    // without its bias — and the error compounds over 24 layers. Measured on
-    // Qwen2.5-0.5B: v_proj output differed from the reference by 0.098 for a
-    // single token, and the forward produced perplexity 9.9e6 against 37.4.
-    // Llama has no such bias; the check keeps both architectures correct.
-    auto load_bias = [&](const std::string& base, std::vector<float>& dst) {
-        if (st_->has(base + ".bias")) dst = st_->to_float_interface(st_->pesos_de(base + ".bias"));
-        else dst.clear();
-    };
-    auto load_opt = [&](const std::string& base, std::vector<float>& dst) {
-        if (st_->has(base + ".weight")) dst = st_->to_float_interface(st_->pesos_de(base + ".weight"));
-        else dst.clear();
-    };
-    load_opt(L + "self_attn.q_norm", w.q_norm);
-    load_opt(L + "self_attn.k_norm", w.k_norm);
-
-    load_bias(L + "self_attn.q_proj", w.q_b);
-    load_bias(L + "self_attn.k_proj", w.k_b);
-    load_bias(L + "self_attn.v_proj", w.v_b);
-    // Fused QKV bias, same rule as load_layer_shallow: only when all three are
-    // present and sized as expected; otherwise qkv_proj is simply not pushed
-    // and run_layer takes the three-kernel path.
-    w.qkv_b.clear();
-    if (w.q_b.size() == (size_t)w.q_out && w.k_b.size() == (size_t)w.kv_out &&
-        w.v_b.size() == (size_t)w.kv_out) {
-        w.qkv_b.reserve(w.q_out + 2 * w.kv_out);
-        w.qkv_b.insert(w.qkv_b.end(), w.q_b.begin(), w.q_b.end());
-        w.qkv_b.insert(w.qkv_b.end(), w.k_b.begin(), w.k_b.end());
-        w.qkv_b.insert(w.qkv_b.end(), w.v_b.begin(), w.v_b.end());
-    }
-
     w.g_w = load_dense_or_gptq_scales(*st_, L + "mlp.gate_proj", is_gptq);
     w.u_w = load_dense_or_gptq_scales(*st_, L + "mlp.up_proj",   is_gptq);
     w.d_w = load_dense_or_gptq_scales(*st_, L + "mlp.down_proj", is_gptq);
@@ -771,6 +739,66 @@ void ForwardEngine::load_layer(int layer, LayerWeights& w) {
             "engine requires f32 .weight tensors (dense safetensors)");
     }
     }  // fim do ramo f32 (o ramo FBB de 4 bits preencheu os _q_pack)
+
+    // ── O QK-NORM E OS BIASES NÃO PERTENCEM A NENHUM RAMO (§200) ────────
+    //
+    // MEDIDO 2026-12-08. Este bloco estava DENTRO do `else` final — o ramo
+    // f32 —, e por isso o Qwen3-4B servido de `.wnxf` respondia
+    //
+    //     "A capital do Brasil e"  ->  "\n do\n do \n \n do\n"
+    //
+    // com o MESMO arquivo que, forçado por `WINNEX_WEIGHT_QUANT=0` ao mesmo
+    // ramo f32, respondia "A capital do Brasil é **Brasília**". Mesmo
+    // `config.json`, mesmo `tokenizer.json` (md5 igual), mesmo `.wnxf`,
+    // cosseno 0,99989 tensor a tensor.
+    //
+    // A causa não era o formato. Era o LUGAR do bloco. O `.wnxf` sempre entra
+    // em `servido_do_arquivo`, cujo corpo é vazio de propósito ("quem já tem
+    // os pesos não entra na cadeia") — e a cadeia era justamente onde o
+    // `q_norm`/`k_norm` estava. O Qwen3 aplica um RMSNorm POR CABEÇA sobre
+    // `head_dim`, antes do RoPE; sem ele a atenção inteira roda com outra
+    // escala. O próprio comentário do `run_layer` mede a assinatura desse
+    // defeito: correlação de logits 1,000000 para um token (atenção trivial,
+    // norma irrelevante) e ~0,47 para n>=2.
+    //
+    // O ALCANCE É MAIOR QUE O `.wnxf`. Os três ramos quantizados (`servido_do
+    // _arquivo`, `quant8`, `quant4`) pulavam o bloco inteiro, então:
+    //   - Qwen3 perdia o QK-norm em TODO caminho quantizado;
+    //   - Qwen2/2.5 perdia o bias de q/k/v — o mesmo defeito que o comentário
+    //     abaixo documenta com perplexidade 9,9e6 contra 37,4 — em todo
+    //     caminho que não fosse f32.
+    //
+    // Por isso o bloco sai da cadeia: norma e bias são O(H) por camada, não
+    // competem com a escolha de quantização e não têm por que depender dela.
+    {
+        auto load_bias = [&](const std::string& base, std::vector<float>& dst) {
+            if (st_->has(base + ".bias")) dst = st_->to_float_interface(st_->pesos_de(base + ".bias"));
+            else dst.clear();
+        };
+        auto load_opt = [&](const std::string& base, std::vector<float>& dst) {
+            if (st_->has(base + ".weight")) dst = st_->to_float_interface(st_->pesos_de(base + ".weight"));
+            else dst.clear();
+        };
+        load_opt(L + "self_attn.q_norm", w.q_norm);
+        load_opt(L + "self_attn.k_norm", w.k_norm);
+
+        // Qwen2/Qwen2.5 guardam bias em q_proj, k_proj e v_proj. Lidos só
+        // dentro do ramo f32, todo caminho quantizado rodava sem eles.
+        load_bias(L + "self_attn.q_proj", w.q_b);
+        load_bias(L + "self_attn.k_proj", w.k_b);
+        load_bias(L + "self_attn.v_proj", w.v_b);
+        // Fused QKV bias, same rule as load_layer_shallow: only when all three
+        // are present and sized as expected; otherwise qkv_proj is simply not
+        // pushed and run_layer takes the three-kernel path.
+        w.qkv_b.clear();
+        if (w.q_b.size() == (size_t)w.q_out && w.k_b.size() == (size_t)w.kv_out &&
+            w.v_b.size() == (size_t)w.kv_out) {
+            w.qkv_b.reserve(w.q_out + 2 * w.kv_out);
+            w.qkv_b.insert(w.qkv_b.end(), w.q_b.begin(), w.q_b.end());
+            w.qkv_b.insert(w.qkv_b.end(), w.k_b.begin(), w.k_b.end());
+            w.qkv_b.insert(w.qkv_b.end(), w.v_b.begin(), w.v_b.end());
+        }
+    }
     w.loaded = true;
 }
 
@@ -818,7 +846,51 @@ void ForwardEngine::load_layer_shallow(int layer, LayerWeights& w) {
     w.loaded = true;
 }
 
-// ── OpenMP thread cap ──────────────────────────────────────────────────────
+// ── O DIAGNÓSTICO DA CAMADA (§200) ────────────────────────────────────────
+//
+// Carrega a camada pelo caminho REAL e devolve o que veio. Não é uma segunda
+// implementação do carregamento — é o mesmo `load_layer`, observado. Duas
+// implementações divergiriam, e a que o teste exercitasse não seria a que roda.
+//
+// CUSTO: uma camada. No Qwen3-4B são 7 matrizes (~400 MB em f32 no pior caso,
+// o f32), o que cabe ao lado do modelo. Quem chama decide se paga.
+ForwardEngine::DiagnosticoCamada
+ForwardEngine::diagnostico_da_camada(int camada) const {
+    LayerWeights w;
+    // `load_layer` é o caminho de produção (o `shallow` só serve ao device).
+    const_cast<ForwardEngine*>(this)->load_layer(camada, w);
+
+    DiagnosticoCamada d;
+    d.camada = camada;
+    d.quantizada = w.quantized;
+    d.servida_do_arquivo = !w.q_q8.empty();
+    d.in_norm   = (int)w.in_norm.size();
+    d.post_norm = (int)w.post_norm.size();
+    d.q_norm    = (int)w.q_norm.size();
+    d.k_norm    = (int)w.k_norm.size();
+    d.q_bias    = (int)w.q_b.size();
+    d.k_bias    = (int)w.k_b.size();
+    d.v_bias    = (int)w.v_b.size();
+    // O tamanho da matriz que SERÁ USADA, não o do arquivo: um caminho
+    // quantizado que ficou vazio e caiu no f32 responderia o tamanho do f32.
+    // As TRÊS representações contam: int8, 4 bits e f32. Olhar só duas fazia
+    // o ramo int4 relatar zero — um diagnóstico que mente sobre um caminho é
+    // pior do que não ter diagnóstico, porque a próxima pessoa a lê-lo procura
+    // o defeito onde ele não está.
+    auto maior = [](size_t q8, size_t q4, size_t f32) {
+        return (int)std::max(q8, std::max(q4, f32));
+    };
+    d.q_proj    = maior(w.q_q8.size(), w.q_q_pack.size(), w.q_w.size());
+    d.k_proj    = maior(w.k_q8.size(), w.k_q_pack.size(), w.k_w.size());
+    d.v_proj    = maior(w.v_q8.size(), w.v_q_pack.size(), w.v_w.size());
+    d.o_proj    = maior(w.o_q8.size(), w.o_q_pack.size(), w.o_w.size());
+    d.gate_proj = maior(w.g_q8.size(), w.g_q_pack.size(), w.g_w.size());
+    d.up_proj   = maior(w.u_q8.size(), w.u_q_pack.size(), w.u_w.size());
+    d.down_proj = maior(w.d_q8.size(), w.d_q_pack.size(), w.d_w.size());
+    return d;
+}
+
+
 //
 // dense_matmul opens an omp parallel region PER CALL, and the engine makes
 // hundreds of calls per token (the lm_head alone used to make 297). On a host

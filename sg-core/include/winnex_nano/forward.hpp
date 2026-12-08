@@ -380,6 +380,36 @@ public:
     // enable_gpu() streams one layer at a time instead of failing.
     std::string weight_mode() const;
 
+    // ── O QUE A CAMADA 0 REALMENTE CARREGOU (§200) ───────────────────────
+    //
+    // Existe porque o defeito de 2026-12-08 não era visível por nenhuma
+    // pergunta que o motor sabia responder. O `.wnxf` degenerava
+    // (`"\n do\n do \n \n do\n"`) com o arquivo provadamente correto, e a
+    // causa era o `q_norm`/`k_norm` do Qwen3 — carregado DENTRO do ramo f32,
+    // portanto ausente em todo caminho quantizado.
+    //
+    // Uma tabela de diagnóstico é mais barata que a próxima sessão de sete
+    // tentativas: ela responde, por camada, "o que veio do checkpoint e o que
+    // ficou vazio". Um campo em zero num modelo que deveria tê-lo é a
+    // assinatura do defeito, e ela aparece ANTES da primeira inferência.
+    //
+    // O QUE ELE NÃO FAZ: não diz que os NÚMEROS estão certos. Um tensor lido
+    // do payload errado teria o tamanho certo aqui. Para o conteúdo existe o
+    // `comparar_wnxf`, que é outra pergunta.
+    struct DiagnosticoCamada {
+        int camada = 0;
+        bool servida_do_arquivo = false;   // o payload int8 foi usado direto
+        bool quantizada = false;           // alguma forma de quantização ativa
+        // Contagens (não booleanos: um QK-norm pela metade é pior que nenhum).
+        int in_norm = 0, post_norm = 0;
+        int q_norm = 0, k_norm = 0;        // 0 num Qwen3 = atenção sem norma
+        int q_bias = 0, k_bias = 0, v_bias = 0;
+        // Tamanho da matriz que será de fato usada, por projeção (elementos).
+        int q_proj = 0, k_proj = 0, v_proj = 0, o_proj = 0;
+        int gate_proj = 0, up_proj = 0, down_proj = 0;
+    };
+    DiagnosticoCamada diagnostico_da_camada(int camada) const;
+
     /**
      * Metade do modelo precisa caber no device para o modo `device` valer a
      * pena. `stream` reenvia TUDO a cada forward, então um modelo grande em
