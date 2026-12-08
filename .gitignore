@@ -71,8 +71,8 @@ config.json
 # medição de máquina — 1,9 MB de TREE.md entre eles. O código é a fonte; o
 # diário de bordo não precisa viajar com ele.
 #
-# O que os .md de site NÃO sofrem esta regra: nosso-direito-previdenciario/
-# site/doc/ e docs-site/ são CONTEÚDO lido em runtime pelo PHP
+# O que os .md de site NÃO sofrem esta regra: o diretório do site do escritório
+# mantém site/doc/ e docs-site/ como CONTEÚDO lido em runtime pelo PHP
 # (site/advogado/documentacao.php) — removê-los quebra a página de
 # documentação do produto. Eles continuam versionados.
 analises/
@@ -104,14 +104,18 @@ core/aviso_recibo_extraido.txt
 # gera `site/doc/`. O que sobe por FTP é `site/` — `publicar.py` recusa
 # qualquer coisa fora dele. Versionar fonte E artefato é o que produz a versão
 # de terça em produção na sexta.
-nosso-direito-previdenciario/docs-site/
-nosso-direito-previdenciario/conteudo/
-nosso-direito-previdenciario/docs/
-nosso-direito-previdenciario/site/doc/*.md
+
+# ── O SITE DO ESCRITÓRIO NÃO PERTENCE A ESTE REPOSITÓRIO (2026-12-08) ──────
+#
+# É outro produto, com outro dono, outro deploy (FTP para uma hospedagem PHP)
+# e outro contrato de dados — incluindo dados de clientes. Ele fica no disco e
+# não sobe. A regra é do diretório inteiro, e não de uma lista de arquivos:
+# lista envelhece a cada arquivo novo, e o que vaza é sempre o que ninguém
+# lembrou de listar.
+nosso-direito-previdenciario/
 
 # Nenhum .md versionado além de README. Ver a regra no fim deste arquivo.
 demo/workspace/*.md
-nosso-direito-previdenciario/.privado.exemplo/
 
 # --- REGRA GERAL: nenhum .md versionado além de README ---------------------
 # A exceção é README.md, que todo diretório pode ter. Todo o resto — análise,

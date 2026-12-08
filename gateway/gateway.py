@@ -18618,13 +18618,12 @@ async def extrair(request: Request):
     alternativa era rodar um turno de agente para uma operação determinística,
     pagando modelo e tokens por uma leitura que não usa nenhum dos dois.
 
-    O primeiro consumidor é o site do escritório (`nosso-direito-previdenciario`),
-    que recebe PDF digitalizado e foto de CNIS e não consegue ler nenhum dos
-    dois com o extrator escrito à mão no PHP. Ele precisa de três coisas que o
-    motor já sabe fazer: OCR de PDF sem camada útil, OCR de imagem, e o rótulo
-    honesto de COMO o texto foi obtido — porque um número lido de um
-    escaneamento merece menos confiança que o mesmo número lido da camada do
-    arquivo.
+    O primeiro consumidor é um site de escritório que recebe PDF digitalizado
+    e foto de CNIS e não consegue ler nenhum dos dois com o extrator escrito à
+    mão no PHP. Ele precisa de três coisas que o motor já sabe fazer: OCR de
+    PDF sem camada útil, OCR de imagem, e o rótulo honesto de COMO o texto foi
+    obtido — porque um número lido de um escaneamento merece menos confiança
+    que o mesmo número lido da camada do arquivo.
 
     ── O CORPO É O ARQUIVO, NÃO UM ENVELOPE ──────────────────────────────
     Multipart obrigaria a biblioteca de formulário e um parser de parte; JSON
