@@ -24,6 +24,7 @@
 #include <CL/cl.h>
 
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -97,6 +98,8 @@ constexpr size_t kAttLocalBytes = (size_t)kAttTg * kAttHdMax * sizeof(float)
 // so a signature drift is a compile error rather than silent corruption.
 struct FgApi {
     cl_int (*clGetPlatformIDs)(cl_uint, cl_platform_id*, cl_uint*);
+    //: Nome da plataforma, para o log dizer de ONDE veio o device escolhido.
+    cl_int (*clGetPlatformInfo)(cl_platform_id, cl_platform_info, size_t, void*, size_t*);
     cl_int (*clGetDeviceIDs)(cl_platform_id, cl_device_type, cl_uint, cl_device_id*, cl_uint*);
     cl_int (*clGetDeviceInfo)(cl_device_id, cl_device_info, size_t, void*, size_t*);
     cl_context (*clCreateContext)(const cl_context_properties*, cl_uint, const cl_device_id*,
@@ -337,7 +340,8 @@ void load_opencl(const std::string& explicit_lib) {
 #define FG_LOAD(name) \
     *(void**)(&api->name) = fg_sym(h, #name); \
     if (!api->name) missing.push_back(#name)
-    FG_LOAD(clGetPlatformIDs);          FG_LOAD(clGetDeviceIDs);
+    FG_LOAD(clGetPlatformIDs);          FG_LOAD(clGetPlatformInfo);
+    FG_LOAD(clGetDeviceIDs);
     FG_LOAD(clGetDeviceInfo);           FG_LOAD(clCreateContext);
     FG_LOAD(clCreateCommandQueue);      FG_LOAD(clCreateProgramWithSource);
     FG_LOAD(clBuildProgram);            FG_LOAD(clGetProgramBuildInfo);
@@ -1797,19 +1801,135 @@ ForwardGpu::ForwardGpu(const std::string& opencl_lib) : impl_(new Impl) {
     std::vector<cl_platform_id> plats(nplat);
     g_api->clGetPlatformIDs(nplat, plats.data(), nullptr);
 
-    cl_device_id dev = nullptr;
-    for (cl_uint p = 0; p < nplat && !dev; ++p) {
+    // ── ESCOLHER O DISPOSITIVO NÃO É PEGAR O PRIMEIRO (MEDIDO 2026-12-09) ──
+    //
+    // A escolha era:
+    //
+    //     for (p = 0; p < nplat && !dev; ++p)
+    //         if (plataforma p tem device do tipo GPU) dev = o primeiro
+    //
+    // Ela para no primeiro `CL_DEVICE_TYPE_GPU` que aparecer, de qualquer
+    // plataforma, SEM OLHAR O NOME. Isso é errado em qualquer máquina com mais
+    // de uma implementação instalada, e é fatal no Kaggle: o T4 vem com a
+    // NVIDIA, mas a imagem também registra implementações de SOFTWARE no ICD,
+    // e uma delas (Mesa/llvmpipe, Clover) se declara `CL_DEVICE_TYPE_GPU` sem
+    // ser placa nenhuma. Se ela for enumerada primeiro, o motor sobe com
+    // `gpu_ != nullptr`, escreve `modo=device` no log, passa em toda asserção
+    // de "estou na GPU" — e executa os kernels na CPU.
+    //
+    // O sintoma que isso produz é exatamente o pior possível: um relatório
+    // dizendo GPU sobre um processo que não usou a placa. É a mesma classe do
+    // §257 — um número que se apresentava como medido e não era.
+    //
+    // A correção tem três partes, e as três são necessárias:
+    //   1. enumerar TODOS os devices de TODAS as plataformas e imprimir cada
+    //      um (nome, tipo, memória), para o log dizer o que existia;
+    //   2. RECUSAR device de software por padrão, pelo nome, e deixar a recusa
+    //      explícita (`WINNEX_OPENCL_PERMITIR_SOFTWARE=1` para aceitar);
+    //   3. deixar escolher por nome (`WINNEX_OPENCL_DEVICE=<substring>`),
+    //      porque num host com duas placas "a primeira" nunca foi uma regra.
+    std::vector<cl_device_id> cand;
+    std::vector<std::string> cand_nome, cand_plat;
+    for (cl_uint p = 0; p < nplat; ++p) {
         cl_uint ndev = 0;
-        g_api->clGetDeviceIDs(plats[p], CL_DEVICE_TYPE_GPU, 0, nullptr, &ndev);
-        if (ndev == 0) continue;
-        g_api->clGetDeviceIDs(plats[p], CL_DEVICE_TYPE_GPU, 1, &dev, nullptr);
+        if (g_api->clGetDeviceIDs(plats[p], CL_DEVICE_TYPE_GPU, 0, nullptr, &ndev)
+                != CL_SUCCESS || ndev == 0)
+            continue;
+        std::vector<cl_device_id> ds(ndev);
+        if (g_api->clGetDeviceIDs(plats[p], CL_DEVICE_TYPE_GPU, ndev, ds.data(),
+                                  nullptr) != CL_SUCCESS)
+            continue;
+        char pnome[256] = {0};
+        size_t pn = 0;
+        g_api->clGetPlatformInfo(plats[p], CL_PLATFORM_NAME, 0, nullptr, &pn);
+        if (pn > 0 && pn < sizeof(pnome))
+            g_api->clGetPlatformInfo(plats[p], CL_PLATFORM_NAME, pn, pnome, nullptr);
+        for (cl_device_id d : ds) {
+            char dn[256] = {0};
+            size_t nn = 0;
+            g_api->clGetDeviceInfo(d, CL_DEVICE_NAME, 0, nullptr, &nn);
+            if (nn > 0 && nn < sizeof(dn))
+                g_api->clGetDeviceInfo(d, CL_DEVICE_NAME, nn, dn, nullptr);
+            cl_ulong mem = 0;
+            size_t got = 0;
+            g_api->clGetDeviceInfo(d, CL_DEVICE_GLOBAL_MEM_SIZE, sizeof(mem),
+                                   &mem, &got);
+            std::fprintf(stderr,
+                "[sg-core] opencl candidato: plataforma=\"%s\" device=\"%s\" "
+                "memoria=%.2fGB\n", pnome, dn, (double)mem / 1e9);
+            cand.push_back(d);
+            cand_nome.push_back(dn);
+            cand_plat.push_back(pnome);
+        }
     }
-    if (!dev) throw std::runtime_error("ForwardGpu: no OpenCL GPU device (" + g_reason + ")");
+    if (cand.empty())
+        throw std::runtime_error("ForwardGpu: no OpenCL GPU device (" + g_reason + ")");
+
+    // Os nomes que denunciam implementação de software. São verificados em
+    // minúsculas contra o nome do device. A lista inclui os que já se
+    // declararam `CL_DEVICE_TYPE_GPU` em algum ambiente real:
+    // llvmpipe e softpipe (Mesa), Clover (Mesa), pocl, e os runtimes de CPU
+    // que a Intel distribui (`Intel(R) OpenCL ... CPU`).
+    auto eh_software = [](std::string n) {
+        for (auto& c : n) c = (char)std::tolower((unsigned char)c);
+        for (const char* m : {"llvmpipe", "softpipe", "swrast", "clover",
+                              "pocl", "opencl cpu", "opencl(tm) cpu"})
+            if (n.find(m) != std::string::npos) return true;
+        return false;
+    };
+
+    const char* quer = std::getenv("WINNEX_OPENCL_DEVICE");
+    const bool permitir_sw =
+        std::getenv("WINNEX_OPENCL_PERMITIR_SOFTWARE") != nullptr;
+
+    int escolhido = -1;
+    if (quer != nullptr && *quer != '\0') {
+        const std::string q(quer);
+        for (size_t i = 0; i < cand_nome.size(); ++i)
+            if (cand_nome[i].find(q) != std::string::npos) { escolhido = (int)i; break; }
+        if (escolhido < 0) {
+            // Pedir um device que não existe e receber outro em silêncio é o
+            // mesmo defeito de novo: o operador acha que escolheu.
+            std::string disp;
+            for (const auto& n : cand_nome) disp += " \"" + n + "\"";
+            throw std::runtime_error(
+                "ForwardGpu: WINNEX_OPENCL_DEVICE=\"" + q +
+                "\" nao corresponde a nenhum device (" + disp + ")");
+        }
+    } else {
+        for (size_t i = 0; i < cand.size(); ++i) {
+            if (!permitir_sw && eh_software(cand_nome[i])) {
+                std::fprintf(stderr,
+                    "[sg-core] opencl RECUSADO: \"%s\" e' implementacao de "
+                    "software (rodaria na CPU). Use "
+                    "WINNEX_OPENCL_PERMITIR_SOFTWARE=1 para aceitar.\n",
+                    cand_nome[i].c_str());
+                continue;
+            }
+            escolhido = (int)i;
+            break;
+        }
+    }
+    if (escolhido < 0) {
+        // Só havia software. Dizer isso é o ponto: o erro antigo era seguir
+        // em frente e anunciar GPU.
+        throw std::runtime_error(
+            "ForwardGpu: so' ha device OpenCL de software e ele foi recusado "
+            "(rode com WINNEX_OPENCL_PERMITIR_SOFTWARE=1 se for intencional)");
+    }
+    cl_device_id dev = cand[(size_t)escolhido];
 
     size_t nm = 0;
     g_api->clGetDeviceInfo(dev, CL_DEVICE_NAME, 0, nullptr, &nm);
     if (nm > 0 && nm < sizeof(impl_->dev_name))
         g_api->clGetDeviceInfo(dev, CL_DEVICE_NAME, nm, impl_->dev_name, nullptr);
+    // A ESCOLHA VAI PARA O LOG, SEMPRE. Antes, o único lugar onde o nome do
+    // device aparecia era `g_reason`, que só é impresso quando algo FALHA —
+    // então o caminho de sucesso, o que importa, não dizia em que placa
+    // estava rodando.
+    std::fprintf(stderr,
+        "[sg-core] opencl escolhido: \"%s\" em \"%s\" (de %zu candidato(s))\n",
+        impl_->dev_name, cand_plat[(size_t)escolhido].c_str(), cand.size());
 
     cl_int err = CL_SUCCESS;
     impl_->ctx = g_api->clCreateContext(nullptr, 1, &dev, nullptr, nullptr, &err);
