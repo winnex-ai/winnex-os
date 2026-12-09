@@ -3027,7 +3027,32 @@ double ForwardEngine::estimate_resident_bytes() const {
                            + 2.0 * H              // in_norm + post_norm
                            + 2.0 * kv             // k/v biases
                            + 1.0 * H;             // q bias
-    return per_layer * (double)cfg_.num_hidden_layers * 4.0;   // float32
+
+    // ── A TABELA DE EMBEDDING FICAVA DE FORA (MEDIDO 2026-12-09) ─────────
+    //
+    // A soma acima cobre as 36 camadas e para. A tabela `vocab × H` — que é
+    // o `embed_tokens` e, com `tie_word_embeddings`, TAMBÉM o `lm_head` —
+    // não estava em lugar nenhum. E ela sobe para o device sob a tag
+    // "lm_head" (`reservar_para_lm_head`), então é custo residente real.
+    //
+    // MEDIDO neste servidor, Qwen3-4B (vocab 151.936, H 2.560):
+    //
+    //   estimador            14,53 GB f32   -> 7,27 GB "bf16"
+    //   checkpoint (398 tensores) 16,09 GB f32   -> 8,05 GB bf16
+    //   erro                 -9,7%
+    //
+    // Esse número não é decorativo: é o que `weights_fit()` compara com o
+    // orçamento, o que decide f32-vs-bf16 em `should_use_bf16()`, o que vira
+    // `declared_total_bytes` e o que a recusa imprime. Uma conta 9,7% baixa
+    // ACEITA um modelo que não cabe — o defeito oposto ao do comentário lá em
+    // cima, e o mesmo tipo: um número que parecia medido.
+    //
+    // Uma tabela, não duas: `embed_tokens` é lido por LINHA do mmap
+    // (`embed_ids` -> `read_rows`), sem cópia no device. Quem sobe inteiro é
+    // o `lm_head`, e num modelo com pesos amarrados ele é a mesma tabela.
+    const double tabela = (double)cfg_.vocab_size * H;
+
+    return (per_layer * (double)cfg_.num_hidden_layers + tabela) * 4.0;   // float32
 }
 
 // RAM the process can still allocate, from /proc/meminfo MemAvailable.
