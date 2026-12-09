@@ -2581,8 +2581,23 @@ void ForwardEngine::enable_gpu(const std::string& opencl_lib) {
         // Declare the total BEFORE the first upload so bf16-vs-f32 is decided
         // once for the whole model, not per matrix.
         gpu_->declare_weight_bytes((size_t)estimate_resident_bytes());
-        const bool fit = gpu_->weights_fit((size_t)estimate_resident_bytes())
-                         && device_mode_viable();
+        // ── AS DUAS PERGUNTAS SÃO FEITAS SEPARADAS, PARA O ERRO NÃO MENTIR ──
+        //
+        // Elas estavam coladas num `&&` e o resultado booleano era tudo que
+        // sobrevivia. Quando `fit` dava falso, não havia como saber qual das
+        // duas reprovou — e a mensagem de recusa PALPITAVA: dizia "needs X GB
+        // at bf16, device has Y GB" como se a conta de memória tivesse sido a
+        // causa, mesmo quando `weights_fit()` havia respondido "cabe" e o que
+        // falhou foi o warmup (outro processo segurando a placa, alocação
+        // recusada, camada que não subiu).
+        //
+        // MEDIDO 2026-12-09: com 10,7 GB da placa nas mãos do `sg-core`, a
+        // recusa do `men-nano` dizia "needs 6.8 GB at bf16, device has
+        // 15.5 GB" — números em que 6,8 < 15,5, ou seja, um erro que se
+        // refuta na própria leitura. O que faltava era o número que reprovou.
+        const bool cabe = gpu_->weights_fit((size_t)estimate_resident_bytes());
+        const bool viavel = cabe && device_mode_viable();
+        const bool fit = cabe && viavel;
         const bool warmed = !wants_stream && fit && warm_device_weights();
         if (const char* dbg = std::getenv("WINNEX_GPU_DEBUG_MODE"))
             std::fprintf(stderr, "[gpu] fit=%d warmed=%d total=%.2fGB dev_total=%.2fGB "
@@ -2692,7 +2707,7 @@ void ForwardEngine::enable_gpu(const std::string& opencl_lib) {
                 // upload camada a camada.
             } else {
                 const double need_gb = estimate_resident_bytes() / 2.0 / 1073741824.0;
-                // ── O NÚMERO DO ERRO É O LIVRE, NÃO O TOTAL ───────────────
+                // ── A MENSAGEM DIZ QUAL DAS TRÊS PORTAS FECHOU ────────────
                 //
                 // MEDIDO 2026-12-08: a mensagem dizia "device has 15.5 GB"
                 // enquanto outro processo segurava 9,4 GB dela. Ela responde a
@@ -2700,22 +2715,79 @@ void ForwardEngine::enable_gpu(const std::string& opencl_lib) {
                 // é pequeno, então por que não coube?" e vai procurar o
                 // defeito no motor. O livre é o número que decide, e é ele que
                 // tem de aparecer ao lado do que o modelo pede.
-                const double have_gb = gpu_->device_memory_free() / 1073741824.0;
-                const double total_gb = gpu_->device_memory_total() / 1073741824.0;
+                //
+                // E MEDIDO 2026-12-09, corrigindo a correção: quando o
+                // `sg-core` segurava 10,7 GB dos 15,5, o `device_memory_free()`
+                // do `men-nano` respondia **0,00 GB** — a consulta do OpenCL
+                // que a NVIDIA não responde (ver `should_use_bf16`) e o NVML,
+                // que responde, não estava naquele processo. O texto saía
+                // "needs 6.8 GB at bf16, and the device has 0.0 GB FREE of
+                // 15.5 GB total", e um zero LIDO é indistinguível de um zero
+                // MEDIDO. Quem lê conclui "a placa está cheia" — e estava, mas
+                // por 4,5 GB, não por 15,5.
+                //
+                // A regra que sai disto: NÚMERO NÃO MEDIDO NÃO ENTRA NA
+                // FRASE. Quando a fonte cala, o texto diz que ela calou e
+                // aponta o `nvidia-smi` como quem sabe — em vez de imprimir
+                // zero e deixar o leitor acreditar nele.
+                const size_t livre_bytes = gpu_->device_memory_free();
+                const size_t total_bytes = gpu_->device_memory_total();
+                const double total_gb = total_bytes / 1073741824.0;
                 delete gpu_;
                 gpu_ = nullptr;
                 weight_mode_ = "cpu";
-                char buf[640];
-                std::snprintf(buf, sizeof buf,
-                    "model does not fit the device: needs %.1f GB at bf16, "
-                    "and the device has %.1f GB FREE of %.1f GB total. "
-                    "Running on the CPU, which is FASTER "
-                    "than the stream fallback for an oversized model (measured "
-                    "90.8 s against 67.0 s on the 7B). If the free figure is "
-                    "the smaller one because another process is using the card, "
-                    "that process is the cause, not the engine. Set "
-                    "WINNEX_WEIGHT_MODE=stream to force the stream path.",
-                    need_gb, have_gb, total_gb);
+                // A causa, antes da redação — é o que o teste pode verificar.
+                recusa_livre_bytes_ = livre_bytes;
+                recusa_total_bytes_ = total_bytes;
+                recusa_gpu_ = !cabe       ? RecusaGpu::NaoCabe
+                              : !viavel   ? RecusaGpu::NaoViavel
+                                          : RecusaGpu::UploadFalhou;
+                char buf[1024];
+                if (!cabe) {
+                    if (livre_bytes > 0) {
+                        const double have_gb = livre_bytes / 1073741824.0;
+                        std::snprintf(buf, sizeof buf,
+                            "model does not fit the device: needs %.1f GB at "
+                            "bf16, and the device has %.1f GB FREE of %.1f GB "
+                            "total. %s",
+                            need_gb, have_gb, total_gb,
+                            have_gb < total_gb * 0.9
+                                ? "The free figure is the smaller one because "
+                                  "another process is using the card; that "
+                                  "process is the cause, not the engine."
+                                : "Nothing else is using the card, so the model "
+                                  "itself is too large for it.");
+                    } else {
+                        std::snprintf(buf, sizeof buf,
+                            "model does not fit the device: needs %.1f GB at "
+                            "bf16. The device reports %.1f GB total but does "
+                            "not report its FREE memory -- neither the OpenCL "
+                            "query (NVIDIA answers 0) nor NVML is available in "
+                            "this process, so this engine CANNOT TELL how much "
+                            "of the card is already taken. `nvidia-smi` can: "
+                            "if it shows another process holding the card, that "
+                            "process is the cause; if the card is empty, the "
+                            "model is too large for it.",
+                            need_gb, total_gb);
+                    }
+                } else if (!viavel) {
+                    std::snprintf(buf, sizeof buf,
+                        "the model fits the device (needs %.1f GB at bf16 of "
+                        "%.1f GB total) but device mode is not viable on this "
+                        "machine -- see WINNEX_GPU_DEBUG_MODE for the reason "
+                        "that `device_mode_viable()` recorded.",
+                        need_gb, total_gb);
+                } else {
+                    // Cabe e é viável, e ainda assim não aqueceu: a falha está
+                    // no UPLOAD, e o motivo real foi registrado por `warm_*`.
+                    std::snprintf(buf, sizeof buf,
+                        "device mode was accepted for a %.1f GB model (of "
+                        "%.1f GB total) but the weight upload FAILED. The "
+                        "memory arithmetic is not the cause -- inspect "
+                        "`ForwardGpu::last_error()` and the CL error codes for "
+                        "the allocation that failed.",
+                        need_gb, total_gb);
+                }
                 gpu_refusal_ = buf;
             }
         }

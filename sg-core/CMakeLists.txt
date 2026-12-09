@@ -733,6 +733,33 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_vram_livre.cpp")
                        ENVIRONMENT "WINNEX_SEM_NVML=1")
 endif()
 
+# A MENSAGEM DE RECUSA DA GPU NÃO PODE MENTIR (§205).
+#
+# MEDIDO 2026-12-09: com o `sg-core` de produção segurando 10,7 GB dos 15,5 GB
+# da placa, o `men-nano` recusou o device com
+#
+#     "needs 6.8 GB at bf16, device has 15.5 GB"
+#
+# — uma frase em que 6,8 < 15,5, ou seja, um erro que se refuta na leitura. A
+# causa era `weights_fit() && device_mode_viable()` colapsados num booleano (o
+# texto não sabia QUAL das duas reprovou, e palpitava "memória") somada a um
+# `device_memory_free()` que devolvia 0 naquele processo e era impresso como
+# "0.0 GB FREE" — indistinguível de um zero medido.
+#
+# O teste exige que a mensagem seja verificável: número citado tem de ter sido
+# medido, necessidade tem de ser maior que o disponível, e a saída oferecida
+# (`WINNEX_WEIGHT_MODE=stream`) só pode aparecer quando ela existe de fato.
+#
+# Ele PULA (77) quando a placa aceita o modelo, porque aí a mensagem não é
+# gerada — e um verde sobre um texto que não existe não afirma nada.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_recusa.cpp")
+  add_executable(sg_recusa tests/test_recusa.cpp)
+  target_link_libraries(sg_recusa PRIVATE sg_core)
+  add_test(NAME sg_recusa COMMAND sg_recusa "${SG_MODELO_DIR}")
+  set_tests_properties(sg_recusa PROPERTIES SKIP_RETURN_CODE 77
+                       TIMEOUT 300 LABELS "gpu")
+endif()
+
 # O `lm_head` ESTA' NO DISPOSITIVO? (§165)
 #
 # MEDIDO 2026-11-30, em producao: 629 de 634 ms de um token de decode eram a

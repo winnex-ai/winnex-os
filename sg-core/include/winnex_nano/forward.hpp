@@ -426,6 +426,42 @@ public:
     /** Por que o device foi recusado (vazio quando não houve recusa). */
     std::string gpu_refusal() const { return gpu_refusal_; }
 
+    /**
+     * QUAL foi a causa da recusa — a mesma informação de `gpu_refusal()`, mas
+     * em forma que se pode testar (§205).
+     *
+     * `gpu_refusal()` é texto para gente ler, e texto não se verifica: quem
+     * quisesse garantir que a mensagem não mente teria de procurar
+     * subcadeias, e duas causas diferentes produzem frases parecidas. Foi
+     * exatamente o que aconteceu em 2026-12-09 — "não cabe" e "o upload
+     * falhou" saíram com a MESMA abertura, e a diferença (que é a informação
+     * toda) ficava no fim da frase.
+     *
+     * Este enum é a causa antes da redação. `gpu_refusal()` é derivado dele.
+     */
+    enum class RecusaGpu {
+        Nenhuma,        ///< o device foi aceito (ou ainda não se tentou)
+        NaoCabe,        ///< a conta de memória reprovou: o modelo é grande demais
+        NaoViavel,      ///< cabe, mas `device_mode_viable()` recusou
+        UploadFalhou,   ///< cabe e é viável, e mesmo assim não subiu
+        SemDispositivo  ///< não há GPU/OpenCL nesta máquina
+    };
+    RecusaGpu recusa_gpu() const { return recusa_gpu_; }
+
+    /**
+     * Quanto o device tinha LIVRE quando a recusa foi decidida, em bytes.
+     *
+     * Devolve 0 quando a fonte não respondeu — e essa é a distinção que o
+     * texto não conseguia fazer: 0 aqui significa "não medido", não "cheio".
+     * Quem imprime um número deve consultar `livre_medido()` antes.
+     */
+    size_t recusa_livre_bytes() const { return recusa_livre_bytes_; }
+
+    /** O `recusa_livre_bytes()` veio de uma medição de verdade? */
+    bool recusa_livre_medido() const { return recusa_livre_bytes_ > 0; }
+
+    size_t recusa_total_bytes() const { return recusa_total_bytes_; }
+
     /** O kernel de atenção compilou e está sendo usado. */
     bool gpu_attention() const;
 
@@ -588,6 +624,9 @@ private:
     //: residente de propósito (o cache por tag existe para isso).
     bool stream_device_ = false;
     std::string gpu_refusal_;
+    RecusaGpu recusa_gpu_ = RecusaGpu::Nenhuma;
+    size_t recusa_livre_bytes_ = 0;   // 0 = não medido (ver `recusa_livre_medido`)
+    size_t recusa_total_bytes_ = 0;
 
     // THE f32 COPY OF THE CHECKPOINT, BUILT ONCE AND REUSED.
     //
