@@ -29,6 +29,8 @@ import re
 import secrets
 import threading
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 import numpy as np
@@ -62,6 +64,55 @@ SEM_INFO = (
 
 _noanswer = {"modelo": None, "store": {}}
 _lock = threading.Lock()
+
+# ── A GERAÇÃO PASSA A SER DO sg-core, PELO MESMO CAMINHO DO EMBEDDING ────
+#
+# MEDIDO 2026-12-09, na mesma pergunta ("Em duas frases, o que é a clorofila?"):
+#
+#     men-nano, geração local    538,88 s   (gen=538.88s busca=0.306s)
+#     sg-core, /v1/chat/...        2,10 s   (57 tokens = 0,04 s/token)
+#
+# 256× de diferença, e a causa NÃO é o motor do men-nano estar errado: é ele
+# estar rodando em CPU. O `enable_gpu()` recusa quando o modelo não cabe, e
+# não cabe de fato — o `sg-core` de produção segura 10,7 GB dos 15,5 GB da
+# placa, sobram 4,5 GB, e o Qwen3-4B em bf16 precisa 6,8 GB. A recusa está
+# certa; o arranjo é que estava errado.
+#
+# Dois processos com o MESMO modelo na mesma placa: um na GPU, o outro na CPU
+# por falta dos 2,3 GB que o primeiro segura. Manter o segundo é pagar duas
+# vezes pelo mesmo peso.
+#
+# O caminho já existia no repositório e só não era usado para isto: o
+# embedding vai ao `sg-core` por HTTP desde o §85 (`WNNEX_MEN_EMBED_URL`), com
+# a mesma justificativa — uma segunda cópia do mesmo modelo no processo não
+# paga o que custa. A geração agora usa a mesma regra.
+#
+# O QUE ISSO NÃO MUDA, e é o que importa:
+#   · a busca continua aqui, com o Store e a prova de cada base;
+#   · a política SEM FALLBACK continua aqui — sem trecho, ele nem chama o
+#     modelo, e responde a frase de "não sei";
+#   · é o MESMO modelo e o MESMO checkpoint (`qwen3-4b-instruct-2507`), então
+#     não há resposta de outra origem sendo apresentada como desta;
+#   · sg-core fora do ar = 503 com o motivo. Não existe caminho em que o
+#     men-nano invente uma resposta para não falhar.
+#
+# `WNNEX_MEN_GEN=local` volta ao motor do próprio processo (útil para medir o
+# motor isolado); `WNNEX_MEN_GEN_URL` aponta o sg-core, e o padrão é o desta
+# máquina, igual ao do embedding.
+os.environ.setdefault("WNNEX_MEN_GEN_URL", "http://10.100.0.1:30001")
+GEN_MODO = os.getenv("WNNEX_MEN_GEN", "sg-core").strip().lower()
+GEN_URL = os.environ["WNNEX_MEN_GEN_URL"].rstrip("/")
+GEN_MODELO = os.getenv("WINNEX_MODEL_ID", "qwen3-4b-instruct-2507")
+# O prazo do caminho remoto. O modo local levava 539 s e não tinha prazo
+# nenhum — uma geração travada prendia a requisição do visitante para sempre.
+# 300 s é folga sobre os ~2 s medidos, e curto o bastante para o túnel não
+# deixar o visitante esperando por uma resposta que não vem.
+GEN_TIMEOUT_S = int(os.getenv("WNNEX_MEN_GEN_TIMEOUT", "300"))
+
+# O teto de tokens era um literal `220` repetido no `_generate()`. Com dois
+# caminhos de geração ele passaria a existir em dois lugares, e um deles
+# ficaria para trás — o defeito clássico de constante duplicada.
+MAX_TOKENS = int(os.getenv("WINNEX_MEN_MAX_TOKENS", "220"))
 
 
 # ────────────────────────────────────────────────────────────────────────────
@@ -178,6 +229,39 @@ def _load_stores():
         except Exception as exc:
             log.error("base '%s' falhou ao carregar: %s", nome, exc)
     return _noanswer["store"]
+
+
+def _gerar_no_sg_core(pergunta: str, trechos: list[dict],
+                      max_tokens: int) -> str:
+    """Pede a geração ao sg-core, que já tem o modelo NA GPU.
+
+    O prompt NÃO vai cru: o `/v1/chat/completions` aplica o template do
+    modelo, e mandar o texto já formatado o aplicaria duas vezes. O contexto
+    vira a mensagem de sistema e a pergunta a do usuário — que é a mesma
+    informação que `_montar_prompt()` monta à mão para o caminho local.
+    """
+    ctx = "\n\n".join(
+        f"[{i+1}] ({t['source']}) {t['text']}" for i, t in enumerate(trechos)
+    )
+    corpo = json.dumps({
+        "model": GEN_MODELO,
+        "messages": [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": f"CONTEXTO:\n{ctx}\n\nPERGUNTA: {pergunta}"},
+        ],
+        "max_tokens": max_tokens,
+        "temperature": 0,
+    }).encode()
+
+    # O `urlopen` com timeout é o que impede uma geração travada de segurar a
+    # requisição do visitante para sempre — o modo local levava 539 s e não
+    # tinha prazo nenhum.
+    req = urllib.request.Request(
+        GEN_URL + "/v1/chat/completions", corpo,
+        {"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=GEN_TIMEOUT_S) as r:
+        d = json.load(r)
+    return (d["choices"][0]["message"]["content"] or "").strip()
 
 
 def _generate(prompt: str, max_tokens: int = 220) -> str:
@@ -331,18 +415,24 @@ async def chat(request: Request):
             }
         )
 
-    prompt = _montar_prompt(pergunta, trechos)
     t1 = time.time()
     try:
-        texto = _generate(prompt)
+        if GEN_MODO == "local":
+            # O motor do próprio processo. 539 s medidos com a placa nas mãos
+            # de outro processo — existe para medir o motor isolado.
+            texto = _generate(_montar_prompt(pergunta, trechos), MAX_TOKENS)
+        else:
+            texto = _gerar_no_sg_core(pergunta, trechos, MAX_TOKENS)
     except Exception as exc:
-        log.error("falha na geração ip=%s erro=%s", ip, exc)
+        # Sem resposta de reserva: se o sg-core não responder, o visitante
+        # recebe 503 com o motivo, e não um texto de outra origem.
+        log.error("falha na geração modo=%s ip=%s erro=%s", GEN_MODO, ip, exc)
         raise HTTPException(503, "serviço de inferência indisponível")
     lat_gen = time.time() - t1
 
     log.info(
-        "ok ip=%s trechos=%d busca=%.3fs gen=%.2fs",
-        ip, len(trechos), lat_busca, lat_gen,
+        "ok ip=%s modo=%s trechos=%d busca=%.3fs gen=%.2fs",
+        ip, GEN_MODO, len(trechos), lat_busca, lat_gen,
     )
 
     return JSONResponse(
