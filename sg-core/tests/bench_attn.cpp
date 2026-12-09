@@ -115,9 +115,13 @@ double em_ms(Relogio::time_point a) {
 }
 
 const char* kAttnSrc = R"(
-// Cópia fiel de `attention_device_kv` (forward_gpu.cpp:711), sem o `attention_
+// Cópia fiel de `attention_device_kv` (forward_gpu.cpp:885), sem o `attention_
 // split`. Mantida aqui LITERAL de propósito: se o kernel do motor mudar, este
 // banco tem de mudar junto, ou ele mede outra coisa.
+//
+// ATUALIZADO 2026-12-09: o kernel passou a fazer UMA passada (softmax online)
+// em vez de três. Este banco mede o que o motor executa, então a cópia muda
+// com ele.
 __kernel void attention_f32(
     __global const float* Q, __global const float* K, __global const float* V,
     __global float* O, int seq, int ctx, int nh, int nkv, int hd, int cache_pos)
@@ -131,32 +135,30 @@ __kernel void attention_f32(
     const int lim = pos + 1;
     const __global float* qh = Q + ((size_t)t * nh + h) * hd;
     const float scale = rsqrt((float)hd);
+
+    __global float* oh = O + ((size_t)t * nh + h) * hd;
+    for (int j = 0; j < hd; ++j) oh[j] = 0.0f;
+
     float m = -INFINITY;
-    for (int u = 0; u < lim; ++u) {
-        const __global float* kh = K + ((size_t)u * nkv + kvh) * hd;
-        float s = 0.0f;
-        for (int j = 0; j < hd; ++j) s += qh[j] * kh[j];
-        s *= scale;
-        if (s > m) m = s;
-    }
     float den = 0.0f;
     for (int u = 0; u < lim; ++u) {
         const __global float* kh = K + ((size_t)u * nkv + kvh) * hd;
         float s = 0.0f;
         for (int j = 0; j < hd; ++j) s += qh[j] * kh[j];
-        den += exp(s * scale - m);
-    }
-    const float inv = den > 0.0f ? 1.0f / den : 0.0f;
-    __global float* oh = O + ((size_t)t * nh + h) * hd;
-    for (int j = 0; j < hd; ++j) oh[j] = 0.0f;
-    for (int u = 0; u < lim; ++u) {
-        const __global float* kh = K + ((size_t)u * nkv + kvh) * hd;
-        float s = 0.0f;
-        for (int j = 0; j < hd; ++j) s += qh[j] * kh[j];
-        const float w = exp(s * scale - m) * inv;
+        s *= scale;
+        if (s > m) {
+            const float corr = (m == -INFINITY) ? 0.0f : exp(m - s);
+            den *= corr;
+            for (int j = 0; j < hd; ++j) oh[j] *= corr;
+            m = s;
+        }
+        const float w = exp(s - m);
+        den += w;
         const __global float* vh = V + ((size_t)u * nkv + kvh) * hd;
         for (int j = 0; j < hd; ++j) oh[j] += w * vh[j];
     }
+    const float inv = den > 0.0f ? 1.0f / den : 0.0f;
+    for (int j = 0; j < hd; ++j) oh[j] *= inv;
 }
 )";
 
@@ -239,10 +241,10 @@ int main(int argc, char** argv) {
     const double ms = em_ms(t0) / reps;
 
     // Bytes que o kernel toca. O laço é sobre `lim = cache_pos+1 = ctx`, e
-    // percorre K TRÊS vezes (max, denominador, saída) e V uma vez. É a conta
-    // mínima — o hardware pode fazer mais por causa da granularidade de
-    // transação, mas nunca menos.
-    const double bytes_K = 3.0 * (double)ctx * nkv * hd * 4.0;
+    // desde 2026-12-09 percorre K UMA vez e V uma vez (softmax online). Antes
+    // eram K três vezes e V uma. É a conta mínima — o hardware pode fazer mais
+    // por causa da granularidade de transação, mas nunca menos.
+    const double bytes_K = 1.0 * (double)ctx * nkv * hd * 4.0;
     const double bytes_V = 1.0 * (double)ctx * nkv * hd * 4.0;
     const double bytes = bytes_K + bytes_V;
     const double banda_pico = 448.0;   // GB/s, a mesma referência do bench_gemm

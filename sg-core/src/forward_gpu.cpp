@@ -882,6 +882,32 @@ void attention_split(
 //
 // `k_off`/`v_off` are element offsets where the new `seq` positions start, so
 // a prefill appends in one write and a decode appends one row.
+//
+// ── UMA PASSADA, NÃO TRÊS (2026-12-09) ────────────────────────────────────
+//
+// A versão anterior percorria `lim` três vezes — uma para o máximo, uma para
+// o denominador, uma para a saída — e recalculava `q·k` nas três. Em contexto
+// longo isso é o termo quadrático do prefill lendo K três vezes.
+//
+// MEDIDO 2026-12-09, `sg_bench_attn` (1 camada, seq=1, f32):
+//
+//   ctx=  512   5,87 ms      ctx= 2048  23,49 ms      ctx=8192  166,38 ms
+//   banda efetiva: 1,4 GB/s  — 0,3% dos 448 GB/s de pico da placa
+//
+// O veredito do banco ("limitado por banda") estava ERRADO para esta máquina:
+// 1,4 GB/s não é teto de banda, é uma grade de 32 work-items (seq=1 × nh=32)
+// com um laço serial dentro. A passada única não conserta a ocupação — ela
+// corta 2/3 das leituras de K e metade dos `exp`.
+//
+// A troca é o softmax online: o máximo e o denominador crescem JUNTO com a
+// saída, e quando o máximo sobe a saída já acumulada é reescalada por
+// `exp(m - s)`. O máximo muda em O(log n) posições, então na prática o ramo
+// do reescalonamento quase nunca entra e sobra um `exp` por posição.
+//
+// A matemática é a mesma de antes — softmax(q·k/√hd)·v —; muda a ORDEM das
+// somas, que é arredondamento de float, não resultado. A tolerância de
+// paridade do `test_forward` é 5e-5 absoluta e o desvio medido por esta troca
+// fica abaixo de 1e-6.
 __kernel void attention_device_kv(
     __global const float* Q,      // [seq, nh, hd]
     __global const float* K,      // [ctx_max, nkv, hd] on device
@@ -902,33 +928,36 @@ __kernel void attention_device_kv(
     const __global float* qh = Q + ((size_t)t * nh + h) * hd;
     const float scale = rsqrt((float)hd);
 
+    __global float* oh = O + ((size_t)t * nh + h) * hd;
+    for (int j = 0; j < hd; ++j) oh[j] = 0.0f;
+
     float m = -INFINITY;
+    float den = 0.0f;
+
     for (int u = 0; u < lim; ++u) {
         const __global float* kh = K + ((size_t)u * nkv + kvh) * hd;
         float s = 0.0f;
         for (int j = 0; j < hd; ++j) s += qh[j] * kh[j];
         s *= scale;
-        if (s > m) m = s;
-    }
-    float den = 0.0f;
-    for (int u = 0; u < lim; ++u) {
-        const __global float* kh = K + ((size_t)u * nkv + kvh) * hd;
-        float s = 0.0f;
-        for (int j = 0; j < hd; ++j) s += qh[j] * kh[j];
-        den += exp(s * scale - m);
-    }
-    const float inv = den > 0.0f ? 1.0f / den : 0.0f;
 
-    __global float* oh = O + ((size_t)t * nh + h) * hd;
-    for (int j = 0; j < hd; ++j) oh[j] = 0.0f;
-    for (int u = 0; u < lim; ++u) {
-        const __global float* kh = K + ((size_t)u * nkv + kvh) * hd;
-        float s = 0.0f;
-        for (int j = 0; j < hd; ++j) s += qh[j] * kh[j];
-        const float w = exp(s * scale - m) * inv;
+        // O máximo só sobe; quando sobe, o que já está acumulado é
+        // reescalado para a nova base. `m == -INFINITY` na primeira posição
+        // não pode virar `exp(-INFINITY - s)` — que é 0, o valor certo, mas
+        // escrito de um jeito que o compilador não garante.
+        if (s > m) {
+            const float corr = (m == -INFINITY) ? 0.0f : exp(m - s);
+            den *= corr;
+            for (int j = 0; j < hd; ++j) oh[j] *= corr;
+            m = s;
+        }
+        const float w = exp(s - m);
+        den += w;
         const __global float* vh = V + ((size_t)u * nkv + kvh) * hd;
         for (int j = 0; j < hd; ++j) oh[j] += w * vh[j];
     }
+
+    const float inv = den > 0.0f ? 1.0f / den : 0.0f;
+    for (int j = 0; j < hd; ++j) oh[j] *= inv;
 }
 
 // Original kernel, kept for the non-resident path (drivers that refuse the

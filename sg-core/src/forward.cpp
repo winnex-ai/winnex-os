@@ -1795,8 +1795,22 @@ void ForwardEngine::run_layer(int layer, std::vector<float>& h, int seq_len,
     std::vector<float>& mlp_out = scratch(m_mlp_, (std::size_t)seq_len * H);
     std::vector<float>& gate = scratch(m_gate_, (std::size_t)seq_len * w.inter);
     std::vector<float>& up = scratch(m_up_, (std::size_t)seq_len * w.inter);
+    // ── `d_mlp` NÃO PODE SER UM ScopedTimer AQUI (MEDIDO 2026-12-09) ──────
+    //
+    // Ele era, e o escopo fechava ANTES do `down_proj`. O log saía assim:
+    //
+    //     mlp=0.276 (gate=0.276 ... down=0.155)
+    //
+    // Dois números IDÊNTICOS, e o `down` fora da conta que dizia incluí-lo.
+    // Um campo chamado MLP que mede só gate+up não é arredondamento: é a fase
+    // que se quer comparar — o MLP são dois terços dos parâmetros da camada —
+    // desaparecendo atrás do próprio nome. Falhou calado do mesmo jeito que o
+    // resto desta árvore: o número *parecia* medido.
+    //
+    // O carimbo fica FORA dos dois escopos e a soma é feita quando o `down`
+    // termina, para que `mlp` = gate+up+down de verdade.
+    const auto _t_mlp = std::chrono::steady_clock::now();
     { ScopedTimer _pm(g_phase, g_phase.p_mlp, g_phase.on && seq_len > 1);
-      ScopedTimer _dm(g_phase, g_phase.d_mlp, g_phase.on && seq_len == 1);
       // GATE+UP SEPARADOS DO DOWN. O `d_mlp` cobria os três, e gate+up têm o
       // dobro da saída do down (`2*inter` contra `H`): medidos juntos, não se
       // sabe qual dos dois pede kernel.
@@ -1874,6 +1888,11 @@ void ForwardEngine::run_layer(int layer, std::vector<float>& h, int seq_len,
         }
     }
     }
+    // Fecha o `d_mlp`: gate+up (escopo de cima) + down (este). Só aqui o
+    // número impresso como `mlp=` passa a ser o MLP inteiro.
+    if (g_phase.on && seq_len == 1)
+        g_phase.d_mlp += std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - _t_mlp).count();
     for (int i = 0; i < seq_len * H; ++i) h[i] += mlp_out[i];
 }
 

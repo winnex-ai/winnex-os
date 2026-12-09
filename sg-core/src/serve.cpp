@@ -2759,6 +2759,30 @@ int main(int argc, char** argv) {
         // 16 GB de cópia na subida.
         const std::string caminho_indice = modelo_dir + "/model.safetensors.index.json";
         const std::string caminho_unico = modelo_dir + "/model.safetensors";
+
+        // ── A LISTA DE ARQUIVOS VEM ANTES DO mmap, PARA OS DOIS CASOS ────
+        //
+        // O `mmap` vivia DENTRO do ramo do índice. Um checkpoint de arquivo
+        // ÚNICO caía no `else`, que chamava `Safetensors(path)` — o construtor
+        // que COPIA o payload inteiro para `owned_` (safetensors.cpp:106).
+        //
+        // MEDIDO 2026-12-09 neste servidor, Qwen3-4B (um arquivo de 8,04 GB,
+        // sem `model.safetensors.index.json`):
+        //
+        //   região anônima do processo   8,04 GB
+        //   residente                    2,00 GB
+        //   em swap                      6,04 GB   <- swap do sistema a 98,9%
+        //
+        // São 6 GB de swap presos a um arquivo que o kernel poderia paginar e
+        // DESCARTAR: um `.safetensors` é read-only e limpo sob pressão. A
+        // capacidade existia — `Safetensors::view` — e uma das duas portas não
+        // passava por ela. É a mesma forma do §160, onde `add_shard` estava
+        // pronto e não fiado.
+        //
+        // A lista é construída primeiro e o `mmap` vem depois, um laço só. Não
+        // por elegância: enquanto houver dois caminhos de carga, um deles vai
+        // ficar para trás na próxima correção.
+        std::vector<std::string> arquivos;
         std::ifstream teste_indice(caminho_indice);
         if (teste_indice.good()) {
             // O índice tem `weight_map: {tensor -> arquivo}`. Para carregar
@@ -2767,7 +2791,6 @@ int main(int argc, char** argv) {
             // de cada um.
             std::string bruto((std::istreambuf_iterator<char>(teste_indice)),
                               std::istreambuf_iterator<char>());
-            std::vector<std::string> arquivos;
             {
                 // Extração dos nomes de arquivo do JSON, sem parser: as
                 // entradas são `"<tensor>": "<arquivo>.safetensors"`. Procurar
@@ -2792,7 +2815,20 @@ int main(int argc, char** argv) {
                 throw std::runtime_error("Safetensors: indice de shards em " +
                                          caminho_indice + " nao listou nenhum arquivo");
             std::sort(arquivos.begin(), arquivos.end());   // ordem do índice
-
+        } else {
+            // ── ARQUIVO ÚNICO: A MESMA LISTA, COM UM ELEMENTO ─────────────
+            //
+            // É este ramo que copiava 8,04 GB. Ele deixa de ter caminho
+            // próprio: só decide QUAIS arquivos, e o `mmap` abaixo é o único
+            // que abre alguma coisa.
+            std::ifstream so(caminho_unico);
+            if (!so.good())
+                throw std::runtime_error(
+                    "Safetensors: nem " + caminho_indice + " nem " +
+                    caminho_unico + " existem em " + modelo_dir);
+            arquivos.push_back("model.safetensors");
+        }
+        {
             // Os mmaps vivem enquanto o processo viver: o `Safetensors` guarda
             // ponteiros emprestados. `static` é a forma direta de garantir
             // isso, como o comentário do encoder acima já registra.
@@ -2837,12 +2873,10 @@ int main(int argc, char** argv) {
             }
             pesos_st = std::move(st);
             std::fprintf(stderr,
-                         "[sg-core] pesos: %zu shards, %.2f GB mapeados (mmap), "
+                         "[sg-core] pesos: %zu arquivo(s), %.2f GB mapeados (mmap), "
                          "%zu tensores\n",
                          arquivos.size(), (double)total_bytes / 1e9,
                          pesos_st->count());
-        } else {
-            pesos_st = std::make_unique<winnex_nano::Safetensors>(caminho_unico);
         }
         // ── O ARQUIVO DE CONFIGURAÇÃO SOBREPÕE O QUE O MODELO DECLARA ────
         //
