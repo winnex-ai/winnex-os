@@ -543,6 +543,26 @@ int MinKeep() {
 // Loads a dense f32 projection weight (row-major [out, in]).
 // Prefers ".weight" (dense safetensors); falls back to the GPTQ path
 // (".qweight"/".qzeros"/".scales") if the dense weight is absent.
+//
+// ── O GPTQ SE RECONHECE PELO QUE ELE TEM, NAO PELO QUE FALTA ────────────
+//
+// MEDIDO 2026-12-09: `is_gptq` era `true` sempre que `.weight` NAO existia —
+// isto e', a ausencia de um tensor era lida como a presenca de outro. Com o
+// `Vazio` do `test_recusa` (um `Pesos` que responde `has() == false` para
+// tudo, para nao mapear 8 GB so' para ler uma frase), TODA projecao "não
+// tinha denso", o construtor lancava "model uses GPTQ int4 weights" e o
+// teste abortava com `terminate called after throwing`. Ele nunca chegou a
+// testar nada — o `ctest` da arvore vinha marcando `sg_recusa` como FALHA, e
+// a mensagem de recusa que ele existe para guardar nunca era lida.
+//
+// A causa nao e' do teste: e' a inferencia. Um checkpoint e' GPTQ quando
+// TEM `.qweight`/`.qzeros`/`.scales`. Quando simplesmente nao responde, o
+// honesto e' dizer que nao responde — `load_layer` ja' tem um caminho para
+// "o tensor sumiu" quando o tamanho nao fecha.
+//
+// Duas fontes de pesos convivem aqui (`.wnxf` e o safetensors do HF), e a
+// checagem vale para as duas: `has()` e' a pergunta certa, e agora e' feita
+// sobre o tensor que se procura, nao sobre o que se esperava.
 std::vector<float> load_dense_or_gptq_scales(const Pesos& st,
                                              const std::string& base,
                                              bool& is_gptq) {
@@ -550,10 +570,14 @@ std::vector<float> load_dense_or_gptq_scales(const Pesos& st,
         is_gptq = false;
         return st.to_float(base + ".weight");
     }
-    // GPTQ fallback: dequantize lazily per forward is not supported in the
-    // dense path — the dense engine is the target. If only GPTQ tensors are
-    // present, we still record it so load_layer can error clearly.
-    is_gptq = true;
+    // A pergunta positiva: este tensor E' GPTQ?
+    if (st.has(base + ".qweight") || st.has(base + ".qzeros")) {
+        is_gptq = true;
+        return {};
+    }
+    // Nenhuma das formas. Nao e' GPTQ, e nao e' denso: e' um tensor que esta
+    // fonte nao tem. Deixa `is_gptq` como estava e devolve vazio — quem sabe
+    // decidir o que fazer com a ausencia e' o `load_layer`.
     return {};
 }
 } // namespace
