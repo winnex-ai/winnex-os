@@ -1202,6 +1202,34 @@ void atender(int fd, Motor* motor, const std::string& nome_modelo) {
         // vez de 0 para o painel poder dizer "desconhecido" em vez de mentir.
         std::string livre_json = livre > 0 ? std::to_string(livre) : "null";
         const size_t em_uso = motor->forward->device_bytes_in_use();
+        // ── POR QUE O CONTEXTO UTIL NAO E' O DECLARADO (MEDIDO 2026-12-09) ──
+        //
+        // `/v1/device` devolvia `contexto_tokens: 22203` ao lado de
+        // `contexto_declarado: 262144`, e nada dizia POR QUE os dois diferem.
+        // Um numero menor que o outro, sem causa escrita, e' exatamente a
+        // classe de defeito que esta arvore persegue: o leitor nao sabe se o
+        // 262144 e' um teto de arquitetura que nunca sera alcancado, ou se
+        // algo esta' errado.
+        //
+        // A causa e' fisica e calculavel: cada posicao de contexto custa
+        // `2 x camadas x (nkv*hd) x 4 B` de KV. No Qwen3-4B sao 288 KB por
+        // posicao; 262144 posicoes custariam 75,5 GB de VRAM, que a placa nao
+        // tem. O que cabe e' o que a conta der, e o MENOR entre "cabe na
+        // placa" e "o modelo declara" e' o limite real.
+        //
+        // Os tres campos abaixo tornam a conta auditavel em vez de implicita:
+        // o teto do KV, o custo por posicao, e qual das duas fronteiras venceu.
+        const int kv_cabem = motor->forward->kv_positions_que_cabem();
+        const int declarado = motor->forward->max_context();
+        const int util = std::min(declarado, std::max(1, kv_cabem));
+        const auto& cf = motor->forward->config();
+        const long long kv_por_posicao =
+            2LL * (long long)cf.num_hidden_layers *
+            (long long)(cf.head_dim * cf.num_key_value_heads) *
+            (long long)sizeof(float);
+        // Qual fronteira manda. `kv` = a placa; `declarado` = o config.json.
+        const char* limite = (kv_cabem > 0 && kv_cabem < declarado)
+                                 ? "kv_na_placa" : "declarado_pelo_modelo";
         responder(fd, 200,
                   "{\"ok\":true,"
                   "\"dispositivo\":\"" + json_escape(nome) + "\","
@@ -1211,9 +1239,12 @@ void atender(int fd, Motor* motor, const std::string& nome_modelo) {
                   // CONTABILIZADO, não perguntado ao driver. É o que torna a
                   // barra de VRAM possível na NVIDIA, que não informa o livre.
                   "\"memoria_em_uso_bytes\":" + std::to_string(em_uso) + ","
-                  "\"contexto_tokens\":" +
-                      std::to_string(std::min(motor->forward->max_context(),
-                                              std::max(1, motor->forward->kv_positions_que_cabem()))) + ","
+                  "\"contexto_tokens\":" + std::to_string(util) + ","
+                  // A CONTA, EXPLICITA: o teto do KV, quanto custa cada
+                  // posicao, e qual das duas fronteiras venceu.
+                  "\"contexto_limitado_por\":\"" + limite + "\","
+                  "\"contexto_kv_cabem\":" + std::to_string(kv_cabem) + ","
+                  "\"kv_bytes_por_posicao\":" + std::to_string(kv_por_posicao) + ","
                   "\"contexto_declarado\":" +
                       std::to_string(motor->forward->max_context()) + "}");
         return;
