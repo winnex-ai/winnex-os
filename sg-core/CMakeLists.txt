@@ -246,6 +246,20 @@ if(BUILD_TESTING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_x_factor.cpp
   add_test(NAME sg_x_factor COMMAND test_x_factor)
 endif()
 
+# ── O GOLAY PROVADO POR EXAUSTAO, E NAO POR AUSENCIA DE CORRUPCAO ────────
+#
+# O unico teste de integridade era `test_wnxf` lendo um arquivo INTEGRO e
+# reportando `ruins=0`. Isso nao prova o detector: num arquivo sem corrupcao,
+# um detector que responde "ok" sempre passa igual. O §6.3 do proprio
+# documento chama isto pelo nome — "an invariant that passes by vacuity is not
+# checked, it is memorised". Este teste introduz o erro e verifica que o codigo
+# o encontra, e que ele NAO inventa quando nao pode corrigir.
+if(BUILD_TESTING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_golay.cpp")
+  add_executable(test_golay tests/test_golay.cpp)
+  target_link_libraries(test_golay PRIVATE sg_core)
+  add_test(NAME sg_golay COMMAND test_golay)
+endif()
+
 if(BUILD_TESTING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_weight_balancer.cpp")
   add_executable(test_weight_balancer tests/test_weight_balancer.cpp)
   target_link_libraries(test_weight_balancer PRIVATE sg_core)
