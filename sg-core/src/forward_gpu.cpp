@@ -1173,26 +1173,17 @@ void gemv_bias_int8(
 
     float acc = 0.0f;
     if (row < out_dim) {
+        // `char` COM sinal. Com `uchar` todo peso negativo viraria +128 e a
+        // saida seria um vetor plausivel e errado — o pior tipo de erro.
         __global const char* wr = W + (size_t)row * in_dim;
         __global const float* ar = A;
-        // Passo de 4 para casar a transacao do f32/bf16: 4 bytes por thread
-        // por iteracao, 256 por work-group de 64 lanes — duas linhas de cache.
         const int nv = in_dim >> 2;
         for (int i = lane; i < nv; i += GEMV_WG) {
             const int k = i << 2;
             float4 a = vload4(0, ar + k);
-            // `as_float` NAO serve aqui: o byte e' inteiro COM SINAL (vai de
-            // -127 a 127). `uchar` daria 128..255 para os negativos e a soma
-            // sairia errada por um vies grande e silencioso — o tipo de erro
-            // que passa num teste de "nao deu NaN".
-            const float w0 = (float)wr[k + 0];
-            const float w1 = (float)wr[k + 1];
-            const float w2 = (float)wr[k + 2];
-            const float w3 = (float)wr[k + 3];
-            acc += w0 * a.x + w1 * a.y + w2 * a.z + w3 * a.w;
+            acc += (float)wr[k + 0] * a.x + (float)wr[k + 1] * a.y
+                 + (float)wr[k + 2] * a.z + (float)wr[k + 3] * a.w;
         }
-        // O resto de `in_dim % 4`, que o contrato de despacho ja' exclui —
-        // fica aqui para o kernel nao depender disso em silencio.
         for (int k = (nv << 2); k < in_dim; ++k) acc += (float)wr[k] * ar[k];
         acc *= escala[row];
     }
@@ -1852,6 +1843,21 @@ struct ForwardGpu::Impl {
         for (cl_mem m : to_release) g_api->clReleaseMemObject(m);
         tagged.clear();
         wcache.clear();
+        // ── OS BUFFERS INT8 TAMBEM SAO NOSSOS (CORRIGIDO 2026-12-10) ────
+        //
+        // `tagged_q8` e `tagged_esc` ficaram de fora deste destrutor quando
+        // `matmul_device_int8` nasceu: cada modelo carregado em modo device
+        // vazava o peso quantizado inteiro. No Qwen3-4B sao 4,03 GB que ficam
+        // presos na placa depois do `del eng` — e o sintoma aparece LONGE, como
+        // CL_MEM_OBJECT_ALLOCATION_FAILURE (-4) na terceira carga, que e' o
+        // mesmo sintoma que o comentario acima descreve para `tagged`.
+        //
+        // Sao dois mapas e os valores nao se sobrepoem (um e' byte, o outro e'
+        // float), entao nao ha deduplicacao a fazer entre eles.
+        for (auto& kv : tagged_q8) g_api->clReleaseMemObject(kv.second);
+        tagged_q8.clear();
+        for (auto& kv : tagged_esc) g_api->clReleaseMemObject(kv.second);
+        tagged_esc.clear();
 
         if (ba) g_api->clReleaseMemObject(ba);
         if (bc) g_api->clReleaseMemObject(bc);
@@ -1860,6 +1866,7 @@ struct ForwardGpu::Impl {
         if (k_gemm_bf16) g_api->clReleaseKernel(k_gemm_bf16);
         if (k_gemv) g_api->clReleaseKernel(k_gemv);
         if (k_gemv_bf16) g_api->clReleaseKernel(k_gemv_bf16);
+        if (k_gemv_int8) g_api->clReleaseKernel(k_gemv_int8);
         if (k_attn) g_api->clReleaseKernel(k_attn);
         if (k_attn_split) g_api->clReleaseKernel(k_attn_split);
         if (q_buf) g_api->clReleaseMemObject(q_buf);
@@ -2697,6 +2704,34 @@ void ForwardGpu::matmul_device(const char* tag, const float* A, int seq,
     // A tag precisa existir: quem sobe o peso é `warm_stream_layer()` (chamado
     // por `run_layer` antes da camada), que tem o host à mão. Esta função não
     // recebe ponteiro de host nenhum.
+    //
+    // ── A TAG INT8 RESPONDE AQUI (2026-12-10) ────────────────────────────
+    //
+    // `warm_stream_layer_int8` sobe as sete projecoes pelo `matmul_device_int8`,
+    // que guarda o byte em `tagged_q8` — um mapa separado, porque o formato e'
+    // outro e misturar os dois faria `release_layer` devolver o buffer errado.
+    //
+    // O `run_layer` nao sabe disso: ele pede `L0.q_proj` e espera encontrar. A
+    // primeira versao desta ligacao deixou essa ponte faltando, e o motor
+    // morreu com "weight not resident: L0.q_proj" no primeiro prefill — o
+    // warmup tinha subido o byte, mas ninguem procurava ali.
+    //
+    // O DESPACHO E' PARA O MESMO KERNEL, por dentro: `matmul_device_int8`
+    // recebe o ponteiro do byte, mas aqui o byte ja' e' residente e o host nao
+    // tem mais a matriz. Por isso o caminho aqui e' um GEMV int8 que le a tag
+    // — e nao uma segunda chamada ao publico, que re-subiria 4 bytes por peso.
+    if (tag != nullptr && seq == 1) {
+        auto q8it = impl_->tagged_q8.find(tag);
+        if (q8it != impl_->tagged_q8.end()) {
+            auto escit = impl_->tagged_esc.find(tag);
+            if (escit == impl_->tagged_esc.end())
+                throw std::runtime_error(std::string(
+                    "ForwardGpu: escala int8 ausente para a tag ") + tag);
+            lanca_gemv_int8_tag(q8it->second, escit->second, A, out_dim, in_dim,
+                                bias, C, a_bytes, c_bytes);
+            return;
+        }
+    }
     cl_mem bw = impl_->weight_buffer(nullptr, (size_t)out_dim * in_dim, tag, true);
     const bool is_bf16 = impl_->last_bf16 != 0;
     cl_kernel kern = is_bf16 ? impl_->k_gemm_bf16 : impl_->k_gemm;
@@ -3043,9 +3078,41 @@ void ForwardGpu::release_weights() {
         for (cl_mem x : rel) if (x == m) { dup = true; break; }
         if (!dup) rel.push_back(m);
     }
+    // ── DESCONTAR ANTES DE LIBERAR (CORRIGIDO 2026-12-10) ───────────────
+    //
+    // `bytes_alocados` so' tinha UM `conta(-...)` — o do KV. Todo peso pesado
+    // subia e nunca descia, entao `device_bytes_in_use()` virava um numero que
+    // so' cresce: MEDIDO num prefill+decode de 16 tokens do Qwen3-4B, ele
+    // reportou **33,94 GB** numa placa de 16,62 GB. O `nvidia-smi` mostrava
+    // 516 MiB no mesmo instante.
+    //
+    // A regra do proprio arquivo (comentario do `release_kv`) e' "um numero
+    // que so' cresce e' pior que nenhum, porque parece um vazamento". Este e'
+    // o mesmo defeito, no caminho de PESO — e ele confundiu a validacao do
+    // int8 nesta sessao antes de ser encontrado.
+    //
+    // A conta e' por `CL_MEM_SIZE`, a mesma fonte do `device_weight_bytes()`,
+    // para os dois numeros nao divergirem.
+    auto desconta = [&](cl_mem m) {
+        if (!m) return;
+        size_t bytes = 0;
+        if (g_api->clGetMemObjectInfo(m, CL_MEM_SIZE, sizeof(bytes), &bytes,
+                                      nullptr) == CL_SUCCESS)
+            impl_->conta(-(long long)bytes);
+    };
+    for (cl_mem m : rel) desconta(m);
     for (cl_mem m : rel) g_api->clReleaseMemObject(m);
     impl_->tagged.clear();
     impl_->wcache.clear();
+    // O formato int8 tambem sai: `release_weights()` promete "drop every
+    // weight from the device", e deixar 4,03 GB de byte presos faria o
+    // `device_bytes_in_use()` mentir sobre o que a placa ainda segura.
+    for (auto& kv : impl_->tagged_q8) desconta(kv.second);
+    for (auto& kv : impl_->tagged_q8) g_api->clReleaseMemObject(kv.second);
+    impl_->tagged_q8.clear();
+    for (auto& kv : impl_->tagged_esc) desconta(kv.second);
+    for (auto& kv : impl_->tagged_esc) g_api->clReleaseMemObject(kv.second);
+    impl_->tagged_esc.clear();
     impl_->bf16_cache = -1;
     impl_->declared_total_bytes = 0;
 }
@@ -3077,12 +3144,48 @@ void ForwardGpu::release_layer(int layer) {
     // A tagged cl_mem can also sit in `wcache` under a host pointer when a
     // pointer-cache hit came first; releasing it twice is the kind of double
     // free this file already documents. Deduplicate before releasing.
+    // O mesmo desconto do `release_weights`: um buffer que sai da placa tem de
+    // sair da conta, ou o modo `stream` — que despeja uma camada por vez —
+    // reporta as 36 acumuladas. Ver a nota longa em `release_weights`.
+    auto desconta = [&](cl_mem m) {
+        if (!m) return;
+        size_t bytes = 0;
+        if (g_api->clGetMemObjectInfo(m, CL_MEM_SIZE, sizeof(bytes), &bytes,
+                                      nullptr) == CL_SUCCESS)
+            impl_->conta(-(long long)bytes);
+    };
     for (cl_mem m : rel) {
         for (auto it = impl_->wcache.begin(); it != impl_->wcache.end();) {
             if (it->second.mem == m) it = impl_->wcache.erase(it);
             else ++it;
         }
+        desconta(m);
         g_api->clReleaseMemObject(m);
+    }
+    // ── E O BYTE DA MESMA CAMADA (2026-12-10) ───────────────────────────
+    //
+    // O modo `stream` despeja uma camada antes de subir a proxima. Se os
+    // buffers int8 ficassem de fora, "uma camada por vez" viraria "uma camada
+    // em f32/bf16 MAIS todas as camadas em int8 ja' visitadas" — e o modo que
+    // existe para caber num modelo grande passaria a nao caber. O prefixo e' o
+    // mesmo `L<n>.`, entao a regra de posse e' a mesma.
+    for (auto it = impl_->tagged_q8.begin(); it != impl_->tagged_q8.end();) {
+        if (it->first.compare(0, prefix.size(), prefix) == 0) {
+            desconta(it->second);
+            g_api->clReleaseMemObject(it->second);
+            it = impl_->tagged_q8.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    for (auto it = impl_->tagged_esc.begin(); it != impl_->tagged_esc.end();) {
+        if (it->first.compare(0, prefix.size(), prefix) == 0) {
+            desconta(it->second);
+            g_api->clReleaseMemObject(it->second);
+            it = impl_->tagged_esc.erase(it);
+        } else {
+            ++it;
+        }
     }
 }
 
@@ -3282,6 +3385,27 @@ size_t ForwardGpu::device_weight_bytes() const {
                 == CL_SUCCESS)
             n += bytes;
     }
+    // ── O BYTE INT8 E' PESO TAMBEM (2026-12-10) ─────────────────────────
+    //
+    // MEDIDO antes desta linha: `device_weight_bytes()` somava so' `tagged` e
+    // reportava 0 depois de `matmul_device_int8` ter subido 24,9 MB. Quem usa
+    // esse numero para decidir espaco (`kv_positions_that_fit`, a reserva do
+    // lm_head) estava contando a placa como mais vazia do que ela estava.
+    //
+    // A escala entra: sao `out_dim` floats por projecao, e a pergunta e'
+    // "quanto isto ocupa na placa", nao "quanto pesa o byte".
+    for (auto& kv : impl_->tagged_q8) {
+        size_t bytes = 0;
+        if (g_api->clGetMemObjectInfo(kv.second, CL_MEM_SIZE, sizeof(bytes), &bytes, nullptr)
+                == CL_SUCCESS)
+            n += bytes;
+    }
+    for (auto& kv : impl_->tagged_esc) {
+        size_t bytes = 0;
+        if (g_api->clGetMemObjectInfo(kv.second, CL_MEM_SIZE, sizeof(bytes), &bytes, nullptr)
+                == CL_SUCCESS)
+            n += bytes;
+    }
     return n;
 }
 bool ForwardGpu::weights_are_bf16() const { return impl_ && impl_->bf16_cache > 0; }
@@ -3476,6 +3600,126 @@ bool ForwardGpu::matmul_device_int8(const char* tag, const float* A,
     g_prof.wall_ns += std::chrono::duration<double, std::nano>(
         std::chrono::steady_clock::now() - wall_a).count();
     return true;
+}
+
+// O GEMV INT8 com o peso JA' RESIDENTE. O `bw`/`bes` vieram do warmup; o que
+// esta funcao faz e' o que `matmul_device_int8` faz DEPOIS de subir o peso.
+//
+// Existe separada porque `matmul_device` — o caminho do `run_layer` — nao
+// recebe ponteiro de host: re-subir o byte por token anularia o ganho. O
+// `matmul_device_int8` continua sendo a porta publica (sobe + roda), e esta e'
+// a interna (so' roda).
+//
+// `A` e `C` sao do host, como em `matmul_device`: o decode escreve uma linha
+// de ativacao e le uma linha de saida. O que nao atravessa duas vezes e' W.
+void ForwardGpu::lanca_gemv_int8_tag(void* bw_v, void* bes_v, const float* A,
+                                     int out_dim, int in_dim,
+                                     const float* bias, float* C,
+                                     size_t a_bytes, size_t c_bytes) {
+    if (!impl_ || impl_->k_gemv_int8 == nullptr)
+        throw std::runtime_error("ForwardGpu: kernel int8 indisponivel");
+    // O cabecalho esconde o OpenCL (`void*`); aqui o tipo existe.
+    cl_mem bw = static_cast<cl_mem>(bw_v);
+    cl_mem bes = static_cast<cl_mem>(bes_v);
+    cl_int err = CL_SUCCESS;
+
+    // ── A, C E BIAS: OS MESMOS BUFFERS DE SCRATCH DO CAMINHO FLOAT ─────
+    //
+    // Compartilhar com `matmul_device` e' deliberado: as duas rotas nunca
+    // rodam ao mesmo tempo (uma tag e' int8 OU float), e um conjunto de
+    // scratch a mais seria VRAM a menos para o KV.
+    if (impl_->a_cap < a_bytes) {
+        if (impl_->ba) g_api->clReleaseMemObject(impl_->ba);
+        impl_->ba = g_api->clCreateBuffer(impl_->ctx, CL_MEM_READ_ONLY, a_bytes,
+                                          nullptr, &err);
+        if (err != CL_SUCCESS)
+            throw std::runtime_error("ForwardGpu: buffer A (int8) falhou");
+        impl_->a_cap = a_bytes;
+    }
+    if (impl_->c_cap < c_bytes) {
+        if (impl_->bc) g_api->clReleaseMemObject(impl_->bc);
+        impl_->bc = g_api->clCreateBuffer(impl_->ctx, CL_MEM_WRITE_ONLY, c_bytes,
+                                          nullptr, &err);
+        if (err != CL_SUCCESS)
+            throw std::runtime_error("ForwardGpu: buffer C (int8) falhou");
+        impl_->c_cap = c_bytes;
+    }
+    if (bias) {
+        if (impl_->bias_cap < (size_t)out_dim * sizeof(float) || impl_->bb == nullptr) {
+            if (impl_->bb) g_api->clReleaseMemObject(impl_->bb);
+            impl_->bb = g_api->clCreateBuffer(impl_->ctx, CL_MEM_READ_ONLY,
+                                              (size_t)out_dim * sizeof(float),
+                                              nullptr, &err);
+            if (err != CL_SUCCESS)
+                throw std::runtime_error("ForwardGpu: buffer bias (int8) falhou");
+            impl_->bias_cap = (size_t)out_dim * sizeof(float);
+        }
+        g_api->clEnqueueWriteBuffer(impl_->q, impl_->bb, CL_TRUE, 0,
+                                    (size_t)out_dim * sizeof(float), bias, 0,
+                                    nullptr, nullptr);
+    } else if (impl_->bb == nullptr) {
+        float zero = 0.0f;
+        impl_->bb = g_api->clCreateBuffer(impl_->ctx,
+                                          CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
+                                          sizeof(float), &zero, &err);
+        if (err != CL_SUCCESS)
+            throw std::runtime_error("ForwardGpu: buffer bias (int8) falhou");
+        impl_->bias_cap = sizeof(float);
+    }
+
+    // Bloqueante, pelo mesmo motivo medido em `matmul_device`: `CL_FALSE` aqui
+    // deixou o decode 2,4x mais lento (§ da escrita de A).
+    g_api->clEnqueueWriteBuffer(impl_->q, impl_->ba, CL_TRUE, 0, a_bytes, A, 0,
+                                nullptr, nullptr);
+
+    int has_bias = bias ? 1 : 0;
+    struct Arg { cl_uint idx; size_t sz; const void* p; };
+    const Arg args[] = {
+        {0, sizeof(cl_mem), &impl_->ba},
+        {1, sizeof(cl_mem), &bw},
+        {2, sizeof(cl_mem), &bes},
+        {3, sizeof(cl_mem), &impl_->bb},
+        {4, sizeof(cl_mem), &impl_->bc},
+        {5, sizeof(int), &in_dim},
+        {6, sizeof(int), &out_dim},
+        {7, sizeof(int), &has_bias},
+    };
+    for (const auto& a : args) {
+        err = g_api->clSetKernelArg(impl_->k_gemv_int8, a.idx, a.sz, a.p);
+        if (err != CL_SUCCESS)
+            throw std::runtime_error("ForwardGpu: clSetKernelArg int8(" +
+                                     std::to_string(a.idx) + ") falhou (" +
+                                     std::to_string(err) + ")");
+    }
+    const size_t kGemvWg = 64;
+    const size_t gsz[1] = {(size_t)out_dim * kGemvWg};
+    const size_t lsz[1] = {kGemvWg};
+    cl_event ev = nullptr;
+    const bool prof = g_api->clGetEventProfilingInfo && g_prof.on;
+    err = g_api->clEnqueueNDRangeKernel(impl_->q, impl_->k_gemv_int8, 1, nullptr,
+                                        gsz, lsz, 0, nullptr, prof ? &ev : nullptr);
+    if (err != CL_SUCCESS)
+        throw std::runtime_error("ForwardGpu: enqueue int8 falhou (" +
+                                 std::to_string(err) + ") out=" +
+                                 std::to_string(out_dim) + " in=" +
+                                 std::to_string(in_dim));
+    err = g_api->clEnqueueReadBuffer(impl_->q, impl_->bc, CL_TRUE, 0, c_bytes, C,
+                                     0, nullptr, nullptr);
+    if (err != CL_SUCCESS)
+        throw std::runtime_error("ForwardGpu: leitura int8 falhou (" +
+                                 std::to_string(err) + ")");
+    if (prof && ev) {
+        cl_ulong t0 = 0, t1 = 0;
+        if (g_api->clGetEventProfilingInfo(ev, CL_PROFILING_COMMAND_START,
+                                           sizeof(t0), &t0, nullptr) == CL_SUCCESS &&
+            g_api->clGetEventProfilingInfo(ev, CL_PROFILING_COMMAND_END,
+                                           sizeof(t1), &t1, nullptr) == CL_SUCCESS) {
+            g_prof.kernel_ns += (double)(t1 - t0);
+            g_prof.kernels += 1;
+            g_prof.out_elems += (double)out_dim;
+        }
+    }
+    if (ev && g_api->clReleaseEvent) g_api->clReleaseEvent(ev);
 }
 
 void ForwardGpu::matmul(const float* A, int seq,

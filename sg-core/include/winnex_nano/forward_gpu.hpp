@@ -293,6 +293,23 @@ public:
 
 private:
     struct Impl;
+
+    // ── O GEMV INT8 COM O PESO JA' RESIDENTE (2026-12-10) ───────────────
+    //
+    // `matmul_device_int8` faz duas coisas que aqui ja' estao feitas: sobe o
+    // byte (aqui ele veio no warmup) e calcula as dimensoes. Esta separacao
+    // existe porque `matmul_device` — o caminho que o `run_layer` usa — nao
+    // recebe ponteiro de host e nao pode re-subir o peso por token.
+    //
+    // `bw` e `bes` sao os cl_mem INT8 e da escala, residentes sob a tag.
+    //
+    // `void*` e nao `cl_mem` porque este cabecalho NAO inclui `<CL/cl.h>`: o
+    // motor carrega o OpenCL por `dlopen`, e um tipo do OpenCL aqui obrigaria
+    // todo consumidor a ter os headers. O `static_cast` esta' no .cpp, que e'
+    // o unico lugar onde o tipo existe de verdade.
+    void lanca_gemv_int8_tag(void* bw, void* bes, const float* A, int out_dim,
+                             int in_dim, const float* bias, float* C,
+                             size_t a_bytes, size_t c_bytes);
     Impl* impl_;
 };
 
