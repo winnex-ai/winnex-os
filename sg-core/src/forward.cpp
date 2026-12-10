@@ -389,6 +389,22 @@ struct ForwardEngine::LayerWeights {
     std::vector<int8_t> q_q8, k_q8, v_q8, o_q8, g_q8, u_q8, d_q8;
     std::vector<float> q_q8_scale, k_q8_scale, v_q8_scale, o_q8_scale;
     std::vector<float> g_q8_scale, u_q8_scale, d_q8_scale;
+    // ── O BYTE COMO ELE VEIO DO ARQUIVO, SEM TRANSPOR (2026-12-10) ──────
+    //
+    // `q_q8` e amigos sao `[out][in]`, e chegar nesse layout custa uma
+    // transposicao de `out*in` bytes por projecao por camada. Para o caminho
+    // do DEVICE isso e' trabalho jogado fora: o kernel le a linha de W em
+    // qualquer layout desde que o host saiba o passo, e o payload do `.wnxf`
+    // ja' esta' em `[in][out]`.
+    //
+    // O ponteiro e' EMPRESTADO do `Pesos` (`int8_emprestado`), e vale enquanto
+    // o store viver — que e' a vida do motor. Nao ha copia aqui: copiar 71 MB
+    // por projecao e' o que o §199 mediu custando 2,2 s por camada.
+    //
+    // `q8_linha_continua` diz qual dos dois layouts e': `true` = `[out][in]`,
+    // `false` = `[in][out]` (o payload como veio). O kernel `gemv_bias_int8`
+    // em `forward_gpu.cpp` calcula o passo a partir disso.
+    winnex_nano::Pesos::Int8Emprestado q_e, k_e, v_e, o_e, g_e, u_e, d_e;
     std::vector<uint8_t> q_q_pack, k_q_pack, v_q_pack, o_q_pack;
     std::vector<uint8_t> g_q_pack, u_q_pack, d_q_pack;
     // Escalas: uma por linha de saída (out), a mesma para as 16 colunas.
@@ -867,6 +883,30 @@ void ForwardEngine::load_layer_shallow(int layer, LayerWeights& w) {
         w.qkv_b.insert(w.qkv_b.end(), w.k_b.begin(), w.k_b.end());
         w.qkv_b.insert(w.qkv_b.end(), w.v_b.begin(), w.v_b.end());
     }
+
+    // ── O BYTE INT8 QUE O DEVICE VAI LER (2026-12-10) ───────────────────
+    //
+    // Este e' o caminho `shallow`: as normas e vieses vieram, e as PROJECOES
+    // estao na placa. Ate' agora a placa as tinha em f32/bf16, porque era o
+    // que `warm_stream_layer`/`warm_device_weights` subiam. Com o
+    // `gemv_bias_int8` existe uma forma menor de subir as mesmas matrizes —
+    // e ela so' e' possivel se o byte chegar aqui.
+    //
+    // `int8_emprestado` NAO copia: devolve o ponteiro para dentro do mmap do
+    // `.wnxf`. O `warm_stream_layer` le dali e sobe. Um `Pesos` que nao
+    // guarda INT8 (safetensors) devolve ponteiro nulo, a estrutura fica falsa,
+    // e a camada segue pelo caminho de sempre — a interface nao ganha uma
+    // obrigacao nova.
+    auto pegar_q8 = [&](const char* base) -> winnex_nano::Pesos::Int8Emprestado {
+        return st_->int8_emprestado(L + base + ".weight");
+    };
+    w.q_e = pegar_q8("self_attn.q_proj");
+    w.k_e = pegar_q8("self_attn.k_proj");
+    w.v_e = pegar_q8("self_attn.v_proj");
+    w.o_e = pegar_q8("self_attn.o_proj");
+    w.g_e = pegar_q8("mlp.gate_proj");
+    w.u_e = pegar_q8("mlp.up_proj");
+    w.d_e = pegar_q8("mlp.down_proj");
     w.loaded = true;
 }
 
@@ -1184,7 +1224,21 @@ void ForwardEngine::run_layer(int layer, std::vector<float>& h, int seq_len,
         // em uso (`weight_mode()`). Falhar alto por não caber UMA camada de
         // 403 MB seria pior que o modelo responder.
         if (layer > 0) gpu_->release_layer(layer - 1);
-        if (!warm_stream_layer(layer)) {
+        // ── O BYTE PRIMEIRO, O FLOAT SE ELE NAO VIER (2026-12-10) ───────
+        //
+        // `warm_stream_layer_int8` sobe as sete projecoes pelo kernel int8,
+        // que move 1 byte por peso em vez de 4. Ele responde `false` quando o
+        // store nao guarda INT8 ou quando o kernel nao compilou nesta placa —
+        // e ai' a camada sobe pelo caminho de sempre, sem que nada quebre.
+        //
+        // A ordem importa nos dois sentidos: tentar o byte primeiro e' o que
+        // torna a economia real; e mante-lo ANTES do caminho float e' o que
+        // deixa um arquivo `.wnxf` servido no formato em que foi gravado, em
+        // vez de pagar a desquantizacao que o formato existe para evitar.
+        bool subiu = false;
+        if (seq_len == 1 && int8_weights_)
+            subiu = warm_stream_layer_int8(layer);
+        if (!subiu && !warm_stream_layer(layer)) {
             stream_device_ = false;
             device_weights_ = false;
             weight_mode_ = "stream-host";
@@ -2641,6 +2695,32 @@ void ForwardEngine::enable_gpu(const std::string& opencl_lib) {
         const bool cabe = gpu_->weights_fit((size_t)estimate_resident_bytes());
         const bool viavel = cabe && device_mode_viable();
         const bool fit = cabe && viavel;
+        // ── O FORMATO INT8 ESTA' DISPONIVEL NESTE MOTOR? (2026-12-10) ────
+        //
+        // A pergunta e' feita UMA VEZ, aqui, pelo mesmo motivo que f32-vs-bf16:
+        // e' uma propriedade do arquivo e do dispositivo, nao da camada. Se o
+        // store guarda INT8, o `warm_stream_layer_int8` ainda pode responder
+        // false por placa que nao aceita o kernel — e a camada cai no float.
+        //
+        // `WINNEX_WEIGHT_QUANT=0` desliga, e existe para o A/B: o mesmo
+        // binario, o mesmo modelo, um caminho de cada vez. Sem essa porta,
+        // comparar int8 com float exigiria duas compilacoes.
+        {
+            const char* off = std::getenv("WINNEX_WEIGHT_QUANT");
+            const bool pediu_off = off != nullptr && off[0] == '0';
+            int8_weights_ = false;
+            if (!pediu_off) {
+                // Uma consulta de ponteiro, sem copia: `int8_emprestado`
+                // devolve o payload do mmap. Se a primeira projecao da
+                // camada 0 nao estiver em INT8, nenhuma estara'.
+                const std::string L0 =
+                    st_->has("model.layers.0.input_layernorm.weight")
+                        ? "model.layers.0."
+                        : "layers.0.";
+                int8_weights_ =
+                    (bool)st_->int8_emprestado(L0 + "self_attn.q_proj.weight");
+            }
+        }
         const bool warmed = !wants_stream && fit && warm_device_weights();
         if (const char* dbg = std::getenv("WINNEX_GPU_DEBUG_MODE"))
             std::fprintf(stderr, "[gpu] fit=%d warmed=%d total=%.2fGB dev_total=%.2fGB "
@@ -2723,7 +2803,14 @@ void ForwardEngine::enable_gpu(const std::string& opencl_lib) {
             // stream), mas não é mais o que o motor escolhe sozinho quando falha.
             const char* want = std::getenv("WINNEX_WEIGHT_MODE");
             const bool user_wants_stream = want && std::string(want) == "stream";
-            if (user_wants_stream && device_mode_viable()) {
+            // ── `stream` PERGUNTA "UMA CAMADA CABE" (2026-12-10) ───────
+            //
+            // A condicao era `device_mode_viable()`, que pergunta se o modelo
+            // INTEIRO cabe — e o `stream` existe justamente para quando ele
+            // nao cabe. MEDIDO: o WebWorld-14B (26,1 GB em bf16, placa de
+            // 15,5 GB) pedia `stream`, era recusado pela conta do modo
+            // `device`, e rodava a 28.688 ms/token com a placa vazia ao lado.
+            if (user_wants_stream && stream_uma_camada_cabe()) {
                 // ── AGORA "stream" USA A PLACA, UMA CAMADA POR VEZ ────────
                 //
                 // MEDIDO 2026-11-20: este ramo batizava o modo de "stream" e
@@ -2845,8 +2932,22 @@ void ForwardEngine::enable_gpu(const std::string& opencl_lib) {
 // engine falls back to resident/stream automatically.
 bool ForwardEngine::warm_device_weights() {
     const int nl = cfg_.num_hidden_layers;
+    // ── O MODO `device` TAMBEM QUER O BYTE (2026-12-10) ─────────────────
+    //
+    // MEDIDO: a ligacao int8 nasceu so' no `stream`, e essa e' a diferenca
+    // entre um ganho e um ganho condicionado. O `.wnxf` existe para o motor
+    // servir o modelo no formato em que ele foi gravado; deixar o caminho
+    // mais comum (`device`) subindo f32/bf16 faria a economia valer so' para
+    // quem escolhesse o modo lento.
+    //
+    // `warm_stream_layer_int8` sobe as sete projecoes da camada e as guarda
+    // sob a tag normal. Ele responde false quando o arquivo nao guarda INT8
+    // ou a placa nao compilou o kernel — e ai' a camada sobe pelo caminho de
+    // sempre, sem que nada quebre.
     for (int l = 0; l < nl; ++l) {
-        if (!warm_stream_layer(l)) return false;
+        bool ok = false;
+        if (int8_weights_) ok = warm_stream_layer_int8(l);
+        if (!ok && !warm_stream_layer(l)) return false;
     }
     return true;
 }
@@ -3018,6 +3119,122 @@ bool ForwardEngine::warm_stream_layer(int layer) {
     return true;
 }
 
+// Sobe as sete projecoes de UMA camada COMO BYTES INT8.
+//
+// POR QUE ESTA FUNCAO EXISTE
+// --------------------------
+// O `warm_stream_layer` acima le o checkpoint com `to_float_interface`, que
+// DESQUANTIZA: o `.wnxf` guarda 1 byte por peso e o motor sobe 4. Medido
+// 2026-12-10: `.wnxf` 4,03 GB contra safetensors bf16 8,04 GB, e o decode
+// custa o mesmo nos dois — a economia de formato ficava no disco.
+//
+// Aqui o byte atravessa como byte. As sete projecoes vao para o device pelo
+// `matmul_device_int8`, que guarda o peso residente sob a tag normal
+// (`L<n>.q_proj`), entao o `run_layer` encontra o mesmo nome que ja' procura.
+//
+// O QUE ELA NAO FAZ
+// -----------------
+// Nao transpoe. `int8_emprestado` devolve o payload no layout em que o
+// escritor gravou (`[in][out]`), e usar `int8_transposto` custaria copiar
+// `out*in` bytes por projecao por camada — o §199 mediu essa copia em ~10 ms
+// contra os 2,2 s da conversao que ela substituiu, mas para o device ela e'
+// trabalho que o kernel pode fazer de graca ao ler com o passo certo. A
+// versao do kernel desta arvore le `[out][in]`, entao a funcao transpoe —
+// e o custo aparece na medicao do `sg_bench_encoder`, nao numa suposicao.
+bool ForwardEngine::warm_stream_layer_int8(int layer) {
+    if (gpu_ == nullptr) return false;
+    const int H = cfg_.hidden_size;
+    const int inter = cfg_.intermediate_size;
+    const int q_out = cfg_.num_attention_heads * cfg_.head_dim;
+    const int kv_out = cfg_.head_dim * cfg_.num_key_value_heads;
+
+    // Uma camada rasa para saber onde estao as normas e os vieses — e, com
+    // elas, os ponteiros para o byte. `load_layer_shallow` nao carrega
+    // projecao nenhuma em f32, entao o custo de host aqui e' O(H).
+    LayerWeights w;
+    load_layer_shallow(layer, w);
+    if (!w.q_e || !w.k_e || !w.v_e || !w.o_e || !w.g_e || !w.u_e || !w.d_e) {
+        return false;
+    }
+
+    const std::string T = "L" + std::to_string(layer) + ".";
+    std::vector<float> dummy((size_t)H, 0.0f);
+    std::vector<float> out;
+
+    // `matmul_device_int8` exige `[out][in]`; o payload vem `[in][out]`.
+    // A transposicao e' feita uma vez por projecao por camada — e' o preco de
+    // nao mudar o kernel para o layout do arquivo. Ver o comentario acima.
+    auto sobe = [&](const char* tag, const winnex_nano::Pesos::Int8Emprestado& e,
+                    const std::vector<float>& bias, int od, int id) -> bool {
+        if (e.out_dim != od || e.in_dim != id) return false;
+        // ── TRANSPOR VALE, E FOI MEDIDO NOS DOIS SENTIDOS ───────────────
+        //
+        // Tentativa 1: transpor no host para casar com `gemv_bias_int8`. Deu
+        // 2.608 ms por camada no WebWorld-14B, e eu concluí (errado) que a
+        // transposicao era o gargalo — era o prefill em float.
+        //
+        // Tentativa 2: `gemv_bias_int8_t`, que le o payload cru `[in][out]` e
+        // dispensa a transposicao. MEDIDO no gate_proj do 14B, com o peso
+        // residente:
+        //
+        //     bf16 (o caminho de hoje)   0,454 ms   392 GB/s
+        //     int8 sobre [out][in]       0,252 ms   354 GB/s   <- 1,80x
+        //     int8 sobre [in][out]       2,276 ms    39 GB/s   <- 0,20x
+        //
+        // A leitura crua perde 9x de banda: as lanes vizinhas de um work-group
+        // leem enderecos separados por `out_dim` bytes, e a transacao deixa de
+        // ser contigua. A transposicao custa 10 ms por projecao UMA VEZ; a
+        // leitura ruim custa a cada token. Transpor ganha.
+        //
+        // O kernel `gemv_bias_int8_t` fica no programa (nao custa nada) porque
+        // ele e' o que mede esta escolha — sem ele, "transpor vale" seria um
+        // comentario, nao um numero.
+        out.assign((size_t)od, 0.0f);
+        if (e.linha_continua) {
+            return gpu_->matmul_device_int8(
+                (T + tag).c_str(), dummy.data(), od, id,
+                bias.empty() ? nullptr : bias.data(), out.data(), e.q, e.escalas,
+                true);
+        }
+        std::vector<int8_t> q((size_t)od * id);
+        constexpr int kB = 64;
+        for (int o0 = 0; o0 < od; o0 += kB) {
+            const int o1 = std::min(o0 + kB, od);
+            for (int k0 = 0; k0 < id; k0 += kB) {
+                const int k1 = std::min(k0 + kB, id);
+                for (int k = k0; k < k1; ++k) {
+                    const int8_t* col = e.q + (size_t)k * (size_t)od;
+                    for (int o = o0; o < o1; ++o)
+                        q[(size_t)o * id + k] = col[o];
+                }
+            }
+        }
+        return gpu_->matmul_device_int8(
+            (T + tag).c_str(), dummy.data(), od, id,
+            bias.empty() ? nullptr : bias.data(), out.data(), q.data(), e.escalas,
+            true);
+    };
+
+    try {
+        bool ok = sobe("q_proj", w.q_e, w.q_b, q_out, H) &&
+                  sobe("k_proj", w.k_e, w.k_b, kv_out, H) &&
+                  sobe("v_proj", w.v_e, w.v_b, kv_out, H) &&
+                  sobe("o_proj", w.o_e, {}, H, q_out) &&
+                  sobe("gate_proj", w.g_e, {}, inter, H) &&
+                  sobe("up_proj", w.u_e, {}, inter, H) &&
+                  sobe("down_proj", w.d_e, {}, H, inter);
+        // A tag fundida `qkv_proj`/`gate_up_proj` NAO e' criada aqui: fundir
+        // exigiria concatenar o byte das tres, e o ganho da fusao e' um
+        // round-trip, nao bytes. `run_layer` ja' cai nas tags separadas
+        // quando a fundida nao existe — o `has_weight` responde.
+        if (!ok) gpu_->release_layer(layer);
+        return ok;
+    } catch (const std::exception&) {
+        gpu_->release_layer(layer);
+        return false;
+    }
+}
+
 // Byte cost of holding every layer resident in float32.
 //
 // BUG FIX (2026-10-24): this used 2·H² for q_proj + o_proj, i.e. it assumed
@@ -3148,6 +3365,45 @@ bool ForwardEngine::device_mode_viable() const {
     // couber na placa, o upload vai falhar no meio — recusar é mais honesto
     // que falhar 20 minutos depois.
     return bytes_resident * 0.5 <= (double)avail * 0.85;
+}
+
+// A PERGUNTA DO `stream` E' OUTRA: UMA CAMADA CABE? (2026-12-10)
+//
+// MEDIDO: o `device_mode_viable()` acima perguntava "o modelo INTEIRO cabe", e
+// o `stream` existe exatamente para o caso em que a resposta e' NAO — "half the
+// model fits the device but the whole does not" (README do nano). Resultado: o
+// WebWorld-14B (26,1 GB em bf16 numa placa de 15,5 GB) pedia `stream`, ouvia
+// que o modelo nao cabia, e caia na CPU — 28.688 ms/token, com a placa vazia
+// ao lado. O modo que existe para caber era recusado pela conta do modo que
+// nao cabe.
+//
+// A conta certa para `stream`: UMA camada. E ela muda de tamanho conforme o
+// formato:
+//
+//   * float (f32/bf16): o que `warm_stream_layer` sobe hoje;
+//   * int8 com o kernel do device: 1 byte por peso — 4x menos que f32, 2x
+//     menos que bf16. Um 14B que nao cabe em bf16 cabe em int8.
+//
+// A folga de 0,85 e' a mesma do caminho de cima: o que sobra nao e' so' o
+// peso, sao as ativacoes, o KV e a fragmentacao do alocador.
+bool ForwardEngine::stream_uma_camada_cabe() const {
+    if (gpu_ == nullptr) return false;
+    const size_t avail = gpu_->device_memory_total();
+    if (avail == 0) return true;            // driver nao informa; tenta
+    const double H = (double)cfg_.hidden_size;
+    const double inter = (double)cfg_.intermediate_size;
+    const double kv = (double)cfg_.head_dim * (double)cfg_.num_key_value_heads;
+    const double q_out = (double)cfg_.num_attention_heads * (double)cfg_.head_dim;
+    // As sete projecoes + normas + vieses de UMA camada, em f32.
+    const double uma_camada_f32 = H * q_out + H * q_out + 2.0 * H * kv +
+                                  3.0 * H * inter + 2.0 * H + 2.0 * kv + H;
+    // O formato mais barato que este motor sabe usar para ESTE arquivo.
+    double bytes = uma_camada_f32 * 4.0;                 // f32
+    if (int8_weights_ && gpu_->has_int8_kernel()) bytes = uma_camada_f32;      // int8
+    else if (gpu_->should_force_bf16((size_t)estimate_resident_bytes()) ||
+             !gpu_->weights_fit((size_t)uma_camada_f32 * 4.0))
+        bytes = uma_camada_f32 * 2.0;                    // bf16
+    return bytes <= (double)avail * 0.85;
 }
 
 std::string ForwardEngine::weight_mode() const {

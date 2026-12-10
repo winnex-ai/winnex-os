@@ -43,12 +43,14 @@
 
 #include <cstdio>
 #include <cmath>
+#include <memory>
 #include <cstdlib>
 #include <vector>
 #include <algorithm>
 #include "winnex_nano/forward.hpp"
 #include "winnex_nano/forward_gpu.hpp"
 #include "winnex_nano/safetensors.hpp"
+#include "winnex_nano/wnxf.hpp"
 using namespace winnex_nano;
 
 static void comparar(const char* rotulo, const std::vector<float>& ref,
@@ -81,7 +83,28 @@ int main(int argc, char** argv) {
     const int passos = argc > 2 ? std::atoi(argv[2]) : 24;
 
     auto cfg = load_config(dir + "/config.json");
-    Safetensors st(dir + "/model.safetensors");
+    // ── O `.wnxf` TAMBEM E' UM MODELO (2026-12-10) ──────────────────────
+    //
+    // MEDIDO nesta sessao: o teste abria SEMPRE `model.safetensors`. Passado o
+    // diretorio de um `.wnxf`, ele lia o safetensors se houvesse um ao lado, e
+    // falhava se nao houvesse — entao a paridade do caminho INT8 nao era
+    // medida por ninguem. O `serve.cpp` ja' escolhe pelo arquivo ("se
+    // `model.wnxf` existe, ele e' o modelo"); o teste tem de escolher igual,
+    // ou mede um caminho que o produto nao usa.
+    const std::string dir_wnxf = dir + "/model.wnxf";
+    const bool usa_wnxf = [&] {
+        std::FILE* f = std::fopen(dir_wnxf.c_str(), "rb");
+        if (f) { std::fclose(f); return true; }
+        return false;
+    }();
+    std::unique_ptr<Safetensors> st_sf;
+    std::unique_ptr<Wnxf> st_wx;
+    if (usa_wnxf) st_wx = std::make_unique<Wnxf>(dir_wnxf);
+    else          st_sf = std::make_unique<Safetensors>(dir + "/model.safetensors");
+    const Pesos& st = usa_wnxf ? static_cast<const Pesos&>(*st_wx)
+                               : static_cast<const Pesos&>(*st_sf);
+    printf("pesos: %s\n", usa_wnxf ? "model.wnxf (formato proprio)"
+                                   : "model.safetensors");
 
     // Prompt com texto real, não ids aleatórios: a corrupção medida é
     // semântica, e um id aleatório no vocabulário produz um estado que o

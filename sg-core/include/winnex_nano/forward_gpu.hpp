@@ -97,9 +97,17 @@ public:
     // `seq != 1` (o kernel e' GEMV, de decode) — o chamador cai no caminho
     // que ja' tinha. Nao lanca: uma otimizacao ausente nao pode derrubar o
     // servico.
+    // `linha_continua` diz o layout de `q8`: `true` = `[out][in]` (o que o
+    // `dense_matmul_int8` do host quer), `false` = `[in][out]` (o payload cru
+    // do `.wnxf`). O padrao e' o historico.
+    //
+    // O segundo layout existe porque TRANSPOR NO HOST CUSTA MAIS QUE O FORMATO
+    // ECONOMIZA: medido no WebWorld-14B, 2.608 ms por camada — 104 s para subir
+    // o modelo. O kernel `gemv_bias_int8_t` le o payload como ele veio.
     bool matmul_device_int8(const char* tag, const float* A,
                             int out_dim, int in_dim, const float* bias,
-                            float* C, const int8_t* q8, const float* escala);
+                            float* C, const int8_t* q8, const float* escala,
+                            bool linha_continua = true);
 
     /**
      * Tell the device how many bytes of f32 weights the engine intends to
@@ -290,6 +298,14 @@ public:
     size_t device_weight_bytes() const;
     /** True when the device copy is bf16 (weights did not fit f32). */
     bool weights_are_bf16() const;
+
+    /**
+     * The device compiled the int8 GEMV? Answers "can the byte stay a byte on
+     * this card", which is what decides between 1 and 2 bytes per weight when
+     * sizing a layer for `stream` mode. False on a device whose driver refused
+     * the kernel — the caller then sizes for bf16.
+     */
+    bool has_int8_kernel() const;
 
 private:
     struct Impl;

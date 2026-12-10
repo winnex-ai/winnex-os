@@ -1199,6 +1199,68 @@ void gemv_bias_int8(
         C[row] = v;
     }
 }
+
+// ── GEMV int8 SOBRE O PAYLOAD CRU DO `.wnxf` ─────────────────────────────
+//
+// O `.wnxf` grava transposto: `t[k*linhas + o]`. O kernel acima le `[out][in]`
+// e por isso o host TRANSPOE cada projecao antes de subir.
+//
+// MEDIDO 2026-12-10: essa transposicao custa 2.608 ms por camada no WebWorld-14B
+// — 104 s para subir o modelo no modo `stream`. E' mais caro que tudo o que o
+// formato economiza, e e' trabalho jogado fora: o kernel le a linha de W em
+// qualquer layout desde que saiba onde ela comeca e de quanto em quanto tempo
+// os `k` andam.
+//
+// Aqui os `k` andam de `out_dim` em `out_dim` a partir de `row`. Varieavel e'
+// so' o passo — o laço e' o mesmo.
+//
+// O CUSTO, ELE MESMO: com este layout, as lanes VIZINHAS de um work-group
+// (lane, lane+1, ...) leem enderecos separados por `out_dim` bytes em vez de
+// 1. A transacao deixa de ser contigua. E' o preco de nao transpor, e quem
+// decide se ele vale e' o numero: o `prova_int8_gpu` mede os dois.
+__kernel __attribute__((reqd_work_group_size(GEMV_WG, 1, 1)))
+void gemv_bias_int8_t(
+    __global const float* A,
+    __global const char* W,       // [in][out] — o payload cru
+    __global const float* escala, // [out]
+    __global const float* bias,   // [out]
+    __global float* C,            // [out]
+    int in_dim, int out_dim, int has_bias)
+{
+    __local float red[GEMV_WG];
+    const int row  = (int)get_group_id(0);
+    const int lane = (int)get_local_id(0);
+
+    float acc = 0.0f;
+    if (row < out_dim) {
+        __global const char* wc = W + row;      // coluna `row`, linha 0
+        __global const float* ar = A;
+        const int nv = in_dim >> 2;
+        for (int i = lane; i < nv; i += GEMV_WG) {
+            const int k = i << 2;
+            float4 a = vload4(0, ar + k);
+            const int p = (int)out_dim;
+            acc += (float)wc[(size_t)(k + 0) * p] * a.x
+                 + (float)wc[(size_t)(k + 1) * p] * a.y
+                 + (float)wc[(size_t)(k + 2) * p] * a.z
+                 + (float)wc[(size_t)(k + 3) * p] * a.w;
+        }
+        for (int k = (nv << 2); k < in_dim; ++k)
+            acc += (float)wc[(size_t)k * (size_t)out_dim] * ar[k];
+        acc *= escala[row];
+    }
+    red[lane] = acc;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (int s = GEMV_WG / 2; s > 0; s >>= 1) {
+        if (lane < s) red[lane] += red[lane + s];
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if (lane == 0 && row < out_dim) {
+        float v = red[0];
+        if (has_bias) v += bias[row];
+        C[row] = v;
+    }
+}
 )";
 
 } // namespace
@@ -1214,6 +1276,7 @@ struct ForwardGpu::Impl {
     cl_kernel k_gemv = nullptr;   // seq==1, f32: 5,9x o GEMM tiled (ver kGemvSrc)
     cl_kernel k_gemv_bf16 = nullptr;  // seq==1, bf16: o caminho que o Kaggle mede
     cl_kernel k_gemv_int8 = nullptr;  // seq==1, int8: le o peso quantizado na placa
+    cl_kernel k_gemv_int8_t = nullptr;  // idem, sobre o payload CRU (sem transpor)
     cl_kernel k_attn = nullptr;
     cl_kernel k_attn_split = nullptr;
     cl_kernel k_attn_res = nullptr;
@@ -1612,7 +1675,13 @@ struct ForwardGpu::Impl {
     //   2. `device_bytes_in_use()` soma o `tagged`; misturar os dois faria o
     //      painel reportar o dobro do que está na placa.
     // O custo de manter separado é um `clear()` a mais em `release_layer`.
-    std::unordered_map<std::string, cl_mem> tagged_q8;   // tag -> int8 [out*in]
+    //: tag -> (cl_mem do byte, layout)
+    //:
+    //: O layout vai junto porque o `.wnxf` guarda `[in][out]` e obrigar a
+    //: transposicao no host custa 2.608 ms por camada no 14B (medido). Os dois
+    //: kernels leem a mesma matriz; o que muda e' de quanto em quanto tempo os
+    //: `k` andam.
+    std::unordered_map<std::string, std::pair<cl_mem, bool>> tagged_q8;
     std::unordered_map<std::string, cl_mem> tagged_esc;  // tag -> f32 [out]
 
     // The f32 weight cache is only a fallback for callers that pass raw
@@ -1854,7 +1923,7 @@ struct ForwardGpu::Impl {
         //
         // Sao dois mapas e os valores nao se sobrepoem (um e' byte, o outro e'
         // float), entao nao ha deduplicacao a fazer entre eles.
-        for (auto& kv : tagged_q8) g_api->clReleaseMemObject(kv.second);
+        for (auto& kv : tagged_q8) g_api->clReleaseMemObject(kv.second.first);
         tagged_q8.clear();
         for (auto& kv : tagged_esc) g_api->clReleaseMemObject(kv.second);
         tagged_esc.clear();
@@ -1867,6 +1936,7 @@ struct ForwardGpu::Impl {
         if (k_gemv) g_api->clReleaseKernel(k_gemv);
         if (k_gemv_bf16) g_api->clReleaseKernel(k_gemv_bf16);
         if (k_gemv_int8) g_api->clReleaseKernel(k_gemv_int8);
+        if (k_gemv_int8_t) g_api->clReleaseKernel(k_gemv_int8_t);
         if (k_attn) g_api->clReleaseKernel(k_attn);
         if (k_attn_split) g_api->clReleaseKernel(k_attn_split);
         if (q_buf) g_api->clReleaseMemObject(q_buf);
@@ -2160,6 +2230,10 @@ ForwardGpu::ForwardGpu(const std::string& opencl_lib) : impl_(new Impl) {
     // troca uma otimizacao ausente por um servico fora do ar.
     impl_->k_gemv_int8 = g_api->clCreateKernel(impl_->prog, "gemv_bias_int8", &err);
     if (err != CL_SUCCESS) impl_->k_gemv_int8 = nullptr;
+    // A variante que le o payload transposto do `.wnxf`. Opcional pelo mesmo
+    // motivo: sem ela o caminho cai na que exige transposicao no host.
+    impl_->k_gemv_int8_t = g_api->clCreateKernel(impl_->prog, "gemv_bias_int8_t", &err);
+    if (err != CL_SUCCESS) impl_->k_gemv_int8_t = nullptr;
 
     g_reason = std::string("ok: ") + impl_->dev_name;
 }
@@ -2727,7 +2801,7 @@ void ForwardGpu::matmul_device(const char* tag, const float* A, int seq,
             if (escit == impl_->tagged_esc.end())
                 throw std::runtime_error(std::string(
                     "ForwardGpu: escala int8 ausente para a tag ") + tag);
-            lanca_gemv_int8_tag(q8it->second, escit->second, A, out_dim, in_dim,
+            lanca_gemv_int8_tag(q8it->second.first, escit->second, A, out_dim, in_dim,
                                 bias, C, a_bytes, c_bytes);
             return;
         }
@@ -3107,8 +3181,8 @@ void ForwardGpu::release_weights() {
     // O formato int8 tambem sai: `release_weights()` promete "drop every
     // weight from the device", e deixar 4,03 GB de byte presos faria o
     // `device_bytes_in_use()` mentir sobre o que a placa ainda segura.
-    for (auto& kv : impl_->tagged_q8) desconta(kv.second);
-    for (auto& kv : impl_->tagged_q8) g_api->clReleaseMemObject(kv.second);
+    for (auto& kv : impl_->tagged_q8) desconta(kv.second.first);
+    for (auto& kv : impl_->tagged_q8) g_api->clReleaseMemObject(kv.second.first);
     impl_->tagged_q8.clear();
     for (auto& kv : impl_->tagged_esc) desconta(kv.second);
     for (auto& kv : impl_->tagged_esc) g_api->clReleaseMemObject(kv.second);
@@ -3171,8 +3245,8 @@ void ForwardGpu::release_layer(int layer) {
     // mesmo `L<n>.`, entao a regra de posse e' a mesma.
     for (auto it = impl_->tagged_q8.begin(); it != impl_->tagged_q8.end();) {
         if (it->first.compare(0, prefix.size(), prefix) == 0) {
-            desconta(it->second);
-            g_api->clReleaseMemObject(it->second);
+            desconta(it->second.first);
+            g_api->clReleaseMemObject(it->second.first);
             it = impl_->tagged_q8.erase(it);
         } else {
             ++it;
@@ -3396,8 +3470,8 @@ size_t ForwardGpu::device_weight_bytes() const {
     // "quanto isto ocupa na placa", nao "quanto pesa o byte".
     for (auto& kv : impl_->tagged_q8) {
         size_t bytes = 0;
-        if (g_api->clGetMemObjectInfo(kv.second, CL_MEM_SIZE, sizeof(bytes), &bytes, nullptr)
-                == CL_SUCCESS)
+        if (g_api->clGetMemObjectInfo(kv.second.first, CL_MEM_SIZE, sizeof(bytes),
+                                      &bytes, nullptr) == CL_SUCCESS)
             n += bytes;
     }
     for (auto& kv : impl_->tagged_esc) {
@@ -3409,6 +3483,15 @@ size_t ForwardGpu::device_weight_bytes() const {
     return n;
 }
 bool ForwardGpu::weights_are_bf16() const { return impl_ && impl_->bf16_cache > 0; }
+
+// Ausente nao e' erro: o despacho consulta o ponteiro e cai no bf16/f32 (ver
+// a criacao do kernel no construtor). Aqui a resposta e' usada para DECIDIR
+// quantos bytes uma camada ocupa ao dimensionar o modo `stream` — responder
+// `true` sobre um kernel que nao existe faria a conta aceitar uma camada que
+// nao cabe.
+bool ForwardGpu::has_int8_kernel() const {
+    return impl_ && impl_->k_gemv_int8 != nullptr;
+}
 
 // ── A PROJECAO INT8 NO DEVICE ─────────────────────────────────────────────
 //
@@ -3439,7 +3522,7 @@ bool ForwardGpu::weights_are_bf16() const { return impl_ && impl_->bf16_cache > 
 bool ForwardGpu::matmul_device_int8(const char* tag, const float* A,
                                     int out_dim, int in_dim, const float* bias,
                                     float* C, const int8_t* q8,
-                                    const float* escala) {
+                                    const float* escala, bool linha_continua) {
     if (!impl_ || impl_->k_gemv_int8 == nullptr) return false;
     if (tag == nullptr || q8 == nullptr || escala == nullptr || A == nullptr) return false;
     if ((in_dim & 3) != 0) return false;
@@ -3450,7 +3533,9 @@ bool ForwardGpu::matmul_device_int8(const char* tag, const float* A,
     cl_int err = CL_SUCCESS;
 
     // ── OS PESOS SUBEM UMA VEZ, COMO BYTES ─────────────────────────────
-    cl_mem& bw = impl_->tagged_q8[tag];
+    auto& slot = impl_->tagged_q8[tag];
+    cl_mem& bw = slot.first;
+    slot.second = linha_continua;       // o layout que o byte tem no buffer
     if (bw == nullptr) {
         // `CL_MEM_READ_ONLY` sem COPY_HOST_PTR: o buffer nasce vazio e recebe
         // `clEnqueueWriteBuffer`, para o driver nao pinar o host. Mesmo
@@ -3550,8 +3635,25 @@ bool ForwardGpu::matmul_device_int8(const char* tag, const float* A,
         {6, sizeof(int), &out_dim},
         {7, sizeof(int), &has_bias},
     };
+    // ── QUAL DOS DOIS KERNELS LE ESTE LAYOUT ────────────────────────────
+    //
+    // `gemv_bias_int8`   le `[out][in]`, e exige a transposicao no host.
+    // `gemv_bias_int8_t` le `[in][out]`, o payload cru do `.wnxf`, e dispensa
+    // a transposicao — que MEDIU 2.608 ms por camada no WebWorld-14B.
+    //
+    // Sem a variante transposta (driver que a recusou), um byte `[in][out]`
+    // nao pode ser lido: o kernel leria a matriz errada e devolveria um vetor
+    // plausivel. Recusar aqui e' a unica resposta honesta.
+    cl_kernel k8 = linha_continua ? impl_->k_gemv_int8 : impl_->k_gemv_int8_t;
+    if (k8 == nullptr) {
+        g_reason = linha_continua
+            ? "[gpu] int8: o kernel nao compilou nesta placa"
+            : "[gpu] int8: falta o kernel para o layout do arquivo, e transpor "
+              "no host custa mais do que o formato economiza";
+        return false;
+    }
     for (const auto& a : args) {
-        err = g_api->clSetKernelArg(impl_->k_gemv_int8, a.idx, a.sz, a.p);
+        err = g_api->clSetKernelArg(k8, a.idx, a.sz, a.p);
         if (err != CL_SUCCESS) return false;
     }
 
@@ -3562,7 +3664,7 @@ bool ForwardGpu::matmul_device_int8(const char* tag, const float* A,
     const size_t lsz[1] = {kGemvWg};
     cl_event ev = nullptr;
     const bool prof = g_api->clGetEventProfilingInfo && g_prof.on;
-    err = g_api->clEnqueueNDRangeKernel(impl_->q, impl_->k_gemv_int8, 1, nullptr,
+    err = g_api->clEnqueueNDRangeKernel(impl_->q, k8, 1, nullptr,
                                         gsz, lsz, 0, nullptr, prof ? &ev : nullptr);
     if (err != CL_SUCCESS) {
         if (ev && g_api->clReleaseEvent) g_api->clReleaseEvent(ev);

@@ -643,6 +643,18 @@ private:
     //: anterior — e só nesse modo, porque no `device` inteiro toda matriz é
     //: residente de propósito (o cache por tag existe para isso).
     bool stream_device_ = false;
+
+    //: O CAMINHO INT8 ESTA' DISPONIVEL? (2026-12-10)
+    //:
+    //: Responde "o arquivo guarda INT8 E o kernel int8 compilou nesta placa".
+    //: Nao responde "vai usar": quem decide e' `warm_stream_layer_int8`, que
+    //: tenta subir e devolve false sem drama quando nao da'.
+    //:
+    //: MEDIDO 2026-12-10: `WINNEX_WEIGHT_QUANT=0` e' a unica forma de desligar
+    //: o caminho, e existe para o A/B — medir o mesmo modelo em int8 e em
+    //: float no mesmo binario. Sem essa porta, comparar os dois exigiria duas
+    //: compilacoes.
+    bool int8_weights_ = false;
     std::string gpu_refusal_;
     RecusaGpu recusa_gpu_ = RecusaGpu::Nenhuma;
     size_t recusa_livre_bytes_ = 0;   // 0 = não medido (ver `recusa_livre_medido`)
@@ -776,6 +788,36 @@ private:
     // back to the host matmul for that layer instead of dying.
     bool warm_stream_layer(int layer);
     void load_layer_shallow(int layer, LayerWeights& w);
+
+    // ── O BYTE INT8 DA CAMADA, QUANDO O ARQUIVO O TEM (2026-12-10) ──────
+    //
+    // MEDIDO: o `.wnxf` do Qwen3-4B tem 4,03 GB em int8 e o safetensors 8,04
+    // GB em bf16, e o decode custa o MESMO nos dois (4,40 contra 4,42
+    // s/token). O peso era desquantizado no host e subia como f32/bf16 —
+    // `grep -rn quantizada src/forward_gpu.cpp` devolvia zero linhas.
+    //
+    // Esta funcao sobe as sete projecoes da camada COMO BYTES, pelo
+    // `matmul_device_int8`. O peso vai de 4 bytes por elemento para 1 na
+    // travessia, e a transposicao que o `dense_matmul_int8` exige nao
+    // acontece: `int8_emprestado` devolve o payload como veio.
+    //
+    // Devolve false — e a camada segue o caminho de sempre — quando:
+    //   * o store nao guarda INT8 (safetensors, gguf);
+    //   * o kernel int8 nao compilou nesta placa;
+    //   * o `seq` nao e' 1 (o kernel e' GEMV, de decode);
+    //   * uma das sete projecoes deixou de ser INT8 no arquivo.
+    // Nunca lanca: ausencia de otimizacao nao pode derrubar o servico.
+    bool warm_stream_layer_int8(int layer);
+
+    //: No modo `stream`, a pergunta e' "UMA camada cabe?" — nao "o modelo
+    //: inteiro cabe". Ver a nota longa em `forward.cpp`: a segunda pergunta
+    //: recusava o `stream` no caso exato para o qual ele existe (o WebWorld-14B
+    //: de 26,1 GB numa placa de 15,5 GB caia na CPU a 28,7 s/token).
+    //:
+    //: Considera o formato: int8 quando o arquivo guarda byte E o kernel do
+    //: device existe, senao bf16/f32. E' a diferenca entre um 14B caber e nao
+    //: caber.
+    bool stream_uma_camada_cabe() const;
 
     // Decides — once, at construction — whether the CPU path holds every layer
     // resident. Called from the constructor; enable_gpu() re-runs it only to

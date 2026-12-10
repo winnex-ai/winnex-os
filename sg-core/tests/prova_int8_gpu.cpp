@@ -439,7 +439,27 @@ int main(int argc, char** argv) {
             const int ro = emp.out_dim, ri = emp.in_dim;
             // `int8_transposto` e' o caminho que o motor chama uma vez por
             // camada — e' ele que este teste exercita, nao o payload cru.
-            const std::vector<int8_t> rq = wn->int8_transposto(nome);
+            // ── DOIS LAYOUTS, E O TESTE PRECISA DOS DOIS ────────────────
+            //
+            // O device passou a ler o payload CRU (`[in][out]`), pelo
+            // `gemv_bias_int8_t`. O host (`dense_matmul_int8`) so' sabe ler
+            // `[out][in]`. Entao a referencia do host exige a transposicao, e
+            // o device NAO — e foi exatamente aqui que este teste me pegou:
+            //
+            //   MEDIDO na primeira versao: o payload cru foi passado aos DOIS,
+            //   o host leu uma matriz transposta, e a paridade deu cos 0,003.
+            //   O kernel estava certo; a referencia e' que olhava a matriz
+            //   errada. Um teste que compara duas coisas com uma delas mal
+            //   endereçada acusa o inocente.
+            const std::vector<int8_t> rq(emp.q, emp.q + (size_t)ro * ri);
+            std::vector<int8_t> rq_t;
+            if (!emp.linha_continua) {
+                // `[in][out]` -> `[out][in]`, para a referencia do HOST.
+                rq_t.assign((size_t)ro * ri, 0);
+                for (int k = 0; k < ri; ++k)
+                    for (int o = 0; o < ro; ++o)
+                        rq_t[(size_t)o * ri + k] = rq[(size_t)k * ro + o];
+            }
             const std::vector<float> resc(emp.escalas, emp.escalas + emp.out_dim);
             checa("a transposicao devolve out*in bytes", (int)rq.size() == ro * ri,
                   std::to_string(rq.size()) + " bytes");
@@ -454,12 +474,16 @@ int main(int argc, char** argv) {
             for (auto& v : xr) v = act2(rng2);
 
             std::vector<float> yr_host((size_t)ro, 0.0f);
-            winnex_nano::dense_matmul_int8(yr_host.data(), xr.data(), rq, resc, ri, ro);
+            winnex_nano::dense_matmul_int8(yr_host.data(), xr.data(),
+                                           emp.linha_continua ? rq : rq_t,
+                                           resc, ri, ro);
 
             std::vector<float> yr_dev((size_t)ro, 0.0f);
+            // O device le `[out][in]` — o motor transpoe no warmup, e o
+            // teste mede esse caminho. Os dois bracos partem do mesmo `rq_t`.
             const bool ok_real = gpu->matmul_device_int8(
                 "prova.real.gate", xr.data(), ro, ri, nullptr, yr_dev.data(),
-                rq.data(), resc.data());
+                emp.linha_continua ? rq.data() : rq_t.data(), resc.data(), true);
             checa("o kernel int8 roda na projecao real", ok_real,
                   ok_real ? "sim" : winnex_nano::ForwardGpu::reason());
 
@@ -522,7 +546,9 @@ int main(int argc, char** argv) {
             const auto t2r = std::chrono::steady_clock::now();
             for (int r = 0; r < rb; ++r)
                 gpu->matmul_device_int8("prova.real.gate", xr.data(), ro, ri, nullptr,
-                                        yr_dev.data(), rq.data(), resc.data());
+                                        yr_dev.data(),
+                                        emp.linha_continua ? rq.data() : rq_t.data(),
+                                        resc.data(), true);
             const double ms_ri =
                 std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - t2r).count() / rb;
@@ -596,6 +622,118 @@ int main(int argc, char** argv) {
             checa("o caminho publico e' mais lento que o de decode (medido)",
                   ms_pub > ms_dev * 1.5,
                   std::to_string(ms_pub / ms_dev) + "x — e' a FUNCAO, nao o kernel");
+        }
+
+        // ── 9. O BYTE SUBIDO PRECISA PODER SAIR ─────────────────────────
+        //
+        // MEDIDO 2026-12-10, no codigo deste mesmo dia: `tagged_q8`,
+        // `tagged_esc` e `k_gemv_int8` nao apareciam em `~Impl`, em
+        // `release_weights()` nem em `release_layer()`. Cada modelo carregado
+        // em modo device vazava o peso quantizado inteiro — 4,03 GB no
+        // Qwen3-4B, presos na placa depois do `del eng`.
+        //
+        // O sintoma nao aparece onde a causa esta: vem como
+        // CL_MEM_OBJECT_ALLOCATION_FAILURE (-4) na TERCEIRA carga, longe da
+        // alocacao que o causou. E' o mesmo formato do defeito que o
+        // comentario de `~Impl` descreve para `tagged`.
+        //
+        // Esta secao mede as tres coisas que o codigo promete:
+        //   1. `device_weight_bytes()` conta o byte int8 (antes contava 0);
+        //   2. `release_weights()` devolve os bytes;
+        //   3. criar e destruir o motor nao deixa a placa mais cheia.
+        //
+        // A placa e' medida pelo NVML quando ha' placa, porque e' a unica
+        // leitura que ve memoria de OUTRO processo. Quando o NVML nao
+        // responde, a secao mede so' o que o motor reporta e diz isso.
+        {
+            std::printf("\n=== 9. o byte subido pode sair ===\n");
+            const int Oq = 9728, Iq = 2560;
+            std::vector<int8_t> qq((size_t)Oq * Iq);
+            std::vector<float> eq((size_t)Oq), bq((size_t)Oq, 0.0f), yq((size_t)Oq);
+            std::mt19937 rng4(20261213);
+            std::uniform_int_distribution<int> dq(-127, 127);
+            for (auto& v : qq) v = (int8_t)dq(rng4);
+            for (auto& v : eq) v = 0.001f;
+
+            std::vector<float> xq((size_t)Iq, 0.5f);
+            const size_t antes = gpu->device_weight_bytes();
+            const bool subiu = gpu->matmul_device_int8(
+                "prova.vazamento", xq.data(), Oq, Iq, bq.data(), yq.data(),
+                qq.data(), eq.data());
+            const size_t depois = gpu->device_weight_bytes();
+            const size_t esperado = (size_t)Oq * Iq + (size_t)Oq * sizeof(float);
+            checa("o byte int8 entra na conta de device_weight_bytes", subiu &&
+                      depois >= antes + esperado,
+                  std::to_string((depois - antes) / 1000000) + " MB contados, " +
+                      std::to_string(esperado / 1000000) + " MB subidos");
+
+            gpu->release_weights();
+            const size_t liberado = gpu->device_weight_bytes();
+            checa("release_weights() devolve o byte int8", liberado == 0,
+                  std::to_string(liberado) + " bytes ainda contados");
+
+            // E o que o motor nao ve: a placa. Um `ForwardGpu` novo, um peso
+            // int8 grande, `delete` — e a leitura do NVML tem de voltar.
+            const size_t livre_antes = gpu->device_memory_free();
+            {
+                auto outro = std::make_unique<winnex_nano::ForwardGpu>();
+                // ── A CONTA VEM DO CODIGO, NAO DO COMENTARIO ─────────────
+                //
+                // Duas versoes desta secao erraram a conta do mesmo jeito: o
+                // texto prometia centenas de MB e o codigo subia 33 e depois
+                // 39. O teste passava nos dois casos, porque 33 MB cabem no
+                // ruido de uma placa que outro processo usa — um teste que
+                // nao pesa o que diz pesar nao prova vazamento nenhum.
+                //
+                // O que se quer e' ~100 MB por "camada", que e' a ordem de uma
+                // projecao do Qwen3-4B em int8. `Ol * Il` bytes por camada:
+                // 40960 x 2560 = 104,9 MB, e seis delas sao 629 MB — grande o
+                // bastante para um vazamento aparecer, e pequeno o bastante
+                // para caber ao lado do que ja' esta' na placa.
+                const int Ol = 40960, Il = 2560;
+                const int camadas_vaz = 6;
+                const size_t por_camada =
+                    (size_t)Ol * Il + (size_t)Ol * sizeof(float);
+                std::printf("  cada camada: %.0f MB (%d x %d int8 + escala)\n",
+                            (double)por_camada / 1e6, Ol, Il);
+                size_t subido_vaz = 0;
+                for (int c = 0; c < camadas_vaz; ++c) {
+                    std::vector<int8_t> ql((size_t)Ol * Il, 3);
+                    std::vector<float> el((size_t)Ol, 0.01f), bl((size_t)Ol, 0.0f),
+                        yl((size_t)Ol);
+                    std::vector<float> xl((size_t)Il, 0.25f);
+                    const int out = outro->matmul_device_int8(
+                        ("prova.vaz.tmp" + std::to_string(c)).c_str(), xl.data(),
+                        Ol, Il, bl.data(), yl.data(), ql.data(), el.data());
+                    checa(("camada " + std::to_string(c) + " subiu ao device").c_str(),
+                          out, out ? "sim" : winnex_nano::ForwardGpu::reason());
+                    subido_vaz += por_camada;
+                }
+                const size_t com_byte = outro->device_weight_bytes();
+                std::printf("  motor descartavel segurando %.0f MB de byte "
+                            "(pedido: %.0f MB)\n",
+                            (double)com_byte / 1e6, (double)subido_vaz / 1e6);
+                checa("o motor descartavel subiu o que a conta prometeu",
+                      com_byte >= subido_vaz,
+                      std::to_string(com_byte / 1000000) + " MB reais contra " +
+                          std::to_string(subido_vaz / 1000000) + " MB na conta");
+                outro.reset();                              // ~Impl aqui
+            }
+            const size_t livre_depois = gpu->device_memory_free();
+            if (livre_antes > 0 && livre_depois > 0) {
+                const long long delta =
+                    (long long)livre_depois - (long long)livre_antes;
+                // O ruido de outro processo na placa e' de alguns MB. Um
+                // vazamento de 400 MB aparece com folga; exigir igualdade
+                // exata reprovaria uma placa que esta' sendo usada.
+                const bool voltou = delta > -50LL * 1024 * 1024;
+                checa("destruir o motor devolve os bytes a' placa", voltou,
+                      std::to_string(delta / 1000000) + " MB (negativo = ficou preso)");
+            } else {
+                std::printf("  [pulado] a placa nao informou memoria livre "
+                            "(nem OpenCL nem NVML); o vazamento foi medido so' "
+                            "pelo que o motor conta\n");
+            }
         }
     } else {
         std::printf("\n(sem caminho de .wnxf: as secoes 1-6 medem o kernel numa\n"
