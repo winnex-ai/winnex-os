@@ -825,6 +825,30 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_attn.cpp")
   target_link_libraries(sg_bench_attn PRIVATE sg_core ${CMAKE_DL_LIBS})
 endif()
 
+# O BYTE INT8 ATRAVESSA A PCIe COMO BYTE? (§266)
+#
+# MEDIDO 2026-12-10: o `.wnxf` int8 tem 4,03 GB e o safetensors bf16 tem 8,04 GB,
+# e o decode custa o MESMO nos dois — 4,40 contra 4,42 s/token. Os pesos int8
+# eram lidos do arquivo e DESQUANTIZADOS NO HOST: a economia toda ficava no
+# disco, nenhuma na banda. Nenhum teste perguntava em que formato o peso
+# atravessava o barramento.
+#
+# `matmul_device_int8` e' o caminho que sobe o byte. Este teste tem de rodar
+# porque um kernel rapido e errado e' pior que nenhum: o erro nao aparece como
+# falha, aparece como resposta. Ele compara contra o `dense_matmul_int8` do
+# host no MESMO dado e afere a banda contra o teto declarado da placa.
+#
+# Devolve 77 sem OpenCL (`SKIP`), 1 com qualquer checagem reprovada.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/prova_int8_gpu.cpp")
+  add_executable(sg_prova_int8_gpu tests/prova_int8_gpu.cpp)
+  # O loader do OpenCL e' dependencia DIRETA, como no `sg_bench_attn`: o teste
+  # constroi o `ForwardGpu` e le a API crua.
+  target_link_libraries(sg_prova_int8_gpu PRIVATE sg_core ${CMAKE_DL_LIBS})
+  add_test(NAME sg_prova_int8_gpu COMMAND sg_prova_int8_gpu)
+  set_tests_properties(sg_prova_int8_gpu PROPERTIES SKIP_RETURN_CODE 77
+                       TIMEOUT 300 LABELS "gpu")
+endif()
+
 # ── O DIRETORIO DO MODELO PARA OS TESTES QUE PRECISAM DE PESOS ──────────
 #
 # Cinco testes abaixo (forward, kv_residente, gpu_decode, lm_head_gpu,

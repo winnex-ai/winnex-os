@@ -81,6 +81,26 @@ public:
     void matmul_device(const char* tag, const float* A, int seq,
                        int out_dim, int in_dim, const float* bias, float* C);
 
+    // ── PROJECAO INT8: O PESO QUANTIZADO FICA QUANTIZADO NA PLACA ─────────
+    //
+    // MEDIDO 2026-12-10: o `.wnxf` tem 4,03 GB em int8 e o safetensors 8,04 GB
+    // em bf16, e o decode custa o mesmo nos dois (4,40 contra 4,42 s/token).
+    // O motivo nao era o kernel: os pesos int8 eram DESQUANTIZADOS NO HOST e
+    // subiam como f32/bf16, entao o trafego na VRAM era identico.
+    //
+    // Esta chamada e' o que muda isso. `q8` e' `out_dim*in_dim` bytes e
+    // `escala` uma por linha; os dois sobem uma vez e ficam residentes sob
+    // `tag` mais o sufixo `#q8`, que nao colide com o buffer f32/bf16 da
+    // mesma projeção.
+    //
+    // Devolve `false` quando o kernel int8 nao existe nesta placa ou quando
+    // `seq != 1` (o kernel e' GEMV, de decode) — o chamador cai no caminho
+    // que ja' tinha. Nao lanca: uma otimizacao ausente nao pode derrubar o
+    // servico.
+    bool matmul_device_int8(const char* tag, const float* A,
+                            int out_dim, int in_dim, const float* bias,
+                            float* C, const int8_t* q8, const float* escala);
+
     /**
      * Tell the device how many bytes of f32 weights the engine intends to
      * upload IN TOTAL. The bf16-vs-f32 decision is made once from this number;

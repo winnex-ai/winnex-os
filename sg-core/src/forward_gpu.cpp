@@ -1131,6 +1131,83 @@ void gemv_bias_bf16(
         C[row] = v;
     }
 }
+
+// ── GEMV int8 ─────────────────────────────────────────────────────────────
+//
+// O PESO QUANTIZADO PASSA A SER LIDO NA PLACA (2026-12-10)
+// -------------------------------------------------------
+// MEDIDO hoje: o `.wnxf` do Qwen3-4B tem 4,03 GB em int8 e o safetensors tem
+// 8,04 GB em bf16, e o decode custa o MESMO nos dois — 4,40 contra 4,42
+// s/token (n=24 menos n=1, mesmo binario). A causa nao estava no kernel: os
+// pesos int8 eram lidos do arquivo e DESQUANTIZADOS NO HOST, subindo para a
+// VRAM como f32/bf16. `grep -rn quantizada src/forward_gpu.cpp` devolvia 0.
+//
+// A economia de disco era real; a de banda, nenhuma. Este kernel e' o que
+// torna a segunda possivel: W chega em bytes e a escala por linha vem junto,
+// entao o trafego por token cai de `out*in*sizeof(float)` para `out*in`.
+//
+// O QUE ELE NAO E': nao e' mais rapido que o f32 por si. Em `seq=1` o decode
+// ja' esta em ~73% da banda (o gemv_bias chega a 95% do pico medido), e um
+// kernel que le metade dos bytes so' ganha se o teto for a banda — que e' o
+// caso. O ganho e' de VOLUME, nao de eficiencia: 2x no melhor caso, nao 4x.
+//
+// A CONTA E' A MESMA: `y[o] = soma_k W[o][k]*x[k] * escala[o] + bias[o]`.
+// A escala sai UMA vez por linha, depois da reducao — nao por elemento. Isso
+// importa: multiplicar cada termo pela escala custaria `in_dim` multiplicacoes
+// por linha em vez de uma, e o resultado seria identico em float32 porque a
+// escala e' constante na linha. A ordem muda o ultimo bit em relacao ao
+// `dense_matmul_int8` do host, e e' por isso que a paridade e' medida contra
+// ele — o criterio e' o mesmo do comentario acima do `attention_split`.
+__kernel __attribute__((reqd_work_group_size(GEMV_WG, 1, 1)))
+void gemv_bias_int8(
+    __global const float* A,      // [seq, in] (seq == 1), sempre f32
+    __global const char* W,       // [out, in] int8, simetrico por linha
+    __global const float* escala, // [out] uma por linha
+    __global const float* bias,   // [out]
+    __global float* C,            // [seq, out]
+    int in_dim, int out_dim, int has_bias)
+{
+    __local float red[GEMV_WG];
+    const int row  = (int)get_group_id(0);
+    const int lane = (int)get_local_id(0);
+
+    float acc = 0.0f;
+    if (row < out_dim) {
+        __global const char* wr = W + (size_t)row * in_dim;
+        __global const float* ar = A;
+        // Passo de 4 para casar a transacao do f32/bf16: 4 bytes por thread
+        // por iteracao, 256 por work-group de 64 lanes — duas linhas de cache.
+        const int nv = in_dim >> 2;
+        for (int i = lane; i < nv; i += GEMV_WG) {
+            const int k = i << 2;
+            float4 a = vload4(0, ar + k);
+            // `as_float` NAO serve aqui: o byte e' inteiro COM SINAL (vai de
+            // -127 a 127). `uchar` daria 128..255 para os negativos e a soma
+            // sairia errada por um vies grande e silencioso — o tipo de erro
+            // que passa num teste de "nao deu NaN".
+            const float w0 = (float)wr[k + 0];
+            const float w1 = (float)wr[k + 1];
+            const float w2 = (float)wr[k + 2];
+            const float w3 = (float)wr[k + 3];
+            acc += w0 * a.x + w1 * a.y + w2 * a.z + w3 * a.w;
+        }
+        // O resto de `in_dim % 4`, que o contrato de despacho ja' exclui —
+        // fica aqui para o kernel nao depender disso em silencio.
+        for (int k = (nv << 2); k < in_dim; ++k) acc += (float)wr[k] * ar[k];
+        acc *= escala[row];
+    }
+    red[lane] = acc;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (int s = GEMV_WG / 2; s > 0; s >>= 1) {
+        if (lane < s) red[lane] += red[lane + s];
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if (lane == 0 && row < out_dim) {
+        float v = red[0];
+        if (has_bias) v += bias[row];
+        C[row] = v;
+    }
+}
 )";
 
 } // namespace
@@ -1145,6 +1222,7 @@ struct ForwardGpu::Impl {
     cl_kernel k_gemm_bf16 = nullptr;
     cl_kernel k_gemv = nullptr;   // seq==1, f32: 5,9x o GEMM tiled (ver kGemvSrc)
     cl_kernel k_gemv_bf16 = nullptr;  // seq==1, bf16: o caminho que o Kaggle mede
+    cl_kernel k_gemv_int8 = nullptr;  // seq==1, int8: le o peso quantizado na placa
     cl_kernel k_attn = nullptr;
     cl_kernel k_attn_split = nullptr;
     cl_kernel k_attn_res = nullptr;
@@ -1533,6 +1611,18 @@ struct ForwardGpu::Impl {
     // device for the life of the engine, even when the host side streams layers
     // in and out of a reused scratch buffer.
     std::unordered_map<std::string, cl_mem> tagged;
+
+    // ── O PESO INT8, RESIDENTE E SEPARADO (2026-12-10) ───────────────────
+    //
+    // Mapas PRÓPRIOS, e não o `tagged` com sufixo. Dois motivos:
+    //   1. `release_layer()` varre o `tagged` por prefixo `L<n>.` — um buffer
+    //      int8 lá dentro seria despejado junto (o que até seria correto) mas
+    //      também contaria no orçamento de VRAM como se fosse f32;
+    //   2. `device_bytes_in_use()` soma o `tagged`; misturar os dois faria o
+    //      painel reportar o dobro do que está na placa.
+    // O custo de manter separado é um `clear()` a mais em `release_layer`.
+    std::unordered_map<std::string, cl_mem> tagged_q8;   // tag -> int8 [out*in]
+    std::unordered_map<std::string, cl_mem> tagged_esc;  // tag -> f32 [out]
 
     // The f32 weight cache is only a fallback for callers that pass raw
     // pointers without a tag. A TAGGED upload must never be evicted: the
@@ -2058,6 +2148,11 @@ ForwardGpu::ForwardGpu(const std::string& opencl_lib) : impl_(new Impl) {
     if (err != CL_SUCCESS) impl_->k_gemv = nullptr;
     impl_->k_gemv_bf16 = g_api->clCreateKernel(impl_->prog, "gemv_bias_bf16", &err);
     if (err != CL_SUCCESS) impl_->k_gemv_bf16 = nullptr;
+    // Ausente nao e' erro: o despacho consulta o ponteiro e cai no bf16/f32.
+    // Um motor que se recusa a subir porque um kernel OPCIONAL nao compilou
+    // troca uma otimizacao ausente por um servico fora do ar.
+    impl_->k_gemv_int8 = g_api->clCreateKernel(impl_->prog, "gemv_bias_int8", &err);
+    if (err != CL_SUCCESS) impl_->k_gemv_int8 = nullptr;
 
     g_reason = std::string("ok: ") + impl_->dev_name;
 }
@@ -3190,6 +3285,198 @@ size_t ForwardGpu::device_weight_bytes() const {
     return n;
 }
 bool ForwardGpu::weights_are_bf16() const { return impl_ && impl_->bf16_cache > 0; }
+
+// ── A PROJECAO INT8 NO DEVICE ─────────────────────────────────────────────
+//
+// O QUE ESTA FUNCAO EXISTE PARA PROVAR
+// ------------------------------------
+// MEDIDO 2026-12-10: `.wnxf` int8 (4,03 GB) e safetensors bf16 (8,04 GB) dao o
+// MESMO decode — 4,40 contra 4,42 s/token. A economia de disco era real e a de
+// banda era zero, porque o peso era desquantizado no host e subia como f32.
+// Esta funcao e' a primeira em que o byte quantizado atravessa a PCIe como
+// byte: `out*in` em vez de `out*in*4`.
+//
+// O CONTRATO
+// ----------
+// Devolve `false` — nunca lanca — quando:
+//   - o kernel int8 nao compilou nesta placa;
+//   - `seq != 1` (e' GEMV, de decode; prefill continua no GEMM tiled);
+//   - `in_dim % 4 != 0` (o kernel le em grupos de 4, como o bf16).
+// Quem chama cai no caminho que ja' tinha. Uma otimizacao ausente nao pode
+// transformar uma degradacao de desempenho em queda do servico.
+//
+// A PARIDADE NAO E' "PROXIMA": E' CONTRA O HOST
+// ---------------------------------------------
+// `dense_matmul_int8` no host multiplica cada termo pela escala; aqui a escala
+// sai uma vez por linha, depois da reducao. Em float32 o resultado e' o mesmo
+// numero na mesma ordem de grandeza, mas a soma muda de ordem — logo o ultimo
+// bit muda. O criterio e' o do `attention_split`: o texto gerado tem de ser
+// identico, e o `sg_gpu_paridade` e' quem diz.
+bool ForwardGpu::matmul_device_int8(const char* tag, const float* A,
+                                    int out_dim, int in_dim, const float* bias,
+                                    float* C, const int8_t* q8,
+                                    const float* escala) {
+    if (!impl_ || impl_->k_gemv_int8 == nullptr) return false;
+    if (tag == nullptr || q8 == nullptr || escala == nullptr || A == nullptr) return false;
+    if ((in_dim & 3) != 0) return false;
+
+    const auto wall_a = std::chrono::steady_clock::now();
+    const size_t a_bytes = (size_t)in_dim * sizeof(float);        // seq == 1
+    const size_t c_bytes = (size_t)out_dim * sizeof(float);
+    cl_int err = CL_SUCCESS;
+
+    // ── OS PESOS SUBEM UMA VEZ, COMO BYTES ─────────────────────────────
+    cl_mem& bw = impl_->tagged_q8[tag];
+    if (bw == nullptr) {
+        // `CL_MEM_READ_ONLY` sem COPY_HOST_PTR: o buffer nasce vazio e recebe
+        // `clEnqueueWriteBuffer`, para o driver nao pinar o host. Mesmo
+        // tratamento do caminho f32/bf16.
+        bw = g_api->clCreateBuffer(impl_->ctx, CL_MEM_READ_ONLY,
+                                   (size_t)out_dim * in_dim, nullptr, &err);
+        if (err != CL_SUCCESS || bw == nullptr) {
+            impl_->tagged_q8.erase(tag);
+            g_reason = "[gpu] int8: buffer do peso falhou nesta placa";
+            return false;
+        }
+        err = g_api->clEnqueueWriteBuffer(impl_->q, bw, CL_TRUE, 0,
+                                          (size_t)out_dim * in_dim, q8, 0,
+                                          nullptr, nullptr);
+        if (err != CL_SUCCESS) {
+            // A alocacao deu certo e a ESCRITA nao. Sao causas diferentes — o
+            // driver nao conseguiu fixar o host — e tratar as duas igual manda
+            // a investigacao para o lado errado (ver o comentario gemeo em
+            // `weight_buffer`).
+            g_api->clReleaseMemObject(bw);
+            impl_->tagged_q8.erase(tag);
+            g_reason = "[gpu] int8: escrita do peso falhou (host nao fixavel)";
+            return false;
+        }
+        impl_->conta((long long)((size_t)out_dim * in_dim));
+    }
+    cl_mem& bes = impl_->tagged_esc[tag];
+    if (bes == nullptr) {
+        bes = g_api->clCreateBuffer(impl_->ctx, CL_MEM_READ_ONLY,
+                                    (size_t)out_dim * sizeof(float), nullptr, &err);
+        if (err != CL_SUCCESS || bes == nullptr) {
+            impl_->tagged_esc.erase(tag);
+            return false;
+        }
+        err = g_api->clEnqueueWriteBuffer(impl_->q, bes, CL_TRUE, 0,
+                                          (size_t)out_dim * sizeof(float), escala,
+                                          0, nullptr, nullptr);
+        if (err != CL_SUCCESS) {
+            g_api->clReleaseMemObject(bes);
+            impl_->tagged_esc.erase(tag);
+            return false;
+        }
+        impl_->conta((long long)((size_t)out_dim * sizeof(float)));
+    }
+
+    // ── A, C E BIAS: OS MESMOS BUFFERS DE SCRATCH ──────────────────────
+    if (impl_->a_cap < a_bytes) {
+        if (impl_->ba) g_api->clReleaseMemObject(impl_->ba);
+        impl_->ba = g_api->clCreateBuffer(impl_->ctx, CL_MEM_READ_ONLY, a_bytes,
+                                          nullptr, &err);
+        if (err != CL_SUCCESS) return false;
+        impl_->a_cap = a_bytes;
+    }
+    if (impl_->c_cap < c_bytes) {
+        if (impl_->bc) g_api->clReleaseMemObject(impl_->bc);
+        impl_->bc = g_api->clCreateBuffer(impl_->ctx, CL_MEM_WRITE_ONLY, c_bytes,
+                                          nullptr, &err);
+        if (err != CL_SUCCESS) return false;
+        impl_->c_cap = c_bytes;
+    }
+    if (bias) {
+        if (impl_->bias_cap < (size_t)out_dim * sizeof(float) || impl_->bb == nullptr) {
+            if (impl_->bb) g_api->clReleaseMemObject(impl_->bb);
+            impl_->bb = g_api->clCreateBuffer(impl_->ctx, CL_MEM_READ_ONLY,
+                                              (size_t)out_dim * sizeof(float),
+                                              nullptr, &err);
+            if (err != CL_SUCCESS) return false;
+            impl_->bias_cap = (size_t)out_dim * sizeof(float);
+        }
+        g_api->clEnqueueWriteBuffer(impl_->q, impl_->bb, CL_TRUE, 0,
+                                    (size_t)out_dim * sizeof(float), bias, 0,
+                                    nullptr, nullptr);
+    } else if (impl_->bb == nullptr) {
+        float zero = 0.0f;
+        impl_->bb = g_api->clCreateBuffer(impl_->ctx,
+                                          CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
+                                          sizeof(float), &zero, &err);
+        if (err != CL_SUCCESS) return false;
+        impl_->bias_cap = sizeof(float);
+    }
+
+    g_api->clEnqueueWriteBuffer(impl_->q, impl_->ba, CL_FALSE, 0, a_bytes, A, 0,
+                                nullptr, nullptr);
+
+    int has_bias = bias ? 1 : 0;
+    // Struct local: `ArgList` existe dentro de `attention_resident`, nao no
+    // escopo do arquivo. Repetir a forma aqui e' mais barato que promover um
+    // tipo de tres campos a header.
+    struct Arg { cl_uint idx; size_t sz; const void* p; };
+    const Arg args[] = {
+        {0, sizeof(cl_mem), &impl_->ba},
+        {1, sizeof(cl_mem), &bw},
+        {2, sizeof(cl_mem), &bes},
+        {3, sizeof(cl_mem), &impl_->bb},
+        {4, sizeof(cl_mem), &impl_->bc},
+        {5, sizeof(int), &in_dim},
+        {6, sizeof(int), &out_dim},
+        {7, sizeof(int), &has_bias},
+    };
+    for (const auto& a : args) {
+        err = g_api->clSetKernelArg(impl_->k_gemv_int8, a.idx, a.sz, a.p);
+        if (err != CL_SUCCESS) return false;
+    }
+
+    // O grid: um work-group por linha de saida, GEMV_WG lanes por grupo — o
+    // MESMO formato do gemv_bias, para o resultado ser comparavel.
+    const size_t kGemvWg = 64;
+    const size_t gsz[1] = {(size_t)out_dim * kGemvWg};
+    const size_t lsz[1] = {kGemvWg};
+    cl_event ev = nullptr;
+    const bool prof = g_api->clGetEventProfilingInfo && g_prof.on;
+    err = g_api->clEnqueueNDRangeKernel(impl_->q, impl_->k_gemv_int8, 1, nullptr,
+                                        gsz, lsz, 0, nullptr, prof ? &ev : nullptr);
+    if (err != CL_SUCCESS) {
+        if (ev && g_api->clReleaseEvent) g_api->clReleaseEvent(ev);
+        return false;
+    }
+
+    // Leitura bloqueante: `CL_TRUE` ja' espera, e um `clFinish` depois e'
+    // redundante (o comentario do `attention_resident` mede isso por camada).
+    err = g_api->clEnqueueReadBuffer(impl_->q, impl_->bc, CL_TRUE, 0, c_bytes, C,
+                                     0, nullptr, nullptr);
+    if (err != CL_SUCCESS) {
+        if (ev && g_api->clReleaseEvent) g_api->clReleaseEvent(ev);
+        return false;
+    }
+
+    if (prof && ev) {
+        cl_ulong t0 = 0, t1 = 0;
+        if (g_api->clGetEventProfilingInfo(ev, CL_PROFILING_COMMAND_START,
+                                           sizeof(t0), &t0, nullptr) == CL_SUCCESS &&
+            g_api->clGetEventProfilingInfo(ev, CL_PROFILING_COMMAND_END,
+                                           sizeof(t1), &t1, nullptr) == CL_SUCCESS) {
+            g_prof.kernel_ns += (double)(t1 - t0);
+            g_prof.kernels += 1;
+            g_prof.out_elems += (double)out_dim;
+            auto it = g_prof.by_tag.find(tag);
+            if (it == g_prof.by_tag.end())
+                g_prof.by_tag[tag] = std::make_pair(1, (double)(t1 - t0));
+            else {
+                it->second.first += 1;
+                it->second.second += (double)(t1 - t0);
+            }
+        }
+        g_api->clReleaseEvent(ev);
+    }
+    g_prof.wall_ns += std::chrono::duration<double, std::nano>(
+        std::chrono::steady_clock::now() - wall_a).count();
+    return true;
+}
 
 void ForwardGpu::matmul(const float* A, int seq,
                         const float* W, int out_dim, int in_dim,
