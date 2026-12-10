@@ -191,6 +191,26 @@ public:
     std::vector<float> forward_hidden(const std::vector<int>& ids,
                                       Pooling pooling = Pooling::Last);
 
+    // ── O LOTE DO ENCODER: PROJETADO, NAO IMPLEMENTADO (2026-12-10) ───────
+    //
+    // `forward_hidden` custa ~48 ms FIXOS por texto antes do primeiro token:
+    // sao 28 lancamentos de kernel, e o lancamento domina quando a sequencia
+    // e' curta. Enviar 32 textos numa chamada HTTP nao ajuda hoje porque a
+    // rota `/v1/embeddings` itera um a um — o custo fixo e' pago 32 vezes.
+    //
+    // O lote exige MASCARA DE SEGMENTO na atencao: os textos concatenados
+    // precisam que cada token so' veja a propria faixa. Ha' TRES caminhos de
+    // atencao (device residente, device por reenvio, CPU) e os tres precisam
+    // da mascara — por isso isto nao entra como mudanca de um arquivo so'.
+    //
+    // O CONTRATO, escrito antes do codigo: o vetor de um texto em lote tem de
+    // ser BYTE-IDENTICO ao vetor do mesmo texto sozinho. Nao "proximo":
+    // identico. Se a mascara tiver um furo, o resultado nao e' um erro — e' um
+    // vetor plausivel, normalizado, que devolve vizinhos errados em silencio.
+    //
+    // Medido que motiva: 868 ms/trecho na T4 (20 min para 1.333 chunks, 0,22%
+    // do dump). Ver `bench_encoder` para a decomposicao por kernel.
+
     // ── Token-id interface ─────────────────────────────────────────────────
     //
     // A caller holding token ids (a tokenizer, an HTTP request, a benchmark)
