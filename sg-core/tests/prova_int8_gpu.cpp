@@ -24,13 +24,26 @@
 // qualquer coisa aprovaria um errado. O criterio e' o erro relativo do cosseno
 // e o do vetor, com o limiar declarado abaixo.
 //
+// O QUE OS PESOS SINTETICOS NAO PROVAM (acrescentado em 7)
+// -------------------------------------------------------
+// As secoes 1-6 usam uma matriz gerada aqui, com o MESMO quantizador do
+// `.wnxf`. Isso e' bom para isolar o kernel e ruim para afirmar que o produto
+// funciona: a matriz sintetica e' gaussiana, e a real tem outliers, linhas de
+// norma muito diferente e — o que mais importa — chega ao motor TRANSPOSTA
+// pelo payload (`int8_transposto` desfaz). Um bug de layout sobreviveria a
+// todas as secoes anteriores.
+//
+// A secao 7 roda com uma projecao REAL do `model.wnxf`, quando o caminho e'
+// dado. E' o mesmo byte que o servico carrega.
+//
 // Uso:
-//   prova_int8_gpu [out_dim] [in_dim]
+//   prova_int8_gpu [out_dim] [in_dim] [caminho/model.wnxf]
 //
 // BSL 1.1 | Winnex Brasil Solucoes Empresariais LTDA-ME
 
 #include "winnex_nano/forward_gpu.hpp"
 #include "winnex_nano/tensor_ops.hpp"
+#include "winnex_nano/wnxf.hpp"
 
 #include <chrono>
 #include <cmath>
@@ -92,6 +105,7 @@ int main(int argc, char** argv) {
 
     std::printf("prova_int8_gpu — kernel do device contra dense_matmul_int8\n");
     std::printf("forma: out=%d in=%d\n\n", out_dim, in_dim);
+    const char* caminho_wnxf = argc > 3 ? argv[3] : nullptr;
 
     // O construtor abre o OpenCL e lanca quando nao ha device — e' o mesmo
     // caminho do `bench_gemm`, para o teste medir o que o produto usa.
@@ -323,6 +337,213 @@ int main(int argc, char** argv) {
           cos_bf > 0.9999, "cos = " + std::to_string(cos_bf));
     checa("o int8 nao e' mais lento que o bf16 no mesmo kernel", ms <= ms_bf,
           std::to_string(ms_bf / ms) + "x");
+
+    // ── 7. A PROJECAO REAL: O BYTE QUE O SERVICO CARREGA ────────────────
+    //
+    // Tudo acima roda numa matriz gerada por este teste. O kernel pode passar
+    // em tudo isso e falhar no produto por um motivo que nenhuma secao
+    // anterior ve: o payload do `.wnxf` e' [k][o] (transposto) e o
+    // `int8_transposto` e' quem desfaz. Um erro nessa volta nao aparece na
+    // matriz sintetica, que nasce no layout certo.
+    //
+    // E' o mesmo byte do arquivo que o sg-core carrega em producao.
+    if (caminho_wnxf != nullptr) {
+        std::printf("\n=== 7. pesos REAIS de %s ===\n", caminho_wnxf);
+        std::unique_ptr<winnex_nano::Wnxf> wn;
+        try {
+            wn = std::make_unique<winnex_nano::Wnxf>(caminho_wnxf);
+        } catch (const std::exception& e) {
+            checa("o .wnxf abre", false, e.what());
+            std::printf("\n%d ok, %d falhas\n", ok, fail);
+            return 1;
+        }
+        // O prefixo `model.` e' do checkpoint do HF; um `.wnxf` gerado do
+        // mesmo checkpoint o mantem. O teste aceita as duas formas em vez de
+        // fixar uma, porque fixar foi o que quebrou o resolvedor do loader
+        // (§do cabecalho de load_layer).
+        const std::string T0 = "model.layers.0.mlp.gate_proj.weight";
+        const std::string T1 = "layers.0.mlp.gate_proj.weight";
+
+        // ── A SAUDE DO ARQUIVO, ANTES DE CULPAR O KERNEL ────────────────
+        //
+        // MEDIDO 2026-12-10, neste arquivo (o `.wnxf` de 28/nov da arvore):
+        // a secao 7 deu `cos nan` contra o host, e o reflexo e' acusar o
+        // kernel. Nao era o kernel: 109 dos 253 tensores INT8 do arquivo tem
+        // escala NaN ou NEGATIVA —
+        //
+        //   model.embed_tokens.weight           72.922 de 151.936 escalas ruins
+        //   model.layers.0.mlp.gate_proj.weight  3.519 de 9.728
+        //   ...  144 tensores saudaveis, 109 corrompidos
+        //
+        // O arquivo e' anterior a correcao do escritor; um `.wnxf` de outra
+        // data (o 14B de 02/dez) tem 0 escalas invalidas. A lição vale para o
+        // teste: `dense_matmul_int8` e o kernel concordam em NaN, e comparar
+        // dois NaNs com cosseno da NaN — o teste acusaria o kernel por um
+        // arquivo que ja' estava errado.
+        //
+        // A pergunta e' feita ao ARQUIVO, e a resposta e' uma checagem: um
+        // `.wnxf` de producao com escala negativa e' defeito, e e' melhor que
+        // o teste o diga do que o ignore para ficar verde.
+        int corrompidos = 0, saudaveis = 0;
+        std::string primeiro_saudavel;
+        for (const auto& kv : wn->entradas()) {
+            if (kv.second.tipo != winnex_nano::WnxfTipo::INT8) continue;
+            const auto e2 = wn->int8_emprestado(kv.first);
+            if (!e2) continue;
+            bool ruim = false;
+            for (int o = 0; o < e2.out_dim && !ruim; ++o) {
+                const float s = e2.escalas[o];
+                if (!std::isfinite(s) || s < 0.0f) ruim = true;
+            }
+            if (ruim) ++corrompidos;
+            else {
+                ++saudaveis;
+                // A primeira com tamanho suficiente para a medicao ter
+                // sentido em ms. As normas tem 128 elementos; um kernel de
+                // 128 nao paga o lancamento.
+                if (primeiro_saudavel.empty() && e2.out_dim >= 1024 &&
+                    e2.in_dim >= 1024)
+                    primeiro_saudavel = kv.first;
+            }
+        }
+        checa("o .wnxf tem escalas validas em todo tensor INT8", corrompidos == 0,
+              std::to_string(saudaveis) + " saudaveis, " + std::to_string(corrompidos) +
+                  " com escala NaN/negativa");
+        if (corrompidos > 0)
+            std::printf("  ATENCAO: este arquivo e' anterior a correcao do escritor.\n"
+                        "  O kernel NAO e' a causa; ele reproduz o que o arquivo diz.\n"
+                        "  As medidas abaixo usam um tensor SAUDAVEL do mesmo arquivo.\n");
+
+        // O tensor medido: o gate_proj da camada 0 quando saudavel, senao o
+        // primeiro saudavel que existir. A troca e' declarada, nao silenciosa.
+        std::string nome = wn->has(T0) ? T0 : T1;
+        {
+            const auto e0 = wn->int8_emprestado(nome);
+            if (e0) {
+                bool ruim = false;
+                for (int o = 0; o < e0.out_dim && !ruim; ++o)
+                    if (!std::isfinite(e0.escalas[o]) || e0.escalas[o] < 0.0f) ruim = true;
+                if (ruim && !primeiro_saudavel.empty()) {
+                    std::printf("  (%s corrompido; medindo %s)\n", nome.c_str(),
+                                primeiro_saudavel.c_str());
+                    nome = primeiro_saudavel;
+                }
+            }
+        }
+        const auto emp = wn->int8_emprestado(nome);
+        checa("a projecao real e' INT8 no arquivo", (bool)emp,
+              emp ? (nome.substr(nome.find("layers")) + " " +
+                     std::to_string(emp.out_dim) + "x" + std::to_string(emp.in_dim))
+                  : "o arquivo nao guarda INT8");
+        if (emp) {
+            const int ro = emp.out_dim, ri = emp.in_dim;
+            // `int8_transposto` e' o caminho que o motor chama uma vez por
+            // camada — e' ele que este teste exercita, nao o payload cru.
+            const std::vector<int8_t> rq = wn->int8_transposto(nome);
+            const std::vector<float> resc(emp.escalas, emp.escalas + emp.out_dim);
+            checa("a transposicao devolve out*in bytes", (int)rq.size() == ro * ri,
+                  std::to_string(rq.size()) + " bytes");
+
+            // A ativacao: uma linha de verdade precisa vir do modelo. Sem o
+            // forward aqui, o valor de `x` nao muda a PARIDADE — as duas
+            // implementacoes recebem o mesmo `x`, e o que se compara e' o
+            // caminho, nao o dado. Fica a mesma distribuicao do bloco 1.
+            std::mt19937 rng2(20261211);
+            std::uniform_real_distribution<float> act2(-1.0f, 1.0f);
+            std::vector<float> xr((size_t)ri);
+            for (auto& v : xr) v = act2(rng2);
+
+            std::vector<float> yr_host((size_t)ro, 0.0f);
+            winnex_nano::dense_matmul_int8(yr_host.data(), xr.data(), rq, resc, ri, ro);
+
+            std::vector<float> yr_dev((size_t)ro, 0.0f);
+            const bool ok_real = gpu->matmul_device_int8(
+                "prova.real.gate", xr.data(), ro, ri, nullptr, yr_dev.data(),
+                rq.data(), resc.data());
+            checa("o kernel int8 roda na projecao real", ok_real,
+                  ok_real ? "sim" : winnex_nano::ForwardGpu::reason());
+
+            // ── O CRITERIO NAO PODE SER O MESMO DA MATRIZ SINTETICA ─────
+            //
+            // MEDIDO aqui, primeira execucao com peso real: cos 1,0000000000
+            // e max erro rel 7,6e-3 — reprovado pelo limiar de 1e-4 das
+            // secoes 1-6. No peso real a ativacao x e' uniforme e o produto
+            // de uma linha gaussiana tem CANCELAMENTO: quando a soma cai
+            // perto de zero, `|a-b|/|a|` estoura sem que o kernel tenha erro
+            // nenhum. Numa linha onde a soma e' 1e-6 e a diferenca e' 1e-8,
+            // o erro relativo e' 1%, e o resultado continua certo ao nivel do
+            // float32.
+            //
+            // O criterio util tem de ser absoluto contra a ESCALA DA SAIDA:
+            // `max|d| / rms(y)`. Isso mede o erro na mesma unidade do sinal e
+            // nao depende de uma entrada sorteada perto de zero. O cosseno
+            // fica como segunda testemunha, porque ele e' insensivel a
+            // magnitude e sensivel a direcao — as duas perguntas juntas
+            // ("esta' perto" e "aponta para o mesmo lado") cobrem o que um
+            // kernel errado quebraria.
+            double nr_h = 0.0, nr_d = 0.0, dr = 0.0, max_abs_r = 0.0;
+            for (int o = 0; o < ro; ++o) {
+                const double a = yr_host[(size_t)o], b = yr_dev[(size_t)o];
+                nr_h += a * a; nr_d += b * b; dr += a * b;
+                max_abs_r = std::fmax(max_abs_r, std::fabs(a - b));
+            }
+            const double cosr = dr / (std::sqrt(nr_h) * std::sqrt(nr_d));
+            const double rms_r = std::sqrt(nr_h / (double)ro);
+            const double ritmo = max_abs_r / (rms_r > 0.0 ? rms_r : 1.0);
+            std::printf("  paridade no peso real: cos %.10f · max|d|/rms %.3e"
+                        " · rms da saida %.4g\n", cosr, ritmo, rms_r);
+            checa("o peso real da' o mesmo resultado no device e no host",
+                  cosr > 0.99999 && ritmo < 1e-4,
+                  "cos = " + std::to_string(cosr) + " · max|d|/rms = " +
+                      std::to_string(ritmo));
+
+            // ── O A/B QUE RESPONDE "QUANTO O PRODUTO GANHA" ─────────────
+            //
+            // O caminho de hoje desquantiza no host e sobe como bf16. O
+            // braco (a) e' literalmente isso: `to_float` + upload + GEMV.
+            // O braco (b) e' o byte residente. Os dois com o MESMO peso, no
+            // MESMO kernel de decode, no mesmo processo.
+            std::vector<float> wf = wn->to_float_interface(wn->pesos_de(nome));
+            std::vector<float> y_r_bf((size_t)ro, 0.0f);
+            gpu->declare_weight_bytes(wf.size() * 4);
+            gpu->matmul(xr.data(), 1, wf.data(), ro, ri, nullptr, y_r_bf.data(),
+                        "prova.real.bf16");
+            const int rb = 10;
+            const auto t1r = std::chrono::steady_clock::now();
+            for (int r = 0; r < rb; ++r)
+                gpu->matmul_device("prova.real.bf16", xr.data(), 1, ro, ri, nullptr,
+                                   y_r_bf.data());
+            const double ms_rb =
+                std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - t1r).count() / rb;
+
+            // O aquecimento do int8 na projecao real e' o primeiro laco; a
+            // tag ja' esta' residente desde `ok_real`.
+            const auto t2r = std::chrono::steady_clock::now();
+            for (int r = 0; r < rb; ++r)
+                gpu->matmul_device_int8("prova.real.gate", xr.data(), ro, ri, nullptr,
+                                        yr_dev.data(), rq.data(), resc.data());
+            const double ms_ri =
+                std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - t2r).count() / rb;
+
+            const double mb_r = (double)ro * ri / 1e6;             // MB int8
+            // MB / ms = GB / s. Sem fator de conversao, e sem margem para
+            // errar o fator.
+            std::printf("\n  A/B na projecao real (%s):\n",
+                        nome.substr(nome.find("layers.")).c_str());
+            std::printf("    bf16 (desquantiza no host)  %7.3f ms  %.1f MB  %.0f GB/s\n",
+                        ms_rb, mb_r * 2, mb_r * 2 / ms_rb);
+            std::printf("    int8 (byte residente)       %7.3f ms  %.1f MB  %.0f GB/s\n",
+                        ms_ri, mb_r, mb_r / ms_ri);
+            std::printf("    ganho %.2fx\n", ms_rb / ms_ri);
+            checa("o byte real ganha do caminho de hoje", ms_ri < ms_rb,
+                  std::to_string(ms_rb / ms_ri) + "x");
+        }
+    } else {
+        std::printf("\n(sem caminho de .wnxf: as secoes 1-6 medem o kernel numa\n"
+                    " matriz sintetica. Passe [out] [in] <model.wnxf> para o byte real.)\n");
+    }
 
     std::printf("\n%d ok, %d falhas\n", ok, fail);
     return fail == 0 ? 0 : 1;

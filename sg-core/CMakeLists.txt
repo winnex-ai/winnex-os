@@ -839,12 +839,27 @@ endif()
 # host no MESMO dado e afere a banda contra o teto declarado da placa.
 #
 # Devolve 77 sem OpenCL (`SKIP`), 1 com qualquer checagem reprovada.
+#
+# O TERCEIRO ARGUMENTO E' OPCIONAL E O PADRAO NAO E' O ARQUIVO DA ARVORE.
+# MEDIDO 2026-12-10: o `qwen3-4b-formato-wnxf/model.wnxf` (28/nov) e' anterior
+# a correcao do escritor e tem 109 dos 253 tensores INT8 com escala NaN ou
+# negativa — o teste o reprova, e deve reprovar. Apontar o teste para ele por
+# padrao faria o `ctest` ficar vermelho por um artefato que nao e' o produto.
+# Sem o argumento, as secoes 1-6 medem o kernel na matriz sintetica e a 7 nao
+# roda; com `-DSG_WNXF_INT8=...` a 7 mede o byte de um arquivo de verdade.
+set(SG_WNXF_INT8 "" CACHE FILEPATH
+    "model.wnxf INT8 saudavel para a secao 7 do sg_prova_int8_gpu (opcional)")
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/prova_int8_gpu.cpp")
   add_executable(sg_prova_int8_gpu tests/prova_int8_gpu.cpp)
   # O loader do OpenCL e' dependencia DIRETA, como no `sg_bench_attn`: o teste
   # constroi o `ForwardGpu` e le a API crua.
   target_link_libraries(sg_prova_int8_gpu PRIVATE sg_core ${CMAKE_DL_LIBS})
-  add_test(NAME sg_prova_int8_gpu COMMAND sg_prova_int8_gpu)
+  if(SG_WNXF_INT8)
+    add_test(NAME sg_prova_int8_gpu
+             COMMAND sg_prova_int8_gpu 9728 2560 "${SG_WNXF_INT8}")
+  else()
+    add_test(NAME sg_prova_int8_gpu COMMAND sg_prova_int8_gpu)
+  endif()
   set_tests_properties(sg_prova_int8_gpu PROPERTIES SKIP_RETURN_CODE 77
                        TIMEOUT 300 LABELS "gpu")
 endif()
