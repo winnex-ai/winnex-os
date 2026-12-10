@@ -624,6 +624,87 @@ int main(int argc, char** argv) {
                   std::to_string(ms_pub / ms_dev) + "x — e' a FUNCAO, nao o kernel");
         }
 
+        // ── 8.1 O GANHO NAO SE REPRODUZ NA FORMA REAL DA CAMADA ────────
+        //
+        // MEDIDO 2026-12-10, e e' o numero que corrige a manchete facil: a
+        // secao 6 mede o int8 contra o bf16 numa matriz de 9.728 linhas, onde
+        // ainda ha' banda sobrando. Na CAMADA do WebWorld-14B as projecoes
+        // tem `out_dim` >= 5.120, e o GEMV ja' distribui um work-group por
+        // linha — a placa fica saturada de PARALELISMO e o gargalo deixa de
+        // ser banda. O int8 compra VRAM, nao velocidade.
+        //
+        // A primeira versao desta secao so' IMPRIMIA esse texto, com lacos
+        // vazios e `(void)` — narrativa vestida de teste, que e' o defeito
+        // que este arquivo existe para nao repetir. Agora ela mede.
+        {
+            std::printf("\n=== 8.1 o ganho da secao 6 na forma REAL da camada ===\n");
+            struct P { const char* nome; int out; int in; };
+            const P camada[] = {
+                {"model.layers.0.self_attn.q_proj.weight", 5120, 5120},
+                {"model.layers.0.mlp.gate_proj.weight",   17408, 5120},
+                {"model.layers.0.mlp.down_proj.weight",    5120, 17408},
+            };
+            // ── UM DEFEITO QUE ESTA SECAO PEGOU, E QUE VALE REGISTRAR ───
+            //
+            // A primeira medicao independente disto (o `mede_camada3`) deu
+            // int8 0,07 ms e bf16 0,08 ms — "o ganho nao se reproduz". Estava
+            // ERRADO: as duas medidas usavam a MESMA tag (`prova.camada`), e o
+            // `matmul_device` do braco bf16 encontrava o buffer INT8 que o
+            // braco anterior tinha deixado residente. Ele mediu o kernel int8
+            // duas vezes e chamou uma delas de bf16.
+            //
+            // Aqui as tags sao distintas (`c8.` e `cb.`). E' o mesmo defeito
+            // do `prova.int8.<r>` que este arquivo ja' documenta: tag errada
+            // nao da erro, da numero.
+            int medidos = 0, i8_mais_rapido = 0;
+            for (const auto& p : camada) {
+                const auto e = wn->int8_emprestado(p.nome);
+                if (!e || e.out_dim != p.out || e.in_dim != p.in) continue;
+                const std::vector<int8_t> qt = wn->int8_transposto(p.nome);
+                const std::vector<float> et(e.escalas, e.escalas + e.out_dim);
+                std::vector<float> xc((size_t)p.in, 0.5f), yc((size_t)p.out, 0.0f);
+                // O mesmo peso nas duas formas: sobe o int8 e o bf16 sob tags
+                // distintas, e mede os dois RESIDENTES.
+                const std::string tag8 = std::string("c8.") + p.nome;
+                const std::string tagb = std::string("cb.") + p.nome;
+                gpu->matmul_device_int8(tag8.c_str(), xc.data(), p.out, p.in, nullptr,
+                                        yc.data(), qt.data(), et.data(), true);
+                const std::vector<float> wf = wn->to_float_interface(wn->pesos_de(p.nome));
+                gpu->matmul(xc.data(), 1, wf.data(), p.out, p.in, nullptr, yc.data(),
+                            tagb.c_str());
+                auto medir = [&](bool i8) {
+                    auto uma = [&] {
+                        if (i8)
+                            gpu->matmul_device_int8(tag8.c_str(), xc.data(), p.out,
+                                                    p.in, nullptr, yc.data(),
+                                                    qt.data(), et.data(), true);
+                        else
+                            gpu->matmul_device(tagb.c_str(), xc.data(), 1, p.out,
+                                               p.in, nullptr, yc.data());
+                    };
+                    uma();                                   // aquece
+                    const auto t = std::chrono::steady_clock::now();
+                    for (int r = 0; r < 10; ++r) uma();
+                    return std::chrono::duration<double, std::milli>(
+                               std::chrono::steady_clock::now() - t).count() / 10;
+                };
+                const double ms8 = medir(true), msb = medir(false);
+                if (ms8 < msb) ++i8_mais_rapido;
+                ++medidos;
+                std::printf("  %-42s int8 %5.2f ms | bf16 %5.2f ms | %.2fx\n",
+                            std::string(p.nome).substr(std::string(p.nome).find("layers.")).c_str(), ms8, msb, msb / ms8);
+            }
+            checa("a secao 8.1 mediu a camada de verdade", medidos == 3,
+                  std::to_string(medidos) + " de 3 projecoes");
+            // O veredito NAO e' uma checagem: um numero que refuta o proprio
+            // trabalho nao pode ser um teste que falha quando o resultado vem.
+            std::printf("  int8 mais rapido em %d de %d: %s\n", i8_mais_rapido, medidos,
+                        i8_mais_rapido == medidos
+                            ? "ganho de velocidade REAL na forma da camada"
+                            : "o ganho da secao 6 NAO se reproduz na camada — "
+                              "o int8 compra VRAM, nao tempo");
+        }
+
         // ── 9. O BYTE SUBIDO PRECISA PODER SAIR ─────────────────────────
         //
         // MEDIDO 2026-12-10, no codigo deste mesmo dia: `tagged_q8`,
