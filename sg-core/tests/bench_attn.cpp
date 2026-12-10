@@ -370,6 +370,9 @@ int main(int argc, char** argv) {
     // `attn=0.229 ms/camada` (8,2 ms/token) com o split; o kernel acima da'
     // 489 ms/token no mesmo contexto. Os dois numeros nao podem estar certos
     // ao mesmo tempo, e so' medindo os dois lado a lado se descobre qual.
+    //
+    // `ms_split` fica FORA do bloco: o veredito no fim do arquivo e' dele.
+    double ms_split = 0.0;
     {
         cl_kernel ks = g.clCreateKernel(prog, "attention_split", &err);
         if (err == CL_SUCCESS && ks != nullptr) {
@@ -409,6 +412,7 @@ int main(int argc, char** argv) {
                 g.clEnqueueNDRangeKernel(q, ks, 2, nullptr, gsz_s, lsz_s, 0, nullptr, nullptr);
             g.clFinish(q);
             const double ms_s = em_ms(ts) / reps;
+            ms_split = ms_s;   // o veredito e' do kernel que o motor usa
 
             std::printf("%-28s %9.2f ms\n", "split, 1 camada", ms_s);
             std::printf("%-28s %9.2f ms  (%.1fx)\n", "split, 36 camadas",
@@ -427,17 +431,46 @@ int main(int argc, char** argv) {
         }
     }
 
+    // ── O VEREDITO E' DO KERNEL QUE O MOTOR USA (2026-12-10) ─────────────
+    //
+    // Antes esta linha julgava `ms`, o kernel SERIAL — que o motor aposentou.
+    // O texto saia com "usa 0% do pico" e virava manchete sobre a atencao do
+    // motor, quando o motor roda o outro kernel. E' o mesmo defeito que este
+    // banco existia para consertar, so' que no rodape: o numero certo estava
+    // tres linhas acima e o veredito olhava para o errado.
+    //
+    // O split e' medido no bloco acima; `ms_split > 0` significa que ele
+    // compilou e rodou. Sem ele, o veredito volta a ser do serial e diz isso.
     std::printf("\n");
-    if (bytes / (ms * 1e6) >= 0.60 * banda_pico) {
-        std::printf("VEREDITO: limitado por BANDA (%.0f%% do pico). O único "
-                    "caminho é mover menos bytes: bf16 corta 50%%, e fundir a "
-                    "1a e a 2a passada corta mais 33%%.\n",
-                    100.0 * (bytes / (ms * 1e6)) / banda_pico);
+    if (ms_split > 0.0) {
+        const double gbs_split = bytes / (ms_split * 1e6);
+        std::printf("VEREDITO (kernel que o motor usa, split): %.0f%% do pico de "
+                    "banda, %.1f ms/token.\n",
+                    100.0 * gbs_split / banda_pico, ms_split * 36.0);
+        if (gbs_split < 0.20 * banda_pico) {
+            // Nao citar um numero de CUs: ele muda com a placa (36 na 5060 Ti,
+            // 40 na T4) e um literal aqui viraria o mesmo tipo de numero
+            // inventado que este banco foi feito para eliminar.
+            std::printf("  Ha' folga de banda: o custo NAO e' mover K/V. E' "
+                        "ocupacao — o grid do split e' (ATT_TG=%d) x (seq*nh) "
+                        "work-groups, com a reducao em __local pesando mais que "
+                        "a leitura.\n", kAttTg);
+            std::printf("  O alvo e' o tiling por grupo de GQA (as 4 cabecas de "
+                        "consulta releem o MESMO K/V) e menos work-groups por "
+                        "linha.\n");
+        } else {
+            std::printf("  Limitado por banda: o caminho e' mover menos bytes "
+                        "(bf16 corta 50%%).\n");
+        }
+        std::printf("  O serial abaixo custa %.1fx mais e NAO e' o do produto; "
+                    "fica como referencia do que foi trocado.\n",
+                    ms / (ms_split > 0 ? ms_split : 1.0));
     } else {
-        std::printf("VEREDITO: usa %.0f%% do pico — há folga de banda, então o "
-                    "custo é outro (latência de uma thread por cabeça, ou o "
-                    "numero de work-groups).\n",
+        std::printf("VEREDITO (SEM o split: ele nao rodou nesta placa): o "
+                    "numero e' do kernel SERIAL, %.0f%% do pico.\n",
                     100.0 * (bytes / (ms * 1e6)) / banda_pico);
+        std::printf("  NAO use este numero para falar da atencao do motor — "
+                    "ele mede o kernel aposentado.\n");
     }
 
     g.clReleaseMemObject(bq); g.clReleaseMemObject(bk);
