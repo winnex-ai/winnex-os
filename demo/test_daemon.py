@@ -104,3 +104,87 @@ class TestEscopoDaConta:
         e = daemon.escopo_da_conta("c@x.com")
         modo = oct(Path(e["sessions"]).stat().st_mode & 0o777)
         assert modo == "0o700", modo
+
+
+class TestTetoContaEntregaENaoTentativa:
+    """O teto diário existe para poupar inferência, e contava o contrário.
+
+    ── O QUE ESTE TESTE PEGA (defeito medido em 2026-12-10) ─────────────
+    O `estado["contagem"] += 1` ficava ANTES do `try` da publicação, e o id do
+    pedido só entrava em `processados` no caminho do sucesso. Com a credencial
+    de escrita recusada, cada ciclo de 9 s reprocessava os mesmos 5 pedidos e
+    queimava 5 unidades do teto. Medido em produção: 300 tentativas em ~35 min,
+    todas falhando no upload, 300/300 no teto, demo parado até a virada do dia.
+
+    A asserção que importa é a primeira: com a publicação falhando, a contagem
+    NÃO pode subir. O teste roda `ciclo()` de verdade, com FTPS e motor
+    substituídos por dublês — é o único jeito de provar a ordem das operações,
+    porque o defeito era exatamente a ordem.
+    """
+
+    @pytest.fixture()
+    def ambiente(self, tmp_path, monkeypatch):
+        """`ciclo()` executável, com rede e motor dublados."""
+        estado_path = tmp_path / "processados.json"
+        monkeypatch.setattr(daemon, "ESTADO", estado_path)
+        monkeypatch.setattr(daemon, "ENGINE", "/bin/true")
+        monkeypatch.setattr(daemon, "CORPUS", "/tmp")
+        monkeypatch.setattr(daemon, "CRED", "/tmp")
+        monkeypatch.setattr(daemon, "PROVS", "/tmp")
+        monkeypatch.setattr(daemon, "FTP_PASS", "x")
+        monkeypatch.setattr(daemon, "FTP_USER_LEITURA", "u")
+        monkeypatch.setattr(daemon, "FTP_PASS_LEITURA", "p")
+        monkeypatch.setattr(daemon, "TETO_DIA", 300)
+        monkeypatch.setattr(daemon.os, "access", lambda *a, **k: True)
+        monkeypatch.setattr(daemon, "conectar", lambda *a, **k: object())
+        monkeypatch.setattr(daemon, "rodar_motor",
+                            lambda *a, **k: {"texto": "resposta", "meta": {}})
+
+        pedidos = [{"id": f"id{i:02d}", "q": f"pergunta {i}", "conta": "a@x.com"}
+                   for i in range(5)]
+        monkeypatch.setattr(daemon, "baixar_pedidos", lambda ftp: list(pedidos))
+        return estado_path
+
+    def _estado(self, caminho):
+        import json
+        return json.loads(caminho.read_text()) if caminho.exists() else {}
+
+    def test_publicacao_falhando_nao_consome_o_teto(self, ambiente, monkeypatch):
+        def publicar_quebrado(*a, **k):
+            raise OSError("530 Login incorrect.")
+        monkeypatch.setattr(daemon, "publicar", publicar_quebrado)
+
+        daemon.ciclo(uma_vez=True)
+
+        assert self._estado(ambiente).get("contagem", 0) == 0, (
+            "o teto contou tentativa, não entrega — é o defeito de 2026-12-10")
+
+    def test_publicacao_falhando_nao_reprocessa_o_mesmo_pedido(self, ambiente,
+                                                              monkeypatch):
+        def publicar_quebrado(*a, **k):
+            raise OSError("530 Login incorrect.")
+        monkeypatch.setattr(daemon, "publicar", publicar_quebrado)
+
+        daemon.ciclo(uma_vez=True)
+        vistos = set(self._estado(ambiente).get("processados") or [])
+
+        # O ciclo seguinte não pode ver os mesmos como novos: era isso que
+        # transformava uma credencial inválida em 300 tentativas, repetindo os
+        # mesmos ids a cada 9 s. `uma_vez=True` atende 1 por ciclo, então o
+        # primeiro ciclo marcou um — o que importa é que o segundo não o
+        # atenda DE NOVO.
+        assert len(vistos) == 1, vistos
+        daemon.ciclo(uma_vez=True)
+        depois = set(self._estado(ambiente).get("processados") or [])
+        assert vistos < depois, "o mesmo pedido voltou na fila"
+        assert len(depois) == 2, depois
+
+    def test_publicacao_ok_conta_e_marca(self, ambiente, monkeypatch):
+        monkeypatch.setattr(daemon, "publicar", lambda *a, **k: None)
+
+        daemon.ciclo(uma_vez=True)
+
+        # Uma entrega por ciclo em `uma_vez=True`: a contagem tem de ser 1.
+        e = self._estado(ambiente)
+        assert e.get("contagem") == 1, e
+        assert len(e.get("processados") or []) == 1, e

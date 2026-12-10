@@ -457,8 +457,10 @@ def ciclo(uma_vez: bool = False) -> int:
             historico = pedido.get("historico") or []
             if historico:
                 log(f"     com {len(historico)} turno(s) de contexto")
+            # Só vira True depois que `publicar` volta sem exceção. É o que o
+            # teto diário conta (ver o `finally` do bloco de publicação).
+            entregue = False
             resposta = rodar_motor(pergunta, historico, pedido.get("conta", ""))
-            estado["contagem"] += 1
             corpo = {
                 "id": pid,
                 "q": pergunta,
@@ -478,9 +480,33 @@ def ciclo(uma_vez: bool = False) -> int:
                 # A primeira conexão é a da API — é nela que o ask.php
                 # procura o arquivo, então é ela que precisa receber.
                 publicar(ftp_leitura, ftp_escrita, pid, corpo)
-                estado["processados"].append(pid)
+                entregue = True
+                # ── O PEDIDO SAI DA FILA MESMO QUANDO A PUBLICAÇÃO FALHA ──
+                #
+                # MEDIDO 2026-12-10: o `append` do `processados` estava só no
+                # caminho do sucesso. Quando a credencial de escrita foi
+                # recusada, o pedido nunca era marcado como visto e voltava no
+                # ciclo seguinte — a mesma pergunta, de novo, para sempre. O
+                # log mostra o mesmo id a cada 9 s.
+                #
+                # Pior: o `estado["contagem"] += 1` ficava ANTES do `try`, e o
+                # contador é o teto diário que existe para POUPAR inferência.
+                # Cada repetição queimava uma unidade de um teto que devia
+                # contar respostas entregues. Resultado medido: 300 tentativas
+                # em ~35 min, todas falhando no upload, 300/300 no teto, e o
+                # demo parado até a virada do dia.
+                #
+                # Duas correções, e a segunda é a que importa:
+                #   1. o pedido é marcado como visto no `finally`, com ou sem
+                #      sucesso — reprocessar não conserta a credencial, só
+                #      gasta motor;
+                #   2. o contador anda só quando a resposta foi ENTREGUE.
+                #
+                # O que se perde: um pedido cuja publicação falhou por solavanco
+                # de rede não é retentado. É o trade-off certo — quem pergunta
+                # recebe erro do `ask.php` (o arquivo não existe) e pergunta de
+                # novo, enquanto a alternativa deixa o serviço inteiro parado.
                 processados += 1
-                estado["processados"] = estado["processados"][-5000:]
             except Exception as exc:              # noqa: BLE001
                 log(f"  falha ao publicar {pid}: {type(exc).__name__}: {str(exc)[:80]}")
                 # A conexão de escrita pode ter morrido; a próxima tentativa
@@ -491,6 +517,14 @@ def ciclo(uma_vez: bool = False) -> int:
                 except Exception:                 # noqa: BLE001
                     pass
                 ftp_escrita = None
+            finally:
+                # MARCADO SEMPRE. O teto conta só a entrega; a fila esquece o
+                # pedido nos dois desfechos. Ver o bloco acima.
+                if pid not in estado["processados"]:
+                    estado["processados"].append(pid)
+                estado["processados"] = estado["processados"][-5000:]
+                if entregue:
+                    estado["contagem"] += 1
         return processados
     finally:
         for conexao in (ftp_leitura, ftp_escrita):
