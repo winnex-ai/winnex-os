@@ -540,6 +540,63 @@ int main(int argc, char** argv) {
             checa("o byte real ganha do caminho de hoje", ms_ri < ms_rb,
                   std::to_string(ms_rb / ms_ri) + "x");
         }
+
+        // ── 8. O CAMINHO PUBLICO NAO E' O CAMINHO DE DECODE ─────────────
+        //
+        // MEDIDO 2026-12-10, e e' a causa de um numero publicado errado:
+        // `ForwardGpu::matmul()` (o publico, que o `bench_gemm` chama) NAO
+        // tem o despacho por `seq` — as linhas `use_gemv` moram dentro de
+        // `matmul_device()`. Em `seq=1` o produto usa o GEMV (1,99 ms no
+        // lm_head); o banco, chamando `matmul()`, mede o GEMM tiled (13,04
+        // ms). A razao de 6,55x nao e' kernel: e' a FUNCAO.
+        //
+        // Esta secao mede a razao em vez de afirma-la, porque ela e' o
+        // argumento inteiro de que "o banco estava medindo outro caminho".
+        {
+            const int Ob = 151936, Ib = 2560;      // lm_head do Qwen3-4B
+            std::printf("\n=== 8. matmul() publico contra matmul_device() ===\n");
+            std::printf("  forma: lm_head [%d x %d], seq=1\n", Ob, Ib);
+            std::mt19937 rng3(20261212);
+            std::uniform_real_distribution<float> d3(-0.1f, 0.1f);
+            std::vector<float> Ab((size_t)Ib), Wb((size_t)Ob * Ib),
+                Cb((size_t)Ob), bb((size_t)Ob, 0.0f);
+            for (auto& v : Ab) v = d3(rng3);
+            for (auto& v : Wb) v = d3(rng3);
+
+            gpu->declare_weight_bytes((size_t)(8.04e9));   // o Qwen3-4B inteiro
+            // Sobe o peso e o deixa residente sob a tag; e' o que o banco faz.
+            gpu->matmul(Ab.data(), 1, Wb.data(), Ob, Ib, bb.data(), Cb.data(),
+                        "prova.lm_head");
+            checa("o peso do lm_head esta' em bf16 no device",
+                  gpu->weights_are_bf16(),
+                  gpu->weights_are_bf16() ? "sim" : "nao — o A/B mediria f32");
+
+            auto cron = [&](const char* rotulo, bool usar_device, int reps) {
+                auto uma = [&] {
+                    if (usar_device)
+                        gpu->matmul_device("prova.lm_head", Ab.data(), 1, Ob, Ib,
+                                           bb.data(), Cb.data());
+                    else
+                        gpu->matmul(Ab.data(), 1, Wb.data(), Ob, Ib, bb.data(),
+                                    Cb.data(), "prova.lm_head");
+                };
+                uma();                                  // aquece
+                const auto t = std::chrono::steady_clock::now();
+                for (int r = 0; r < reps; ++r) uma();
+                const double ms = std::chrono::duration<double, std::milli>(
+                                      std::chrono::steady_clock::now() - t)
+                                      .count() / reps;
+                const double gbs = (double)Ob * Ib * 2 / (ms * 1e6);
+                std::printf("  %-46s %7.2f ms  (%.0f GB/s em bf16)\n", rotulo, ms, gbs);
+                return ms;
+            };
+            const double ms_pub = cron("matmul() publico  <- o que o banco mede", false, 3);
+            const double ms_dev = cron("matmul_device()  <- o que o produto usa", true, 20);
+            std::printf("  razao: %.2fx\n", ms_pub / ms_dev);
+            checa("o caminho publico e' mais lento que o de decode (medido)",
+                  ms_pub > ms_dev * 1.5,
+                  std::to_string(ms_pub / ms_dev) + "x — e' a FUNCAO, nao o kernel");
+        }
     } else {
         std::printf("\n(sem caminho de .wnxf: as secoes 1-6 medem o kernel numa\n"
                     " matriz sintetica. Passe [out] [in] <model.wnxf> para o byte real.)\n");
