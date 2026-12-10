@@ -63,6 +63,7 @@ struct Api {
     cl_int (*clBuildProgram)(cl_program, cl_uint, const cl_device_id*, const char*,
                              void (*)(cl_program, void*), void*);
     cl_int (*clGetProgramBuildInfo)(cl_program, cl_device_id, cl_program_build_info, size_t, void*, size_t*);
+    cl_int (*clGetKernelWorkGroupInfo)(cl_kernel, cl_device_id, cl_kernel_work_group_info, size_t, void*, size_t*);
     cl_kernel (*clCreateKernel)(cl_program, const char*, cl_int*);
     cl_mem (*clCreateBuffer)(cl_context, cl_mem_flags, size_t, void*, cl_int*);
     cl_int (*clSetKernelArg)(cl_kernel, cl_uint, size_t, const void*);
@@ -92,6 +93,7 @@ bool carregar(std::string* motivo) {
     CARREGA(clCreateContext, "clCreateContext");
     CARREGA(clCreateCommandQueue, "clCreateCommandQueue");
     CARREGA(clCreateProgramWithSource, "clCreateProgramWithSource");
+    CARREGA(clGetKernelWorkGroupInfo, "clGetKernelWorkGroupInfo");
     CARREGA(clBuildProgram, "clBuildProgram");
     CARREGA(clGetProgramBuildInfo, "clGetProgramBuildInfo");
     CARREGA(clCreateKernel, "clCreateKernel");
@@ -113,6 +115,8 @@ using Relogio = std::chrono::steady_clock;
 double em_ms(Relogio::time_point a) {
     return std::chrono::duration<double, std::milli>(Relogio::now() - a).count();
 }
+
+const int kAttTg = 32;   // espelha o ATT_TG do kernel; o host confere
 
 const char* kAttnSrc = R"(
 // Cópia fiel de `attention_device_kv` (forward_gpu.cpp:885), sem o `attention_
@@ -159,6 +163,107 @@ __kernel void attention_f32(
     }
     const float inv = den > 0.0f ? 1.0f / den : 0.0f;
     for (int j = 0; j < hd; ++j) oh[j] *= inv;
+}
+
+// ── attention_split: O KERNEL QUE O MOTOR USA DE FATO (2026-12-10) ────────
+//
+// O banco media so' o kernel acima, que resolve UMA linha de atencao por
+// work-item: no decode o grid e' (1, nh) = 32 itens numa placa de 36 CUs. Ele
+// e' o `attention_device_kv`, e o motor o APOSENTOU — `forward_gpu.cpp:2445`
+// registra a medicao: o residente era 2,8x MAIS LENTO que o split no mesmo
+// prompt. Medir so' ele dava 489 ms/token de atencao no relatorio, contra
+// 8,2 ms que o servico gasta. Um banco que mede o caminho morto decide sobre
+// o caminho morto.
+//
+// Este e' copia fiel de `attention_split` (forward_gpu.cpp:755): softmax
+// online em float4, ATT_TG work-items por linha reduzindo (m, l, O) em
+// __local. Os literais ATT_TG/ATT_HD_MAX sao duplicados de proposito, como la'
+// — e o host confere o reqd_work_group_size depois do build.
+#define ATT_TG 32
+#define ATT_HD_MAX 128
+
+__kernel __attribute__((reqd_work_group_size(ATT_TG, 1, 1)))
+void attention_split(
+    __global const float* Q, __global const float* K, __global const float* V,
+    __global float* O, int seq, int ctx, int nh, int nkv, int hd, int cache_pos)
+{
+    const int g = (int)get_global_id(1);
+    const int t = g / nh, h = g % nh;
+    const int lid = (int)get_local_id(0);
+    if (t >= seq || h >= nh) return;
+
+    const int gqa = nh / nkv;
+    const int kvh = h / gqa;
+    const int lim = cache_pos + t + 1;
+    const __global float* qh = Q + ((size_t)t * nh + h) * hd;
+    const float scale = rsqrt((float)hd);
+
+    __local float s_m[ATT_TG], s_l[ATT_TG];
+    __local float s_o[ATT_TG][ATT_HD_MAX];
+
+    float m = -INFINITY, l = 0.0f;
+    float4 acc[ATT_HD_MAX / 4];
+    for (int j = 0; j < ATT_HD_MAX / 4; ++j) acc[j] = (float4)(0.0f);
+
+    const __global float4* q4 = (const __global float4*)qh;
+    const int hd4 = hd >> 2;
+
+    for (int u = lid; u < lim; u += ATT_TG) {
+        const __global float* kh = K + ((size_t)u * nkv + kvh) * hd;
+        const __global float4* k4 = (const __global float4*)kh;
+        float4 a = (float4)(0.0f, 0.0f, 0.0f, 0.0f);
+        for (int j = 0; j < hd4; ++j) {
+            const float4 qq = q4[j], kk = k4[j];
+            a.x += qq.x * kk.x; a.y += qq.y * kk.y;
+            a.z += qq.z * kk.z; a.w += qq.w * kk.w;
+        }
+        float s = ((a.x + a.y) + (a.z + a.w)) * scale;
+        for (int j = (hd4 << 2); j < hd; ++j) s += 0.0f;   // hd e' mult. de 4 aqui
+
+        const float mn = fmax(m, s);
+        const float corr = (m == -INFINITY) ? 0.0f : exp(m - mn);
+        const float p = exp(s - mn);
+        l = l * corr + p;
+        m = mn;
+        const __global float* vh = V + ((size_t)u * nkv + kvh) * hd;
+        const __global float4* v4 = (const __global float4*)vh;
+        for (int j = 0; j < hd4; ++j) {
+            const float4 vv = v4[j];
+            float4 ao = acc[j];
+            ao.x = ao.x * corr + p * vv.x;
+            ao.y = ao.y * corr + p * vv.y;
+            ao.z = ao.z * corr + p * vv.z;
+            ao.w = ao.w * corr + p * vv.w;
+            acc[j] = ao;
+        }
+    }
+
+    s_m[lid] = m; s_l[lid] = l;
+    {
+        const float* ap = (const float*)acc;
+        for (int j = 0; j < hd; ++j) s_o[lid][j] = ap[j];
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    for (int st = ATT_TG / 2; st > 0; st >>= 1) {
+        if (lid < st) {
+            const float m1 = s_m[lid], m2 = s_m[lid + st];
+            const float mn = fmax(m1, m2);
+            const float c1 = (m1 == -INFINITY) ? 0.0f : exp(m1 - mn);
+            const float c2 = (m2 == -INFINITY) ? 0.0f : exp(m2 - mn);
+            s_l[lid] = s_l[lid] * c1 + s_l[lid + st] * c2;
+            for (int j = 0; j < hd; ++j)
+                s_o[lid][j] = s_o[lid][j] * c1 + s_o[lid + st][j] * c2;
+            s_m[lid] = mn;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+
+    if (lid == 0) {
+        const float inv = s_l[0] > 0.0f ? 1.0f / s_l[0] : 0.0f;
+        __global float* oh = O + ((size_t)t * nh + h) * hd;
+        for (int j = 0; j < hd; ++j) oh[j] = s_o[0][j] * inv;
+    }
 }
 )";
 
@@ -258,6 +363,69 @@ int main(int argc, char** argv) {
                 100.0 * (bytes / (ms * 1e6)) / banda_pico);
     const double por_token = ms * 36.0;
     std::printf("%-28s %9.1f ms\n", "36 camadas (1 token)", por_token);
+
+    // ── O MESMO TRABALHO NO KERNEL QUE O MOTOR USA ───────────────────────
+    //
+    // MEDIR SO' O DE CIMA E' MEDIR O CAMINHO MORTO. O servico reporta
+    // `attn=0.229 ms/camada` (8,2 ms/token) com o split; o kernel acima da'
+    // 489 ms/token no mesmo contexto. Os dois numeros nao podem estar certos
+    // ao mesmo tempo, e so' medindo os dois lado a lado se descobre qual.
+    {
+        cl_kernel ks = g.clCreateKernel(prog, "attention_split", &err);
+        if (err == CL_SUCCESS && ks != nullptr) {
+            // CL_KERNEL_WORK_GROUP_SIZE e' o MAXIMO que o device aceita (256
+            // nesta placa) — NAO o `reqd_work_group_size`. Confundir os dois
+            // imprime "DIVERGE" num kernel correto, que e' o mesmo tipo de
+            // instrumento que mente que este banco existia para consertar.
+            // O atributo compilado vem de CL_KERNEL_COMPILE_WORK_GROUP_SIZE.
+            size_t reqd[3] = {0, 0, 0};
+            g.clGetKernelWorkGroupInfo(ks, dev, CL_KERNEL_COMPILE_WORK_GROUP_SIZE,
+                                       sizeof(reqd), reqd, nullptr);
+            std::printf("\nreqd_work_group_size do split = %zu (ATT_TG=%d)%s\n",
+                        reqd[0], kAttTg,
+                        (reqd[0] == (size_t)kAttTg) ? " ok" : " DIVERGE");
+
+            for (int a = 0; a < 10; ++a) {
+                cl_int li = a;
+                const void* p = (a < 4) ? (const void*)((a == 0) ? &bq : (a == 1) ? &bk
+                                       : (a == 2) ? &bv : &bo)
+                                        : (const void*)&li;
+                if (a == 4) li = seq;
+                else if (a == 5) li = ctx;
+                else if (a == 6) li = nh;
+                else if (a == 7) li = nkv;
+                else if (a == 8) li = hd;
+                else if (a == 9) li = cache_pos;
+                if (a >= 4) p = (const void*)&li;
+                g.clSetKernelArg(ks, a, (a < 4) ? sizeof(cl_mem) : sizeof(int), p);
+            }
+            const size_t gsz_s[2] = {(size_t)kAttTg, (size_t)seq * (size_t)nh};
+            const size_t lsz_s[2] = {(size_t)kAttTg, 1};
+            for (int i = 0; i < 3; ++i)
+                g.clEnqueueNDRangeKernel(q, ks, 2, nullptr, gsz_s, lsz_s, 0, nullptr, nullptr);
+            g.clFinish(q);
+            const auto ts = Relogio::now();
+            for (int i = 0; i < reps; ++i)
+                g.clEnqueueNDRangeKernel(q, ks, 2, nullptr, gsz_s, lsz_s, 0, nullptr, nullptr);
+            g.clFinish(q);
+            const double ms_s = em_ms(ts) / reps;
+
+            std::printf("%-28s %9.2f ms\n", "split, 1 camada", ms_s);
+            std::printf("%-28s %9.2f ms  (%.1fx)\n", "split, 36 camadas",
+                        ms_s * 36.0, ms / (ms_s > 0 ? ms_s : 1.0));
+            std::printf("%-28s %9.1f GB/s\n", "split, banda efetiva",
+                        bytes / (ms_s * 1e6));
+
+            // A razão que o serviço mede é a que vale: se o split for muito
+            // mais rápido, é ELE o gargalo a atacar — e o de cima é história.
+            std::printf("\nO MOTOR USA O SPLIT. O gargalo de atencao que conta "
+                        "e' %.1f ms/token, nao %.1f.\n", ms_s * 36.0, ms * 36.0);
+            g.clReleaseKernel(ks);
+        } else {
+            std::printf("\nsplit NAO compilou (err=%d) — o motor cairia no "
+                        "caminho serial.\n", (int)err);
+        }
+    }
 
     std::printf("\n");
     if (bytes / (ms * 1e6) >= 0.60 * banda_pico) {

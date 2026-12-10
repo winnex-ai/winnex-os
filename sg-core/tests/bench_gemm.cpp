@@ -38,6 +38,12 @@
 #include <string>
 #include <vector>
 
+// Bytes por peso que o caminho medido move. 4 = f32 (o `matmul` publico);
+// 2 = bf16 (o que o modelo em disco tem e o que o decode le).
+#ifndef PESO_B
+#define PESO_B 4
+#endif
+
 using winnex_nano::ForwardGpu;
 
 namespace {
@@ -87,6 +93,60 @@ int main(int argc, char** argv) {
         {"lm_head [151936x2560]", 151936, 2560, 0},
     };
 
+    // ── 36 CAMADAS, QUE O TOTAL NAO MULTIPLICAVA (2026-12-10) ────────────
+    //
+    // O cabecalho do relatorio dizia "POR TOKEN (36 camadas + lm_head)" e a
+    // conta somava `bytes * por_camada` e parava ali: o `por_camada` cobre as
+    // 2+2+3 matrizes de UMA camada, nunca as 36. Conferido pelos numeros que
+    // ele mesmo imprimia em `seq=128`:
+    //
+    //   q/o 83,9 MB + k/v 21,0 MB + gate/up/down 298,8 MB + lm_head 1.555,8 MB
+    //   = 1.959,5 MB  ->  impresso como "2,1 GB por token"
+    //
+    // e o peso por token do Qwen3-4B e' 8,04 GB em bf16. O numero estava 4x
+    // abaixo do proprio nome, e foi assim que "59 GB/s = 13% da banda" virou a
+    // manchete da secao 5.2 do deposito sg-core. A banda NAO estava em 13%:
+    // com os 36 aplicados, o mesmo tempo da 72%.
+    const int kCamadas = 36;
+    auto camadas = [kCamadas](int por_camada) { return por_camada > 0 ? kCamadas : 1; };
+
+    // ── DECLARAR O TAMANHO, OU O CAMINHO NAO E' O DO PRODUTO ─────────────
+    //
+    // `should_use_bf16()` decide o dtype a partir do TOTAL que o motor diz que
+    // vai subir (`declare_weight_bytes`). Sem esta chamada `declared_total` fica
+    // 0, o motor conclui que tudo cabe em f32 e sobe os pesos assim — mesmo com
+    // `WINNEX_GPU_DTYPE=bf16`. MEDIDO 2026-12-10: sem declarar, o lm_head levava
+    // 13,0 ms no banco e 1,96 ms no servico; declarando 8,04 GB (o tamanho real
+    // do Qwen3-4B), o banco cai para o mesmo caminho que o produto usa.
+    {
+        double total_f32 = 0.0;
+        for (const Forma& f : formas)
+            total_f32 += (double)f.out_dim * (double)f.in_dim * 4.0 *
+                         (f.por_camada > 0 ? kCamadas : 1);
+        gpu.declare_weight_bytes((size_t)total_f32);
+        std::printf("declarado ao motor: %.2f GB em f32 (decide f32 vs bf16)\n",
+                    total_f32 / 1e9);
+    }
+
+    // ── bytes LIDOS != bytes que o dispositivo tem de buscar (2026-12-10) ──
+    //
+    // `bytes` conta f32 porque os buffers deste banco sao f32. Mas o decode do
+    // produto le os pesos em BF16 — o .wnxf/.safetensors tem 2 bytes por peso,
+    // e e' ISSOS que o kernel busca na memoria. Contar 4 bytes mede um modelo
+    // que nao existe, e dobra o denominador da banda.
+    //
+    // MEDIDO, e e' o que expoe o erro: em `seq=1` a coluna impressa dava
+    // 13,00 ms para o lm_head. O servico de producao gasta 1,96 ms no MESMO
+    // lm_head. A razao 6,6x nao e' o kernel — e' o caminho: este banco chama
+    // `gpu.matmul()`, que reenvia W pela PCIe a cada chamada e roda o GEMM
+    // f32 tiled. O produto usa `gemv_bias_bf16` com o peso ja' residente.
+    //
+    // O modelo de bytes passa a ser explicito no rotulo, e os dois numeros
+    // saem lado a lado. `PESO_B` diz quantos bytes por peso o caminho medido
+    // move de fato.
+    std::printf("modelo de bytes: %.0f B por peso (f32=4, bf16=2)\n",
+                (double)PESO_B);
+
     std::mt19937 rng(42);
     std::uniform_real_distribution<float> dist(-0.1f, 0.1f);
 
@@ -129,7 +189,10 @@ int main(int argc, char** argv) {
         // Bytes: os pesos são relidos a cada faixa de `tile_m` linhas de A.
         // O piso é `O*I*4` (uma passada) mais `L*I*4` (A) e `L*O*4` (C).
         // Medir o piso é o que dá o "% de banda" comparável ao teto.
-        const double bytes = (double)O * I * 4 + (double)L * I * 4 + (double)L * O * 4;
+        // W pesa PESO_B por elemento (o que o caminho medido le); A e C sao
+        // ativacoes f32 nos dois casos. Sem esta distincao o denominador da
+        // banda dobrava e o "% de banda" caia pela metade.
+        const double bytes = (double)O * I * PESO_B + (double)L * I * 4 + (double)L * O * 4;
         const double gbs = bytes / (ms * 1e6);
         const double flops = 2.0 * L * O * I;
         const double gflops = flops / (ms * 1e6);
@@ -138,8 +201,8 @@ int main(int argc, char** argv) {
         std::printf("%-26s %10.2f %12.1f %11.0f%% %10.1f %8.1f\n",
                     f.nome, ms, gbs, 100.0 * gbs / banda_pico_gbs, gflops, ai);
 
-        ms_total += ms * (f.por_camada > 0 ? f.por_camada : 1);
-        bytes_total += bytes * (f.por_camada > 0 ? f.por_camada : 1);
+        ms_total += ms * camadas(f.por_camada);
+        bytes_total += bytes * camadas(f.por_camada);
     }
 
     std::printf("%s\n", std::string(86, '-').c_str());
