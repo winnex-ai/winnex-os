@@ -273,3 +273,60 @@ gerando texto correto; o `.wnxf` em `device` gera texto correto a 29,3 tok/s.
 
 **Não corrigido:** o A/B do notebook (precisa do `.wnxf`, §2.4); o SIGSEGV da
 T4 (precisa do despejo de lá, §3.3).
+
+---
+
+## 5. A suíte: 25 de 26, e a que falha não é desta sessão
+
+```
+96% tests passed, 1 tests failed out of 26
+
+The following tests FAILED:
+	 22 - sg_recusa (Failed)                                gpu
+```
+
+`sg_recusa` falha, e **não é regressão desta sessão**. Verificado com um
+worktree em `HEAD~2` (`4a75deb`, antes do kernel `gemm_bias_int8` e antes dos
+dois commits de hoje), compilado do zero:
+
+```
+modo=cpu gpu=0 causa=3
+motivo: device mode was accepted for a 7.5 GB model (of 15.5 GB total) but
+        the weight upload FAILED.
+  [FALHA] a mensagem cita o livre exatamente quando ele foi medido
+```
+
+A falha é idêntica. A causa:
+
+O teste constrói `Vazio`, um `Pesos` falso que responde `has() == false` para
+todo nome e devolve `{}` em `to_float_interface`. Ele existe para exercitar a
+REDAÇÃO da recusa, não o upload. Mas `eng.enable_gpu()` chama
+`warm_device_weights()`, a camada 0 não sobe em int8 (`int8_emprestado` de um
+`Pesos` vazio é ponteiro nulo), cai em `warm_stream_layer`, e a primeira
+projeção chama `gpu_->matmul(..., W.data(), ...)` com `W` **vazio** —
+`W.data()` de um vetor vazio pode ser nulo, e `weight_buffer` lança
+`ForwardGpu: weight not resident: L0.q_proj`.
+
+A exceção é capturada em `warm_stream_layer`, que devolve `false`;
+`warm_device_weights` devolve `false`; e o motor escolhe `RecusaGpu::UploadFalhou`
+— que é a causa certa para o sintoma errado. A asserção que falha é:
+
+```cpp
+checar(falou_do_livre == mediu,
+       "a mensagem cita o livre exatamente quando ele foi medido");
+```
+
+Com `causa == UploadFalhou` a mensagem não fala do livre, mas
+`recusa_livre_medido()` diz que a fonte respondeu — as duas coisas divergem.
+
+**Por que não corrigi agora:** a correção tem duas formas e as duas mudam o
+que o teste afirma, não o motor. (a) O teste podia pular a asserção para
+causas que não são `NaoCabe` — ela já está aninhada em `if (causa == NaoCabe)`
+para o bloco 2, mas não para o bloco 1. (b) `matmul` podia recusar `W` nulo
+com uma mensagem própria em vez de "weight not resident", porque um `W` nulo
+não é uma tag ausente. A (b) é a que vale — o erro de hoje já custou uma
+sessão e a mensagem esteve a um `grep` de enganar. Mas é mudança de mensagem
+de erro num caminho de produção, e precisa de decisão, não de reflexo.
+
+Fica registrado aqui com o comando que reproduz, em vez de "um teste falhou".
+
