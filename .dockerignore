@@ -75,6 +75,25 @@ core/dist/
 **/.local/state/
 **/logs/
 
+# ── O QUE O DEMO PÚBLICO JÁ RESPONDEU NÃO ENTRA NA IMAGEM ─────────────────
+#
+# MEDIDO 2026-12-11, ao montar esta imagem: `demo/site/state/daemon.log` tem
+# 8,7 MB e **7.202 perguntas de visitantes reais** do demo público, com
+# `processados.json` ao lado (8,5 KB de ids). A imagem fazia `COPY demo`, então
+# o histórico de uma máquina viajaria para todas as seguintes — exatamente o
+# que a regra acima diz que não pode, e que nenhuma regra casa hoje porque o
+# caminho não é `logs/` nem `.winnex-agent/`.
+#
+# O `daemon.py` daqui NÃO roda na imagem: a pilha horizontal é
+# gateway -> agente -> motor, e o daemon do demo é a outra rota (FTP + JSONL).
+# O que a imagem precisa do demo é nada; `gateway/static` já tem a página.
+**/demo/site/state/
+**/demo/workspace/
+demo/
+# O corpus do demo é conteúdo, não componente: entra por volume, como o modelo.
+**/*.wnxc
+**/*.wnxd
+
 # Secrets must never enter a build context. These are mounted at run time.
 **/gateway-secret.conf
 **/alias-secret.secret

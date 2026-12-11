@@ -77,8 +77,24 @@ RUN pip3 install --no-cache-dir --break-system-packages \
 
 WORKDIR /opt/winnex-ai-os
 COPY gateway /opt/winnex-ai-os/gateway
-COPY demo /opt/winnex-ai-os/demo
-COPY men-nano /opt/winnex-ai-os/men-nano
+# ── `demo/` E `men-nano/` SAÍRAM DA IMAGEM, E A RAZÃO É DIFERENTE EM CADA UM ─
+#
+# MEDIDO 2026-12-11, antes de publicar: nada neste arquivo nem no gateway lê
+# `/opt/winnex-ai-os/demo` (`grep -rn "winnex-ai-os/demo" gateway/` → 0) nem
+# importa `men_nano` (→ 0). Os dois eram peso morto na imagem.
+#
+# No caso do `demo/` o peso era também um VAZAMENTO: `demo/site/state/` tem o
+# `daemon.log` com 7.202 perguntas de visitantes reais do demo público, e o
+# `COPY demo` levava isso para dentro da imagem — o histórico de uma máquina
+# publicado em todas as seguintes. O `.dockerignore` agora exclui `demo/`, e
+# esta linha deixou de copiá-lo de qualquer forma.
+#
+# A página do demo continua na imagem: ela mora em `gateway/static/demo.html`,
+# que vem junto do `COPY gateway` acima. É de lá que `/demo` a serve
+# (`DEMO_HTML` em gateway.py:794).
+#
+# `men-nano` é a memória. Ela não é vertical e não é o problema de escopo; é
+# que esta imagem não a executa — quem a quiser sobe o serviço dela.
 
 # ── `config.json` NÃO EXISTE NA ÁRVORE, E O DOCKERFILE ANTIGO SUPUNHA QUE SIM ─
 #
