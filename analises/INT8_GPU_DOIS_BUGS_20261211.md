@@ -19,10 +19,11 @@ não no encoder.
 
 | pergunta | resposta | evidência |
 |---|---|---|
-| o A/B do cache int8 mede o cache? | **não** | `device` + safetensors nunca chama `load_layer` |
+| o A/B do cache int8 mede o cache? | **não** — em nenhum dos três modos testados | `device`+safetensors nunca chama `load_layer`; `stream`+`.wnxf` usa outro transpositor; `cpu`+`.wnxf` é o único com dois lados |
 | o `.wnxf` em `device` serve? | **não**, antes de hoje | 3 linhas de log + erro reproduzido |
 | o SIGSEGV é do encoder? | **não** — é do decode | 12 despejos, frames resolvidos |
 | o encoder ainda morre? | **não reproduzido** | 4 condições locais, 22/22 HTTP 200 |
+| o interruptor `WINNEX_NO_INT8_CACHE` funciona? | **sim** | a linha `[int8] cache de pesos ligado` some com a variável |
 
 ---
 
@@ -189,16 +190,60 @@ transposição nenhuma. Medido com `.wnxf` em CPU (o caminho que o cache serve):
 `load` caiu 4.600× e o token 2,96×. A correção é real; o A/B do notebook é que
 não podia vê-la.
 
-### 2.4. O que fazer com a seção
+### 2.4. O `stream` também não mede — e a medição é que diz isso
 
-O A/B de `WINNEX_NO_INT8_CACHE` só tem sentido **com o `.wnxf`**. Duas opções
-honestas, e nenhuma delas é "medir de novo do jeito que estava":
+A opção 1 acima parecia certa: converter para `.wnxf` e rodar o A/B em `stream`,
+que é o caminho de uma camada por vez. Foi medido, e **refutou a hipótese**:
+
+| `stream` + `.wnxf` | `load`/camada | `TOTAL` |
+|---|---|---|
+| com cache | 0,011 ms | 2.840 ms/token |
+| `WINNEX_NO_INT8_CACHE=1` | 0,010 ms | 2.843 ms/token |
+
+Idênticos, e o interruptor **funciona**: com a variável ligada, a linha
+`[int8] cache de pesos ligado` não sai no log. O que não tem dois lados é o
+caminho. Em `stream`, `run_layer` sobe a camada por `warm_stream_layer_int8`,
+que lê o payload com `int8_emprestado` e o transpõe num **laço local** — não
+passa por `load_layer` nem por `int8_cache`. O `load` que o `[decode]` reporta
+em `stream` é o `load_layer_shallow` (normas e vieses), 0,011 ms.
+
+Quem consome `int8_cache` é o caminho **sem device**: o laço de `projecao()` no
+host. Medido com `WINNEX_WEIGHT_MODE=cpu` sobre o mesmo `.wnxf`:
+
+| `cpu` + `.wnxf` | `load`/camada | `TOTAL` |
+|---|---|---|
+| sem cache | **69,768 ms** | 2.866 ms/token |
+| com cache | **0,015 ms** | 175 ms/token |
+
+`load` caiu **4.651×** e o token **16,4×**. A tabela da §2.3 é deste modo.
+
+**Um efeito colateral medido, e declarado:** no lado sem cache o motor gerou 64
+tokens de bytes que não são UTF-8 (`0xbf` no meio de uma string) e o cliente
+não decodificou o corpo. O tempo vale — o motor registrou `saida=64` — e o
+texto não. O lado com cache respondeu texto normal. As matrizes deveriam ser a
+mesma, então isso é um defeito aberto, não uma consequência esperada do
+interruptor.
+
+A lição é a mesma da §2.2, um nível adiante: **não basta escolher o arquivo
+certo; é preciso escolher o caminho que consulta a variável.** Três tentativas
+foram necessárias para o A/B ter dois lados — `device`+safetensors (nunca roda
+`load_layer`), `stream`+`.wnxf` (roda outro transpositor), e `cpu`+`.wnxf`
+(este, o único com dois lados).
+
+### 2.5. O que fazer com a seção
+
+O A/B de `WINNEX_NO_INT8_CACHE` só tem sentido **com o `.wnxf`, e em `cpu`**.
+As opções que a análise considerou, e o que sobrou delas:
 
 1. Converter o checkpoint para `.wnxf` no notebook (o `sg_converter` está no
-   dataset) e rodar o A/B nele. Custa ~2 min de conversão e mede o caminho
-   real.
-2. Dizer que o A/B não se aplica ao caminho medido, e medir o que se aplica
-   (o `lm_head` int8, que **está** ligado nos dois lados do notebook).
+   dataset) — **feito**. Era necessário, e não era suficiente.
+2. Rodar em `stream` — **medido e descartado**: aquele caminho não consulta o
+   cache (§2.4).
+3. Rodar em `cpu` — **é o que ficou**. É o único modo em que `load_layer`, o
+   consumidor do cache, roda por token.
+4. Dizer que o A/B não se aplica ao caminho medido, e medir o que se aplica
+   (o `lm_head` int8, que **está** ligado nos dois lados do notebook) — feito
+   em paralelo, na seção 5, porque é outra pergunta e vive em outro modo.
 
 ---
 
