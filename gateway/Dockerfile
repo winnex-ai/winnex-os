@@ -183,12 +183,30 @@ RUN mkdir -p /var/lib/winnex/workspace/publico /var/lib/winnex/workspace/admin \
 #
 # Quem quiser o modo `container` de verdade roda esta pilha no HOST (systemd),
 # não dentro de outra camada.
+#
+# ── TODOS OS ENDEREÇOS SÃO `127.0.0.1`, E ISSO NÃO É UM ERRO ──────────────
+#
+# A imagem supõe o arranjo do `docker-compose.horizontal.yml`: o gateway
+# compartilha o namespace de rede do motor (`network_mode: service:sg-core`),
+# e ali `127.0.0.1:30001` É o motor. Foi a única forma de satisfazer o
+# `http.cpp:586`, que recusa http sem TLS para um nome que não seja loopback
+# nem rede privada.
+#
+# MEDIDO 2026-12-11: antes desta correção o ENV dizia `http://sg-core:30001`
+# e o arquivo de credenciais dizia `127.0.0.1` — os dois caminhos discordavam,
+# e só funcionava porque o compose sobrescrevia um deles. Duas fontes para o
+# mesmo endereço é a mesma classe de defeito que a árvore já corrigiu noutros
+# lugares: a segunda diverge da primeira.
+#
+# Quem rodar o container FORA deste compose precisa sobrescrever as quatro:
+#   WINNEX_SG_CORE_URL, WNNEX_LOCAL_MODEL_URL, o `base_url` do credentials,
+#   e o `anthropic_base_url` do providers-container.json.
 ENV WINNEX_AI_OS_ROOT=/opt/winnex-ai-os \
     WINNEX_ENGINE=/opt/winnex-ai-os/core/winnex-code \
     WINNEX_BIND=0.0.0.0 \
     WINNEX_PORT=8084 \
-    WINNEX_SG_CORE_URL=http://sg-core:30001 \
-    WNNEX_LOCAL_MODEL_URL=http://sg-core:30001 \
+    WINNEX_SG_CORE_URL=http://127.0.0.1:30001 \
+    WNNEX_LOCAL_MODEL_URL=http://127.0.0.1:30001 \
     WNNEX_LOCAL_MODEL_NAME=qwen3-4b \
     WNNEX_LOCAL_MODEL_TIMEOUT=120 \
     WNNEX_API_KEY=local-sg-core-sem-chave \
