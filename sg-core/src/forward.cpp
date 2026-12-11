@@ -501,6 +501,31 @@ const std::vector<int8_t>* ForwardEngine::int8_cache(int camada, int qual) const
 // cada correção moveu o gargalo de lugar, que é o que se quer de uma
 // correção e o que um número agregado nunca mostra.
 //
+// ── O MESMO INSTRUMENTO NA T4, E O QUE ELE DIZ DE DIFERENTE (2026-12-11) ─
+//
+// Medido no Kaggle, Qwen3-4B em modo `device`, `--medir-fases` ligado:
+//
+//   TOTAL = 83,9 ms/token              (11,9 tok/s)
+//   NAO_MEDIDO = 13,3% da camada       (em CPU: 66%)
+//   mlp   0,774 ms  39,7%              <- a maior fase
+//   attn  0,568 ms  29,1%
+//   qkv   0,188 ms   9,6%
+//   oproj 0,146 ms   7,5%
+//   load  0,011 ms   0,6%              <- o cache funciona na placa também
+//   lm_head 10,7 ms no regime, 26% do token, medido em processo novo
+//
+// Duas leituras mudam na placa, e as duas importam:
+//
+//   1. `load` deixa de existir como problema NOS DOIS modos — 0,011 ms aqui
+//      e 0,015 ms no CPU. A correção não é um artefato do caminho de CPU.
+//   2. a fase dominante passa a ser o MLP, não a atenção. Otimizar `attn`
+//      primeiro seria olhar para o segundo lugar.
+//
+// E um terceiro número que só a placa produz: `NAO_MEDIDO` cai de 66% para
+// 13%. No CPU, dois terços da camada estavam fora do cronômetro; no device,
+// o instrumento enxerga quase tudo. É a diferença entre um diagnóstico e um
+// palpite — e é o motivo de a quebra por fase ter valido o trabalho.
+//
 // É o que um instrumento faz quando funciona: cada resposta é a próxima
 // pergunta, e não uma nota de rodapé.
 void ForwardEngine::materialise_int8() {
