@@ -1351,6 +1351,46 @@ void atender(int fd, Motor* motor, const std::string& nome_modelo) {
     std::string prompt;
     bool tem_system = false;
     size_t chars_system = 0;
+
+    // ── `tools[]` ENTRA NO PROMPT, NO FORMATO DO QWEN3 (2026-12-11) ──────
+    //
+    // O que este servidor fazia antes: lia `messages` e `system`, ignorava
+    // `tools` e devolvia texto. Para um chat isso basta. Para um AGENTE, nao:
+    // o `winnex-code` manda as ferramentas no corpo e so executa se receber
+    // `tool_calls` de volta — sem isso ele responde "arquivo criado" e nao
+    // cria arquivo nenhum, porque a camada de ferramentas nunca foi chamada.
+    //
+    // MEDIDO 2026-12-11, contra este proprio motor: `prompt_tokens=14` com e
+    // sem uma lista de ferramentas de ~80 tokens. O `tools[]` era descartado
+    // em silencio — HTTP 200, `tool_calls: null`, e o agente sem o que fazer.
+    //
+    // O formato abaixo nao foi inventado: foi lido da saida do modelo. Com a
+    // definicao de `Write` em `<tools>` e a instrucao de resposta, o
+    // qwen3-4b devolve exatamente
+    //
+    //   <tool_call>{"name":"Write","arguments":{"path":...}}</tool_call>
+    //
+    // e NAO devolve isso quando a definicao entra no lugar errado — na
+    // primeira tentativa o modelo ecoou a definicao misturada com os
+    // argumentos. O parser abaixo aceita SO o formato medido; o que nao casar
+    // continua sendo texto, que e' o comportamento seguro.
+    size_t tools_inicio = 0, tools_fim = 0;
+    const bool tem_tools = valor_de(corpo, "tools", &tools_inicio, &tools_fim);
+    if (tem_tools) {
+        const std::string bloco = corpo.substr(tools_inicio, tools_fim - tools_inicio);
+        std::string bloco_sistema =
+            "# Tools\n\nYou have access to the following functions:\n\n<tools>\n" +
+            bloco +
+            "\n</tools>\n\n"
+            "If you choose to call a function ONLY reply in the following format "
+            "with NO suffix:\n<tool_call>\n"
+            "{\"name\": <function-name>, \"arguments\": <args-json-object>}\n"
+            "</tool_call>\n";
+        prompt += "<|im_start|>system\n" + bloco_sistema + "<|im_end|>\n";
+        tem_system = true;
+        chars_system += bloco_sistema.size();
+    }
+
     for (const auto& m : mensagens) {
         if (m.content.empty()) continue;
         if (m.role == "system") { tem_system = true; chars_system += m.content.size(); }
@@ -2087,12 +2127,92 @@ void atender(int fd, Motor* motor, const std::string& nome_modelo) {
         // teto de tokens encerrou a geração, `"stop"` quando o modelo emitiu o
         // token de fim. Antes era `"stop"` sempre, e um corte por teto se
         // apresentava como resposta completa (§194).
-        const std::string fim_openai =
+        std::string fim_openai =
             motor->motivo_parada == "max_tokens" ? "length" : "stop";
+
+        // ── `<tool_call>` VIRA `tool_calls` NO CORPO OPENAI (2026-12-11) ──
+        //
+        // O formato medido do qwen3-4b e':
+        //
+        //   <tool_call>{"name":"Write","arguments":{"path":"a","content":"b"}}
+        //   </tool_call>
+        //
+        // e o `openai_wire.cpp` do agente le `choices[0].message.tool_calls[]`
+        // com `function.name` e `function.arguments` (STRING, nao objeto — e'
+        // o que o padrao OpenAI define e o que o agente faz `json.loads`).
+        //
+        // A REGRA DE SEGURANCA: se o bloco nao aparecer, ou aparecer sem
+        // `name`, a resposta continua sendo texto puro. Um parser que
+        // adivinhasse aqui transformaria uma resposta legitima em chamada de
+        // ferramenta errada — e o agente executaria a coisa errada.
+        std::string tool_calls_json;
+        if (tem_tools) {
+            const std::size_t abre = texto.find("<tool_call>");
+            const std::size_t fecha = texto.find("</tool_call>");
+            if (abre != std::string::npos && fecha != std::string::npos && fecha > abre) {
+                const std::string dentro =
+                    texto.substr(abre + 11, fecha - abre - 11);
+                const std::size_t n = dentro.find("\"name\"");
+                const std::size_t a = dentro.find("\"arguments\"");
+                if (n != std::string::npos && a != std::string::npos) {
+                    // O `arguments` e' um OBJETO no texto do modelo e tem de
+                    // sair como STRING no corpo OpenAI. Copiar o objeto cru
+                    // daria `tool_calls` que o agente le como dicionario e
+                    // depois tenta `json.loads` num dict.
+                    std::size_t obj_i = dentro.find('{', a + 11);
+                    std::string args;
+                    if (obj_i != std::string::npos) {
+                        int fundura = 0;
+                        for (std::size_t k = obj_i; k < dentro.size(); ++k) {
+                            const char c = dentro[k];
+                            if (c == '{') ++fundura;
+                            args += c;
+                            if (c == '}') {
+                                if (--fundura == 0) break;
+                            }
+                        }
+                    }
+                    // O nome vai entre aspas, depois de `"name":`.
+                    std::string nome;
+                    {
+                        std::size_t q = dentro.find('"', n + 6);
+                        if (q != std::string::npos) {
+                            const std::size_t q2 = dentro.find('"', q + 1);
+                            if (q2 != std::string::npos) {
+                                nome = dentro.substr(q + 1, q2 - q - 1);
+                            }
+                        }
+                    }
+                    if (!nome.empty()) {
+                        tool_calls_json =
+                            "\"tool_calls\":[{\"id\":\"call_sgcore\",\"type\":\"function\","
+                            "\"function\":{\"name\":\"" + json_escape(nome) +
+                            "\",\"arguments\":\"" + json_escape(args) + "\"}}]";
+                        fim_openai = "tool_calls";
+                        // O texto que o agente ve e' vazio quando ha' chamada:
+                        // o bloco `<tool_call>` nao e' conteudo para o usuario,
+                        // e devolve-lo junto faria o agente exibir o JSON.
+                        texto.clear();
+                        std::fprintf(stderr,
+                            "[sg-core] tool_call: %s (%zu bytes de argumentos)\n",
+                            nome.c_str(), args.size());
+                        std::fflush(stderr);
+                    }
+                }
+            }
+        }
+        // O `tool_calls` SÓ APARECE QUANDO EXISTE. Um array vazio é um valor
+        // que o leitor pode interpretar como "o modelo decidiu não usar
+        // ferramenta"; a ausência do campo é a mesma coisa, sem inventar
+        // semântica que o padrão não define.
+        const std::string membros =
+            "\"message\":{\"role\":\"assistant\",\"content\":\"" +
+            json_escape(texto) + "\"" +
+            (tool_calls_json.empty() ? std::string() : "," + tool_calls_json) + "}";
         j = "{\"id\":\"sgcore\",\"object\":\"chat.completion\",\"created\":0,"
             "\"model\":\"" + json_escape(nome_modelo) + "\","
-            "\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"" +
-            json_escape(texto) + "\"},\"finish_reason\":\"" + fim_openai + "\"}]," +
+            "\"choices\":[{\"index\":0," + membros +
+            ",\"finish_reason\":\"" + fim_openai + "\"}]," +
             uso + "}";
     }
     std::fprintf(stderr, "[sg-core] %.1fs  prompt=%zu tok  saida=%zu tok\n", segundos,

@@ -212,7 +212,30 @@ std::string build_request(const ParsedUrl& url, const std::string& body,
     request.reserve(body.size() + 512);
     request += method + " " + url.path + " HTTP/1.1\r\n";
     request += "Host: " + url.host + "\r\n";
-    request += "content-type: application/json\r\n";
+    // O `content-type` DO CHAMADOR VENCE O PADRÃO — mesma regra de `accept` e
+    // `user-agent` abaixo, e pelo mesmo motivo.
+    //
+    // MEDIDO 2026-12-11: o pedido saía com DOIS cabeçalhos `content-type`
+    // iguais, porque esta linha acrescentava o padrão e o chamador já mandava
+    // o seu. A DeepSeek responde **HTTP 415** —
+    //
+    //   {"error":{"message":"Expected request with `Content-Type:
+    //    application/json`"}}
+    //
+    // — a um corpo que É JSON. O servidor não estava errado: a requisição
+    // tinha dois valores para o mesmo cabeçalho, e um gateway que pareia
+    // cabeçalho com valor não tem como escolher. O `request_id` da recusa
+    // provou que a requisição chegou lá; o defeito era de formatação, não de
+    // rede.
+    bool tem_tipo = false;
+    for (const auto& [nome, valor] : headers) {
+        std::string minusculo;
+        minusculo.reserve(nome.size());
+        for (char c : nome) minusculo.push_back(static_cast<char>(std::tolower(
+            static_cast<unsigned char>(c))));
+        if (minusculo == "content-type") { tem_tipo = true; break; }
+    }
+    if (!tem_tipo) request += "content-type: application/json\r\n";
     // TODO SERVIDOR PÚBLICO RECUSA UMA REQUISIÇÃO SEM `User-Agent`.
     //
     // Não é formalidade: o GitHub responde **403** a qualquer cliente sem
