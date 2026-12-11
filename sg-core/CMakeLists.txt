@@ -461,7 +461,14 @@ if(BUILD_TESTING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_gguf.cpp")
   add_executable(test_gguf tests/test_gguf.cpp)
   target_link_libraries(test_gguf PRIVATE sg_core)
   add_test(NAME sg_gguf COMMAND test_gguf)
-  set_tests_properties(sg_gguf PROPERTIES TIMEOUT 1800 RESOURCE_LOCK modelo_8gb)
+  # `SKIP_RETURN_CODE` FALTAVA AQUI, e o parágrafo acima já prometia o
+  # contrário. Medido 2026-12-11: sem esta linha o `return 77` do teste é
+  # lido como código comum, o ctest imprime `Passed`, e o alvo entra na
+  # conta dos verdes sem ter medido nada. Os outros quatro testes que pulam
+  # por falta de insumo (`sg_weight_quant`, `sg_wnxf`, `sg_onnx`,
+  # `sg_ocr_pipeline`) já tinham a propriedade; só este ficou de fora.
+  set_tests_properties(sg_gguf PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1800
+    RESOURCE_LOCK modelo_8gb)
 endif()
 
 if(BUILD_TESTING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_audio.cpp")

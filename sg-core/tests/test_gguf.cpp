@@ -68,10 +68,19 @@ int main() {
     const std::string caminho_st   = env("WINNEX_ST_REF");
 
     if (caminho_gguf.empty() || caminho_st.empty()) {
+        // 77 e' o skip do CTest, como no test_weight_quant e no test_wnxf.
+        //
+        // MEDIDO 2026-12-11: aqui estava `return 0`, e sem
+        // `SKIP_RETURN_CODE` no CMakeLists. O teste dizia em texto que nao
+        // tinha rodado e o ctest imprimia `Passed` — o relatorio somava este
+        // alvo aos verdes. Nao apareceu em `LastTestsDisabled.log` (so' 5
+        // nomes) e `run.py` nao o contava em `_pulados_no_ctest`, que casa
+        // `***Skipped` no console. O comentario do `test_wnxf.cpp` ja' dizia
+        // "como no test_gguf" — a intencao estava escrita, o codigo nao.
         std::printf("  [SKIP] sem WINNEX_GGUF_REF / WINNEX_ST_REF —\n"
                     "         o par de referencia (mesmo modelo nos dois formatos)\n"
                     "         vive fora da arvore. Teste NAO executado.\n");
-        return 0;
+        return 77;
     }
 
     Gguf g(caminho_gguf);
