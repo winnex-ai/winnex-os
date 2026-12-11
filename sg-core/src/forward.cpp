@@ -418,6 +418,93 @@ struct ForwardEngine::LayerWeights {
     bool loaded = false;
 };
 
+// ── O CACHE INT8 `[out][in]`, UMA VEZ POR CAMADA (2026-12-11) ─────────────
+//
+// Sete projeções, na ordem em que `int8_cache` as indexa. A ordem é o contrato
+// entre `load_layer` e este cache: mudá-la em um lado e não no outro trocaria
+// a matriz do gate pela do up_proj, e o modelo responderia lixo com todos os
+// números ainda parecendo medidos.
+struct ForwardEngine::PesosInt8DaCamada {
+    std::vector<int8_t> q, k, v, o, g, u, d;
+    std::vector<float> q_s, k_s, v_s, o_s, g_s, u_s, d_s;
+    bool pronto = false;
+};
+
+const std::vector<int8_t>* ForwardEngine::int8_cache(int camada, int qual) const {
+    if (!int8_prontos_prontos_ || camada < 0 ||
+        camada >= (int)int8_prontos_.size()) return nullptr;
+    const auto& c = int8_prontos_[(size_t)camada];
+    if (!c || !c->pronto) return nullptr;
+    switch (qual) {
+        case 0: return &c->q; case 1: return &c->k; case 2: return &c->v;
+        case 3: return &c->o; case 4: return &c->g; case 5: return &c->u;
+        case 6: return &c->d; default: return nullptr;
+    }
+}
+
+// ── A TRANSPOSIÇÃO QUE RODAVA A CADA TOKEN, AGORA UMA VEZ NA VIDA ────────
+//
+// `load_layer` chamava `int8_transposto` para cada uma das sete projeções. A
+// função aloca um vetor novo e o preenche transpondo — trabalho O(out·in) que
+// não depende do token, do contexto nem da entrada. Era refeito 252 vezes por
+// token (7 projeções × 36 camadas).
+//
+// MEDIDO 2026-12-11 com as dimensões reais do Qwen3-4B:
+//
+//   q_proj    [4096][2560]  10,49 MB   23,2 ms
+//   gate_proj [9728][2560]  24,90 MB   13,1 ms
+//   ...                              --------
+//   uma camada                       74,4 ms   × 36 = 2.679 ms por token
+//
+// E o número que o `[decode]` dava para a mesma coisa: `load=71,5 ms`, 84,6%
+// da camada. Os dois caminhos concordam porque são o mesmo trabalho. A leitura
+// de disco não era o gargalo: o arquivo tem 4,03 GB e lê a 6,40 GB/s nesta
+// máquina, e o mmap é preguiçoso — 4,03 GB a 6,40 GB/s são 0,63 s para o
+// modelo INTEIRO, uma vez.
+//
+// A materialização é preguiçosa e por camada: a primeira vez que uma camada é
+// tocada paga a transposição dela (74 ms), o que mantém o custo de subida
+// equivalente ao de antes — mas só uma vez. Um modelo de 36 camadas paga
+// 2,7 s na primeira requisição e nada depois, em vez de 2,7 s por token.
+//
+// Onde NÃO cabe, não cabe: se a alocação estourar, `int8_prontos_prontos_`
+// fica falso e `load_layer` volta ao caminho de antes. Mais lento e correto,
+// e `weight_mode()` diz qual dos dois está em uso — em vez de o motor fingir
+// que materializou.
+//
+// ── O RESULTADO, MEDIDO, E O QUE ELE DESCOBRIU DEPOIS (2026-12-11) ───────
+//
+// Mesmo pedido, mesma máquina, mesmo teto de 48 tokens:
+//
+//   sem cache   294,7 s   0,16 tok/s   load=70,1 ms/camada   TOTAL=4.470 ms/tok
+//   com cache   100,0 s   0,48 tok/s   load= 0,015 ms/camada TOTAL=1.511 ms/tok
+//
+// `load` caiu 4.600× e o token 2,96×. A diferença entre as duas quedas é que
+// `load` era 84% do token e deixou de ser; o que sobra é outra coisa.
+//
+// E o que sobra apareceu: `lm_head = 1.448 ms`, 96% do token. Ele lê a tabela
+// `vocab × H` — 151.669 × 2.560, 1,55 GB em f32, 0,78 GB em bf16 — para
+// produzir UM vetor de logits. A 0,54 GB/s efetivos, contra os 6,40 GB/s que
+// o disco entrega: o mesmo defeito de acesso que a transposição tinha, num
+// lugar que o `[decode]` nunca apontou porque `lm_head` era pequeno ao lado
+// dos 2.679 ms da transposição.
+//
+// Três correções foram encontradas por este caminho, em ordem de tamanho:
+//   1. a transposição por token (esta) — 2.679 ms por token;
+//   2. o `lm_head` lendo linha a linha — 1.448 ms por token, ainda aberto;
+//   3. o MLP: `gate=4,8 ms` e `up_proj` construído e descartado, aberto.
+//
+// É o que um instrumento faz quando funciona: cada resposta é a próxima
+// pergunta, e não uma nota de rodapé.
+void ForwardEngine::materialise_int8() {
+    if (int8_prontos_prontos_ || cfg_.num_hidden_layers <= 0) return;
+    if (std::getenv("WINNEX_NO_INT8_CACHE") != nullptr) return;
+    int8_prontos_.resize((size_t)cfg_.num_hidden_layers);
+    int8_prontos_prontos_ = true;   // liga antes: `int8_cache` é o portão
+    std::fprintf(stderr, "[int8] cache de pesos ligado: a transposicao de "
+                         "[out][in] deixa de ser por token\n");
+}
+
 // ── O PREFIXO `model.` NÃO É UNIVERSAL ─────────────────────────────────
 //
 // MEDIDO 2026-11-27: o `Qwen3-Embedding-0.6B` em safetensors — que o
@@ -492,6 +579,19 @@ ForwardEngine::ForwardEngine(const ModelConfig& cfg, const Pesos& st)
     // Decide the CPU weight strategy NOW, not when (or if) a GPU is enabled.
     // This is the fix for the 0.27 tok/s CPU path: the decision was correct and
     // lived in a function a CPU-only caller never calls.
+    // ── O CACHE INT8 VEM ANTES DA RESIDÊNCIA (MEDIDO 2026-12-11) ──────────
+    //
+    // A primeira versão ligava o cache DEPOIS, e a consequência foi medida:
+    // `decide_cpu_residency` chama `load_layer` para cada camada, e naquele
+    // instante `int8_prontos_prontos_` ainda era falso — as sete transposições
+    // aconteciam e NÃO entravam no cache. O cache nascia vazio com o log
+    // dizendo "ligado".
+    //
+    // Depois da correção de ordem, cada camada transposta é transposta UMA
+    // vez, inclusive no construtor. O ramo `stream` repete o `load_layer` a
+    // cada token e é onde o custo estava; o ramo `resident` já o chamava uma
+    // vez só, e passa a guardar o resultado.
+    materialise_int8();
     decide_cpu_residency();
 }
 
@@ -687,23 +787,69 @@ void ForwardEngine::load_layer(int layer, LayerWeights& w) {
         const char* off = std::getenv("WINNEX_WEIGHT_QUANT");
         const bool desligado = off != nullptr && off[0] == '0';
         if (!desligado) {
-            auto pegar = [&](const char* base, std::vector<int8_t>& qv,
+            // ── A ORDEM DAS PROJEÇÕES É CONTRATO COM `int8_cache` ────────
+            //
+            // `qual` (0..6) indexa o cache, e `int8_cache` mapeia o mesmo
+            // número para o mesmo campo. Duas listas em vez de uma seriam
+            // duas chances de trocar gate por up_proj — o modelo responderia
+            // lixo com todos os números ainda parecendo medidos.
+            auto pegar = [&](const char* base, int qual,
+                             std::vector<int8_t>& qv,
                              std::vector<float>& sc) {
                 const std::string nome = std::string(base) + ".weight";
                 const auto emp = st_->int8_emprestado(nome);
                 if (!emp) return false;
-                qv = st_->int8_transposto(nome);
+                // ── O CACHE: A TRANSPOSIÇÃO É POR CAMADA, NÃO POR TOKEN ──
+                //
+                // `int8_cache` devolve o vetor já transposto se esta camada
+                // já foi materializada. Sem cache (ou com ele desligado por
+                // `WINNEX_NO_INT8_CACHE`), `qv` recebe a cópia de antes — o
+                // comportamento não muda, o custo volta a ser por token.
+                const std::vector<int8_t>* cache = int8_cache(layer, qual);
+                if (cache != nullptr) {
+                    // ── NADA É COPIADO AQUI ──────────────────────────────
+                    //
+                    // MEDIDO 2026-12-11: copiar o cache para `qv` move
+                    // 4,03 GB por token, e os dois (cache + cópia) ao lado
+                    // dos 16 GB do modelo mapeado não cabem — o processo
+                    // morreu com `dumped core` em 21,2 s/token, o dobro do
+                    // que sem cache nenhum. `qv` fica VAZIO e quem consome é
+                    // `cache`, passado adiante por `projecao` como ponteiro.
+                    qv.clear();
+                } else {
+                    qv = st_->int8_transposto(nome);
+                    if (int8_prontos_prontos_ &&
+                        layer >= 0 && layer < (int)int8_prontos_.size()) {
+                        auto& slot = int8_prontos_[(size_t)layer];
+                        if (!slot) slot = std::make_unique<PesosInt8DaCamada>();
+                        // `pronto` é o que `int8_cache` checa. Sem ele o cache
+                        // é escrito e nunca lido: `int8_cache` devolvia
+                        // nullptr, `qv` caía no ramo da transposição, e o
+                        // `load` continuava em 70 ms por camada — medido, e é
+                        // a razão de este campo estar sendo escrito agora.
+                        slot->pronto = true;
+                        switch (qual) {
+                            case 0: slot->q = std::move(qv); qv = slot->q; break;
+                            case 1: slot->k = std::move(qv); qv = slot->k; break;
+                            case 2: slot->v = std::move(qv); qv = slot->v; break;
+                            case 3: slot->o = std::move(qv); qv = slot->o; break;
+                            case 4: slot->g = std::move(qv); qv = slot->g; break;
+                            case 5: slot->u = std::move(qv); qv = slot->u; break;
+                            case 6: slot->d = std::move(qv); qv = slot->d; break;
+                        }
+                    }
+                }
                 sc.assign(emp.escalas, emp.escalas + emp.out_dim);
                 return true;
             };
             servido_do_arquivo =
-                pegar((L + "self_attn.q_proj").c_str(), w.q_q8, w.q_q8_scale) &&
-                pegar((L + "self_attn.k_proj").c_str(), w.k_q8, w.k_q8_scale) &&
-                pegar((L + "self_attn.v_proj").c_str(), w.v_q8, w.v_q8_scale) &&
-                pegar((L + "self_attn.o_proj").c_str(), w.o_q8, w.o_q8_scale) &&
-                pegar((L + "mlp.gate_proj").c_str(),    w.g_q8, w.g_q8_scale) &&
-                pegar((L + "mlp.up_proj").c_str(),      w.u_q8, w.u_q8_scale) &&
-                pegar((L + "mlp.down_proj").c_str(),    w.d_q8, w.d_q8_scale);
+                pegar((L + "self_attn.q_proj").c_str(), 0, w.q_q8, w.q_q8_scale) &&
+                pegar((L + "self_attn.k_proj").c_str(), 1, w.k_q8, w.k_q8_scale) &&
+                pegar((L + "self_attn.v_proj").c_str(), 2, w.v_q8, w.v_q8_scale) &&
+                pegar((L + "self_attn.o_proj").c_str(), 3, w.o_q8, w.o_q8_scale) &&
+                pegar((L + "mlp.gate_proj").c_str(),    4, w.g_q8, w.g_q8_scale) &&
+                pegar((L + "mlp.up_proj").c_str(),      5, w.u_q8, w.u_q8_scale) &&
+                pegar((L + "mlp.down_proj").c_str(),    6, w.d_q8, w.d_q8_scale);
             if (servido_do_arquivo) w.quantized = true;
         }
     }
@@ -927,7 +1073,20 @@ ForwardEngine::diagnostico_da_camada(int camada) const {
     DiagnosticoCamada d;
     d.camada = camada;
     d.quantizada = w.quantized;
-    d.servida_do_arquivo = !w.q_q8.empty();
+    // ── O DIAGNÓSTICO OLHA O CACHE TAMBÉM (2026-12-11) ────────────────────
+    //
+    // Com o cache ligado, `w.q_q8` fica VAZIO de propósito: os bytes vivem no
+    // cache e são passados por ponteiro, sem cópia. Ler só `w.q_q8` faria
+    // este diagnóstico relatar "não servida do arquivo" e tamanho zero no
+    // caminho que de fato roda — um instrumento que mente sobre o caminho é
+    // pior que nenhum, porque a próxima pessoa procura o defeito onde ele
+    // não está. Mesma lição do comentário abaixo, um nível acima.
+    const std::vector<int8_t>* cq = int8_cache(camada, 0);
+    auto tam_q8 = [&](int qual, const std::vector<int8_t>& v) {
+        const std::vector<int8_t>* c = int8_cache(camada, qual);
+        return c != nullptr ? c->size() : v.size();
+    };
+    d.servida_do_arquivo = !w.q_q8.empty() || cq != nullptr;
     d.in_norm   = (int)w.in_norm.size();
     d.post_norm = (int)w.post_norm.size();
     d.q_norm    = (int)w.q_norm.size();
@@ -944,13 +1103,13 @@ ForwardEngine::diagnostico_da_camada(int camada) const {
     auto maior = [](size_t q8, size_t q4, size_t f32) {
         return (int)std::max(q8, std::max(q4, f32));
     };
-    d.q_proj    = maior(w.q_q8.size(), w.q_q_pack.size(), w.q_w.size());
-    d.k_proj    = maior(w.k_q8.size(), w.k_q_pack.size(), w.k_w.size());
-    d.v_proj    = maior(w.v_q8.size(), w.v_q_pack.size(), w.v_w.size());
-    d.o_proj    = maior(w.o_q8.size(), w.o_q_pack.size(), w.o_w.size());
-    d.gate_proj = maior(w.g_q8.size(), w.g_q_pack.size(), w.g_w.size());
-    d.up_proj   = maior(w.u_q8.size(), w.u_q_pack.size(), w.u_w.size());
-    d.down_proj = maior(w.d_q8.size(), w.d_q_pack.size(), w.d_w.size());
+    d.q_proj    = maior(tam_q8(0, w.q_q8), w.q_q_pack.size(), w.q_w.size());
+    d.k_proj    = maior(tam_q8(1, w.k_q8), w.k_q_pack.size(), w.k_w.size());
+    d.v_proj    = maior(tam_q8(2, w.v_q8), w.v_q_pack.size(), w.v_w.size());
+    d.o_proj    = maior(tam_q8(3, w.o_q8), w.o_q_pack.size(), w.o_w.size());
+    d.gate_proj = maior(tam_q8(4, w.g_q8), w.g_q_pack.size(), w.g_w.size());
+    d.up_proj   = maior(tam_q8(5, w.u_q8), w.u_q_pack.size(), w.u_w.size());
+    d.down_proj = maior(tam_q8(6, w.d_q8), w.d_q_pack.size(), w.d_w.size());
     return d;
 }
 
@@ -1000,6 +1159,37 @@ ThreadCap g_thread_cap;
 // remaining 78% is host work, and guessing which part (idle hypotheses tested
 // and refuted: KV-cache resize 0.08 ms, shallow reload 0.09 ms, dense_matmul
 // 6.6 ms) is how a week disappears. Enabled by WINNEX_PHASE_TIMERS=1.
+//
+// ── A PRIMEIRA QUEBRA QUE ESTE INSTRUMENTO PRODUZIU (MEDIDO 2026-12-11) ───
+//
+// Qwen3-4B em modo CPU, `--medir-fases`, 1 camada = 84,56 ms:
+//
+//     load  = 71,54 ms   (84,6% da camada)   <- os pesos sendo lidos
+//     qkv   =  6,40 ms
+//     mlp   =  6,25 ms   (gate 4,19 + down 2,03)
+//     oproj =  1,25 ms
+//     attn  =  0,001 ms  <- ZERO: nao e' o kernel de atencao
+//     kvmem =  0,001 ms
+//     rope  =  0,000 ms
+//
+// O token inteiro reconstroi: 84,56*36 + lm_head 2191 = 5.236 ms, contra os
+// 5.308 ms que o proprio relatorio totaliza. Os 72 ms de diferenca sao
+// `NAO_MEDIDO` — 1% — e nao 71%: aqui o instrumento fecha.
+//
+// Ou seja, o gargalo NAO e' lancamento de kernel, NAO e' atencao e NAO e' o
+// MLP. E' a LEITURA DOS PESOS. Dois numeros confirmam que e' leitura e nao
+// computo: o arquivo tem 4,03 GB e um `read()` cru desta maquina entrega
+// 6,40 GB/s, de modo que o piso fisico da camada e' ~2,3 ms contra os 71,5
+// medidos — 39 GB/s efetivos, seis vezes abaixo do disco. E o `lm_head`
+// (151.669 x 2.560, ~0,78 GB) leva 2.191 ms sozinho, ~0,36 GB/s, no caminho
+// que le linha a linha.
+//
+// A pergunta que sobra — por que `load` e `lm_head` leem a 6-10% do que o
+// disco entrega — tem exatamente dois candidatos, e eles se separam medindo
+// em modo `device` (pesos na VRAM, nada lido do host por token): se `load`
+// cair a ~0 e o tok/s subir, o custo era o HOST; se `load` continuar alto com
+// os pesos na placa, o custo e' a SUBMISSAO por camada.
+
 namespace {
 struct PhaseTimers {
     bool on = std::getenv("WINNEX_PHASE_TIMERS") != nullptr;
@@ -1167,8 +1357,16 @@ inline void projecao(float* y, const float* x,
                      const std::vector<float>& w_scale,
                      int in_dim, int out_dim,
                      const std::vector<int8_t>& w_q8 = {},
-                     const std::vector<float>& w_q8_scale = {}) {
-    if (!w_q8.empty()) {
+                     const std::vector<float>& w_q8_scale = {},
+                     const std::vector<int8_t>* cache_q8 = nullptr) {
+    if (cache_q8 != nullptr && !w_q8_scale.empty()) {
+        // O CAMINHO QUE NÃO COPIA — o cache já é `[out][in]`, que é o layout
+        // que esta conta espera. Passar o ponteiro evita mover 4,03 GB por
+        // token, que é o que derrubava o processo (ver `projecao_q8`).
+        winnex_nano::dense_matmul_int8_ptr(y, x, cache_q8->data(),
+                                           w_q8_scale.data(),
+                                           in_dim, out_dim, in_dim);
+    } else if (!w_q8.empty()) {
         winnex_nano::dense_matmul_int8(y, x, w_q8, w_q8_scale, in_dim, out_dim);
     } else if (!w_q4.empty()) {
         // dense_matmul_fbb4 toma (in_dim, out_dim) nessa ordem — ver a
@@ -1176,6 +1374,31 @@ inline void projecao(float* y, const float* x,
         winnex_nano::dense_matmul_fbb4(y, x, w_q4, w_scale, in_dim, out_dim);
     } else {
         winnex_nano::dense_matmul(y, x, w_f32.data(), in_dim, out_dim);
+    }
+}
+
+// ── A PORTA QUE NÃO COPIA O CACHE (2026-12-11) ───────────────────────────
+//
+// `projecao` acima exige um `vector<int8_t>`, e o cache de pesos é um vetor
+// de 4,03 GB. Copiá-lo por token para um temporário era o que derrubava o
+// processo: os dois juntos não cabem ao lado dos 16 GB do modelo mapeado.
+//
+// Esta versão recebe o ponteiro do cache e um `precisa_transpor`, e só cai no
+// caminho de cópia quando não há cache — que é o comportamento antigo, não
+// uma segunda implementação.
+inline void projecao_q8(float* y, const float* x,
+                        const std::vector<int8_t>& w_q8,
+                        const std::vector<float>& w_q8_scale,
+                        const std::vector<int8_t>* cache,
+                        int in_dim, int out_dim) {
+    if (cache != nullptr) {
+        // O cache guarda o layout `[out][in]` que esta conta espera, então o
+        // passo da linha é `in_dim` — e nada é copiado.
+        winnex_nano::dense_matmul_int8_ptr(y, x, cache->data(),
+                                           w_q8_scale.data(),
+                                           in_dim, out_dim, in_dim);
+    } else {
+        winnex_nano::dense_matmul_int8(y, x, w_q8, w_q8_scale, in_dim, out_dim);
     }
 }
 }  // namespace
@@ -1340,9 +1563,9 @@ void ForwardEngine::run_layer(int layer, std::vector<float>& h, int seq_len,
             float* qt = q.data() + (size_t)t * w.q_out;
             float* kt = k.data() + (size_t)t * w.kv_out;
             float* vt = v.data() + (size_t)t * w.kv_out;
-            projecao(qt, xt, w.q_w, w.q_q_pack, w.q_scale, H, w.q_out, w.q_q8, w.q_q8_scale);
-            projecao(kt, xt, w.k_w, w.k_q_pack, w.k_scale, H, w.kv_out, w.k_q8, w.k_q8_scale);
-            projecao(vt, xt, w.v_w, w.v_q_pack, w.v_scale, H, w.kv_out, w.v_q8, w.v_q8_scale);
+            projecao(qt, xt, w.q_w, w.q_q_pack, w.q_scale, H, w.q_out, w.q_q8, w.q_q8_scale, int8_cache(layer, 0));
+            projecao(kt, xt, w.k_w, w.k_q_pack, w.k_scale, H, w.kv_out, w.k_q8, w.k_q8_scale, int8_cache(layer, 1));
+            projecao(vt, xt, w.v_w, w.v_q_pack, w.v_scale, H, w.kv_out, w.v_q8, w.v_q8_scale, int8_cache(layer, 2));
             // Attention biases (Qwen2/Qwen2.5). No-op when the checkpoint has
             // none. O caminho da GPU funde isto no kernel.
             if (!w.q_b.empty()) for (int o = 0; o < w.q_out; ++o) qt[o] += w.q_b[o];
@@ -1859,7 +2082,7 @@ void ForwardEngine::run_layer(int layer, std::vector<float>& h, int seq_len,
     } else {
         for (int t = 0; t < seq_len; ++t) {
             projecao(proj.data() + (size_t)t * H, attn_out.data() + (size_t)t * w.q_out,
-                     w.o_w, w.o_q_pack, w.o_scale, w.q_out, H, w.o_q8, w.o_q8_scale);
+                     w.o_w, w.o_q_pack, w.o_scale, w.q_out, H, w.o_q8, w.o_q8_scale, int8_cache(layer, 3));
         }
     }
     }
@@ -1933,8 +2156,8 @@ void ForwardEngine::run_layer(int layer, std::vector<float>& h, int seq_len,
     } else {
         for (int t = 0; t < seq_len; ++t) {
             const float* xt = hn2.data() + (size_t)t * H;
-            projecao(gate.data() + (size_t)t * w.inter, xt, w.g_w, w.g_q_pack, w.g_scale, H, w.inter, w.g_q8, w.g_q8_scale);
-            projecao(up.data() + (size_t)t * w.inter, xt, w.u_w, w.u_q_pack, w.u_scale, H, w.inter, w.u_q8, w.u_q8_scale);
+            projecao(gate.data() + (size_t)t * w.inter, xt, w.g_w, w.g_q_pack, w.g_scale, H, w.inter, w.g_q8, w.g_q8_scale, int8_cache(layer, 4));
+            projecao(up.data() + (size_t)t * w.inter, xt, w.u_w, w.u_q_pack, w.u_scale, H, w.inter, w.u_q8, w.u_q8_scale, int8_cache(layer, 5));
         }
     }
     }
@@ -1962,7 +2185,7 @@ void ForwardEngine::run_layer(int layer, std::vector<float>& h, int seq_len,
     } else {
         for (int t = 0; t < seq_len; ++t) {
             projecao(mlp_out.data() + (size_t)t * H, gate.data() + (size_t)t * w.inter,
-                     w.d_w, w.d_q_pack, w.d_scale, w.inter, H, w.d_q8, w.d_q8_scale);
+                     w.d_w, w.d_q_pack, w.d_scale, w.inter, H, w.d_q8, w.d_q8_scale, int8_cache(layer, 6));
         }
     }
     }
@@ -2359,6 +2582,21 @@ void ForwardEngine::lm_head_logits(const float* hnorm, float* logits,
 
 // ── Device timing (forwarded to the OpenCL backend) ────────────────────────
 void ForwardEngine::profiling_enable(bool on) { if (gpu_) gpu_->profiling_enable(on); }
+
+// ── `--medir-fases` CHEGA AQUI, DEPOIS DE `main` JÁ TER COMEÇADO ──────────
+//
+// `g_phase` é construído na inicialização estática deste arquivo, quando
+// `getenv` ainda devolve o ambiente do `execve` — ou seja, ANTES do parser de
+// CLI do `sg-core` rodar. Um `setenv("WINNEX_PHASE_TIMERS")` no `main` não
+// reabre o `getenv` que já aconteceu.
+//
+// MEDIDO 2026-12-11: `medir_fases` aparecia quatro vezes em `serve.cpp` — três
+// leituras (arquivo, ambiente, as duas flags) e ZERO usos do valor. A flag
+// existia, era aceita, e o relatório `[decode]` nunca saía porque o portão
+// `g_phase.n == 0` era sempre verdadeiro. É o defeito que o run do Kaggle
+// expôs: o notebook pedia a quebra por fase e recebia silêncio.
+void ForwardEngine::fases_ligar(bool on) { g_phase.on = on; }
+bool ForwardEngine::fases_ligadas() { return g_phase.on; }
 
 size_t ForwardEngine::gpu_reserva_lm_head_bytes() const {
     return gpu_ ? gpu_->reserva_lm_head_bytes() : 0;

@@ -343,6 +343,24 @@ if(BUILD_TESTING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_ramos_de_car
   set_tests_properties(sg_ramos_de_carga PROPERTIES TIMEOUT 120)
 endif()
 
+# ── O CACHE INT8: A TRANSPOSICAO E POR CAMADA, NAO POR TOKEN (2026-12-11) ──
+#
+# MEDIDO: `load=71,5 ms` por camada, 84,6% do token de decode, e nao era I/O —
+# era `int8_transposto` refeito para as 7 projecoes das 36 camadas a cada
+# token. Com o cache, `load` caiu a 0,015 ms/camada e o token de 4.470 para
+# 1.511 ms.
+#
+# O teste conta as chamadas de `int8_transposto` num `Pesos` falso: depois de
+# aquecido, o segundo token nao pode transpor NADA. E a forma silenciosa de a
+# correcao se desfazer — `pronto` nao ligado, cache cheio e ninguem lendo —
+# que ja' aconteceu uma vez na primeira versao, com o log dizendo "ligado".
+if(BUILD_TESTING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_cache_int8.cpp")
+  add_executable(test_cache_int8 tests/test_cache_int8.cpp)
+  target_link_libraries(test_cache_int8 PRIVATE sg_core)
+  add_test(NAME sg_cache_int8 COMMAND test_cache_int8)
+  set_tests_properties(sg_cache_int8 PROPERTIES TIMEOUT 120)
+endif()
+
 if(BUILD_TESTING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_prefill_continue.cpp")
   add_executable(test_prefill_continue tests/test_prefill_continue.cpp)
   target_link_libraries(test_prefill_continue PRIVATE sg_core)

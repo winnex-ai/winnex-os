@@ -371,9 +371,17 @@ void dense_matmul_int8(float* y, const float* x,
                        const std::vector<float>& scales,
                        int in_dim, int out_dim) {
     if (!y || !x || in_dim <= 0 || out_dim <= 0) return;
+    dense_matmul_int8_ptr(y, x, q.data(), scales.data(), in_dim, out_dim, in_dim);
+}
+
+void dense_matmul_int8_ptr(float* y, const float* x,
+                           const int8_t* q, const float* scales,
+                           int in_dim, int out_dim, long passo_linha) {
+    if (!y || !x || !q || !scales || in_dim <= 0 || out_dim <= 0) return;
+    if (passo_linha <= 0) passo_linha = in_dim;
 #pragma omp parallel for schedule(static)
     for (int o = 0; o < out_dim; ++o) {
-        const int8_t* qrow = q.data() + (size_t)o * in_dim;
+        const int8_t* qrow = q + (size_t)o * (size_t)passo_linha;
         float s = 0.0f;
         // Sem kernel INT8 dedicado: `_mm256_cvtepi8_epi32` numa conta separada
         // seria mais código do que ganho nesta forma (a multiplicação já é

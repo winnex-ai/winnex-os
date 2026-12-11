@@ -692,6 +692,50 @@ private:
     std::string cast_file_;
 
 public:
+    // ── O PESO INT8 EM `[out][in]`, MATERIALIZADO UMA VEZ (2026-12-11) ────
+    //
+    // `load_layer` obtém cada projeção INT8 com `int8_transposto`, que ALOCA
+    // uma matriz nova e a transpunha inteira. Isso rodava a cada token, para
+    // as 7 projeções das 36 camadas — 252 alocações e 252 transposições por
+    // token.
+    //
+    // MEDIDO 2026-12-11, com as dimensões reais do Qwen3-4B: uma camada custa
+    // 74,4 ms só de transposição; 36 camadas, 2.679 ms por token. O `[decode]`
+    // ligado naquele dia reportou `load=71,5 ms` e `84,6% da camada` — o mesmo
+    // número, por outro caminho. A leitura de disco NÃO era o gargalo: o
+    // arquivo inteiro lê a 6,40 GB/s nesta máquina e o mmap é preguiçoso.
+    //
+    // O cache segue o padrão que `materialise_cast` já usa, com uma diferença
+    // que decide se ele cabe: a forma f32 do modelo é 16,09 GB e não entra em
+    // 13 GB de RAM; a forma INT8 `[out][in]` é 4,03 GB. Um quarto. Cabe.
+    //
+    // Chaveado pelo NÚMERO DA CAMADA e não pelo endereço de `LayerWeights`:
+    // `run_layer` constrói um `LayerWeights` novo por chamada, então o
+    // endereço muda a cada token — a mesma armadilha que o cache de pesos do
+    // device encontrou e resolveu com tag por nome.
+    struct PesosInt8DaCamada;
+    std::vector<std::unique_ptr<PesosInt8DaCamada>> int8_prontos_;
+    bool int8_prontos_prontos_ = false;
+    void materialise_int8();
+    // O ponteiro para a projeção já transposta, ou nullptr se o cache não
+    // existe (aí `load_layer` transporá como antes, e `weight_mode()` dirá).
+    const std::vector<int8_t>* int8_cache(int camada, int qual) const;
+
+    // ── A CHAVE DOS CRONÔMETROS POR CAMADA, EM RUNTIME ────────────────────
+    //
+    // `g_phase.on` nasce de `getenv("WINNEX_PHASE_TIMERS")` na inicialização
+    // ESTÁTICA de `forward.cpp`, que roda antes de `main`. Um `setenv` feito
+    // no `main` — que é onde o parser de CLI do `sg-core` vive — chega tarde
+    // demais e não liga nada. Foi por isso que `--medir-fases` nunca produziu
+    // a quebra por fase: a flag era parseada e o único consumidor da decisão
+    // já tinha lido o ambiente horas antes.
+    //
+    // Esta função é o elo que faltava: escreve direto no `g_phase.on`, sem
+    // depender de quando o ambiente foi mexido. Estática porque o objeto é
+    // único por processo — `g_phase` é uma global em `forward.cpp`.
+    static void fases_ligar(bool on);
+    static bool fases_ligadas();
+
     // Device-side timing, forwarded to the OpenCL backend. No-ops on the CPU
     // path, where there are no kernels to time.
     void profiling_enable(bool on);

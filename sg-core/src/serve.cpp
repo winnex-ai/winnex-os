@@ -1251,6 +1251,24 @@ void atender(int fd, Motor* motor, const std::string& nome_modelo) {
     }
 
     if (caminho == "/health") {
+        // ── O MODO `--so-encoder` NÃO TEM `forward`, E ISSO NÃO É ERRO ────
+        //
+        // MEDIDO 2026-12-10: `sg-core --so-encoder` carregava o encoder
+        // (hidden 1024), anunciava "ouvindo em .../v1" e morria com SEGV no
+        // primeiro `GET /health`. A causa: esta rota desreferencia
+        // `motor->forward`, que é NULO nesse modo — o processo existe só
+        // para embedar e não carrega modelo de conversa, por desenho.
+        //
+        // O sintoma enganava: o log dizia "ouvindo" e o cliente recebia
+        // "Empty reply from server". Um serviço que anuncia estar no ar e cai
+        // na primeira sonda de saúde é pior que um que não sobe.
+        if (!motor->forward) {
+            responder(fd, 200,
+                      std::string("{\"status\":\"ok\",\"modo\":\"so-encoder\","
+                                  "\"encoder\":") +
+                          (motor->encoder ? "true" : "false") + "}");
+            return;
+        }
         // ── A CAPACIDADE DE CONTEXTO VAI AQUI, E É O QUE FALTAVA ─────────
         //
         // MEDIDO 2026-11-25: o `bench_conhecimento_v2.py` (28.638 bytes) foi
@@ -2342,7 +2360,10 @@ struct Configuracao {
     int max_saida = 0;              // 0 = sem teto além do contexto
     std::string dtype = "auto";     // auto | f32 | bf16
     std::string modo_pesos = "auto";// auto | device | stream
-    bool medir_fases = true;
+    // -1 = ninguém decidiu; vale o que `WINNEX_PHASE_TIMERS` já disser.
+    // 0/1 = desligado/ligado, e a decisão vence o ambiente. Era `bool = true`
+    // e o valor `true` não ligava nada — ver o comentário em `main`.
+    int medir_fases = -1;
     std::string marca_razao_abre;   // vazio = passagem direta
     std::string marca_razao_fecha;
     bool ajuda = false;
@@ -2406,7 +2427,7 @@ struct Configuracao {
         if (chave == "contexto_max") { contexto_max = std::atoi(valor.c_str()); return; }
         if (chave == "reserva_turno") { reserva_turno = std::atoi(valor.c_str()); return; }
         if (chave == "max_saida") { max_saida = std::atoi(valor.c_str()); return; }
-        if (chave == "medir_fases") { medir_fases = valor != "0"; return; }
+        if (chave == "medir_fases") { medir_fases = valor != "0" ? 1 : 0; return; }
         std::fprintf(stderr, "[sg-core] config: chave desconhecida '%s' ignorada\n",
                      chave.c_str());
     }
@@ -2455,7 +2476,31 @@ struct Configuracao {
             if (a == "--modelo" && tem_valor) { *modelo_dir = argv[++i]; continue; }
             if (a == "--bind" && tem_valor) { aplicar("bind", argv[++i]); continue; }
             if (a == "--cpu") { *gpu = false; continue; }
-            if (a == "--so-encoder") { *so_encoder = true; continue; }
+            // ── `--so-encoder` TEM VALOR OPCIONAL, E O PARSER DAS DUAS
+            //    PASSADAS PRECISA SABER DISSO (corrigido 2026-12-10)
+            //
+            // MEDIDO: `sg-core --so-encoder --bind 127.0.0.1 --port 31999`
+            // tentava abrir `127.0.0.1/config.json`. O `--so-encoder` nao
+            // estava na lista `kComValor` de NENHUM dos dois loops de
+            // argumentos, entao o `--bind` era pulado como flag (sem
+            // consumir o valor) e `127.0.0.1` virava o diretorio posicional
+            // do modelo. Tres sintomas, uma causa:
+            //   · o modelo virava o IP;
+            //   · a porta e o bind do `--so-encoder` eram ignorados;
+            //   · `WINNEX_EMBED_MODELO` era sobrescrito pelo posicional.
+            //
+            // Ele consome o proximo argumento SO' quando ele nao comeca com
+            // `--`: e' o diretorio do encoder, forma que o bloco de
+            // resolucao logo abaixo ja' documentava.
+            if (a == "--so-encoder") {
+                *so_encoder = true;
+                if (tem_valor && i + 1 < argc &&
+                    std::string(argv[i + 1]).rfind("--", 0) != 0) {
+                    ++i;
+                    *modelo_dir = argv[i];
+                }
+                continue;
+            }
             if (a == "--contexto" && tem_valor) { aplicar("contexto_max", argv[++i]); continue; }
             if (a == "--reserva-mb" && tem_valor) { aplicar("reserva_mb", argv[++i]); continue; }
             if (a == "--reserva-turno" && tem_valor) { aplicar("reserva_turno", argv[++i]); continue; }
@@ -2476,8 +2521,8 @@ struct Configuracao {
                 continue;
             }
             if (a == "--sem-filtro-razao") { marca_razao_abre.clear(); marca_razao_fecha.clear(); continue; }
-            if (a == "--medir-fases") { medir_fases = true; continue; }
-            if (a == "--sem-medir-fases") { medir_fases = false; continue; }
+            if (a == "--medir-fases") { medir_fases = 1; continue; }
+            if (a == "--sem-medir-fases") { medir_fases = 0; continue; }
         }
         // ── `--port` NUNCA CHEGAVA AO `servir()` (MEDIDO 2026-12-05) ──────
         //
@@ -2557,6 +2602,21 @@ int main(int argc, char** argv) {
                 "--contexto", "--reserva-mb", "--reserva-turno", "--max-saida",
                 "--dtype", "--modo-pesos", "--marca-razao",
             };
+            // `--so-encoder` TEM VALOR OPCIONAL, e por isso não entra na
+            // lista acima: consumir o argumento seguinte sempre faria
+            // `--so-encoder --bind X` pular o `--bind` e ler `X` como
+            // posicional. Aqui ele só consome quando o seguinte não é flag.
+            //
+            // MEDIDO 2026-12-10, na primeira tentativa desta correção: a
+            // flag foi para `kComValor` e o efeito foi exatamente esse — o
+            // `--bind` virou "valor" e `127.0.0.1` virou diretório do modelo.
+            if (a == "--so-encoder") {
+                if (i + 1 < argc &&
+                    std::string(argv[i + 1]).rfind("--", 0) != 0) {
+                    ++i;
+                }
+                continue;
+            }
             for (const char* f : kComValor)
                 if (a == f) { ++i; break; }
             continue;
@@ -2616,6 +2676,33 @@ int main(int argc, char** argv) {
     conf.aplicar_cli(argc, argv, &porta, &usar_gpu, &so_encoder, &modelo_dir);
     if (modelo_dir.empty()) modelo_dir = conf.diretorio;
     if (conf.ajuda) { imprimir_ajuda(argv[0]); return 0; }
+    // ── `--medir-fases` ERA UM NO-OP COMPLETO (MEDIDO 2026-12-11) ─────────
+    //
+    // O `g_phase.on` — a ÚNICA chave que liga os cronômetros por camada —
+    // nasce de `std::getenv("WINNEX_PHASE_TIMERS")` em `forward.cpp`, e de
+    // mais nada. `medir_fases` era parseado do arquivo de config, do
+    // ambiente (`WINNEX_MEDIR_FASES`) e das duas flags de CLI, e o valor
+    // morria dentro de `aplicar_cli`: `grep medir_fases` dava quatro
+    // escritas e zero leituras.
+    //
+    // A consequência é a que apareceu no run do Kaggle: o notebook passa
+    // `--medir-fases` explicitamente para obter a quebra por fase, o motor
+    // aceita a flag sem reclamar, e `[decode]` não sai porque `g_phase.n`
+    // fica em 0. O instrumento existia e a chave não estava ligada em nada.
+    //
+    // A env var continua valendo como antes (produção a usa); a flag agora
+    // VENCE, porque quem a digita na linha de comando está pedindo o custo
+    // da instrumentação de propósito. Sem ninguém decidir (`-1`), o
+    // ambiente fica exatamente como está — nem liga nem desliga.
+    if (conf.medir_fases == 1)      ::setenv("WINNEX_PHASE_TIMERS", "1", 1);
+    else if (conf.medir_fases == 0) ::unsetenv("WINNEX_PHASE_TIMERS");
+    // O `setenv` acima sozinho NÃO liga nada: o `g_phase.on` já foi lido na
+    // inicialização estática de `forward.cpp`, antes deste `main`. Quem liga
+    // de fato é o setter, que escreve na global em runtime. Os dois juntos:
+    // o `setenv` para processos filhos e para quem reler `getenv`, o setter
+    // para o processo atual, que é o que mede.
+    if (conf.medir_fases >= 0)
+        winnex_nano::ForwardEngine::fases_ligar(conf.medir_fases == 1);
     if (!conf.marca_razao_abre.empty())
         std::fprintf(stderr, "[sg-core] filtro de raciocinio: %s ... %s\n",
                      conf.marca_razao_abre.c_str(), conf.marca_razao_fecha.c_str());
@@ -2627,11 +2714,49 @@ int main(int argc, char** argv) {
     // O `argv[1]` pode ser a PRÓPRIA flag (`sg-core --so-encoder <dir>`).
     // Nesse caso `modelo_dir` recebeu "--so-encoder" e o diretório ficou em
     // `argv[2]`. Foi o defeito medido na primeira execução do modo.
-    if (so_encoder && (modelo_dir.empty() || modelo_dir == "--so-encoder")) {
+    // ── O VALOR DE UMA FLAG NÃO É DIRETÓRIO DE MODELO ─────────────────────
+    //
+    // MEDIDO 2026-12-10, com `sg-core --so-encoder --bind 127.0.0.1 --port
+    // 31999`: o parser de flags acertava (`modelo_dir` ficava vazio), e este
+    // bloco logo depois o contaminava com `127.0.0.1`. O `--bind` NÃO
+    // estava na lista de flags que consomem o argumento seguinte, então o
+    // valor dele era lido como posicional.
+    //
+    // O sintoma é o pior tipo: o motor anunciava "carregando apenas o modelo
+    // de embedding" e tentava abrir `127.0.0.1/config.json` — a mensagem
+    // certa com o caminho errado.
+    //
+    // Duas correções: `--bind` (e as outras que têm valor) entram na lista,
+    // e um `WINNEX_EMBED_MODELO` já definido VENCE a varredura — o ambiente
+    // é declaração explícita de quem chamou, e não há por que procurar um
+    // posicional quando ele já disse qual é o modelo.
+    const char* env_enc = std::getenv("WINNEX_EMBED_MODELO");
+    const bool tem_env_enc = (env_enc != nullptr && *env_enc != '\0');
+    // COM O AMBIENTE DEFINIDO, O DIRETÓRIO DO ENCODER É ELE.
+    //
+    // MEDIDO 2026-12-10: `WINNEX_EMBED_MODELO=... sg-core --so-encoder
+    // --bind 127.0.0.1 --port N` imprimia o USO e saía com rc=2. O
+    // `modelo_dir` ficava vazio (correto: não há posicional), e a checagem
+    // de "sem modelo" logo abaixo não sabia que o ambiente já respondera —
+    // ela só olhava o posicional.
+    if (so_encoder && modelo_dir.empty() && tem_env_enc) {
+        modelo_dir = env_enc;
+    }
+    if (so_encoder && !tem_env_enc &&
+        (modelo_dir.empty() || modelo_dir == "--so-encoder")) {
         modelo_dir.clear();
+        static const char* kComValor2[] = {
+            "--config", "--model", "--modelo", "--port", "--bind",
+            "--contexto", "--reserva-mb", "--reserva-turno", "--max-saida",
+            "--dtype", "--modo-pesos", "--marca-razao",
+        };
         for (int i = 2; i < argc; ++i) {
             const std::string a = argv[i];
-            if (a.rfind("--", 0) == 0) continue;
+            if (a.rfind("--", 0) == 0) {
+                for (const char* f : kComValor2)
+                    if (a == f) { ++i; break; }
+                continue;
+            }
             modelo_dir = a;
             break;
         }
@@ -2640,6 +2765,10 @@ int main(int argc, char** argv) {
         // `setenv` em vez de parâmetro: o bloco de carga do encoder já lê
         // `WINNEX_EMBED_MODELO`, e duplicar o caminho criaria a segunda
         // cópia que a §32 desta árvore descreve.
+        //
+        // A `setenv` de um diretorio explicito VENCE o ambiente: quem digita
+        // `--so-encoder /caminho` esta' dizendo qual modelo usar, e herdar o
+        // `WINNEX_EMBED_MODELO` do shell seria ignorar o que foi digitado.
         ::setenv("WINNEX_EMBED_MODELO", modelo_dir.c_str(), 1);
     }
     if (modelo_dir.empty()) {
@@ -2655,9 +2784,29 @@ int main(int argc, char** argv) {
         // não existe. O BPE de conversa também não é carregado.
         std::fprintf(stderr, "[sg-core] modo --so-encoder: carregando apenas "
                              "o modelo de embedding\n");
-        auto motor_enc = std::make_unique<Motor>();
-        motor_enc->encoder_motivo =
-            "instancia --so-encoder: este servidor nao faz conversa";
+        // ── A POSSE DO MOTOR NÃO PODE DEPENDER DA PILHA DO `main` ────────
+        //
+        // MEDIDO 2026-12-10, na T4: `--so-encoder` carregava o encoder,
+        // anunciava "ouvindo" e morria com SIGSEGV dentro de uma thread de
+        // `servir()` — `Motor::gerar` no topo do despejo. O caminho de
+        // CONVERSA monta o motor num `static` (serve.cpp:2856) e este o
+        // montava num `unique_ptr` LOCAL.
+        //
+        // Hoje o `servir()` bloqueia e o local sobrevive ate' o fim, entao os
+        // dois funcionam na maioria das vezes. Mas o `servir` cria uma thread
+        // por conexao e faz `detach()`: nada garante que a ultima thread
+        // terminou antes de o `main` desmontar este objeto. Uma corrida de
+        // desmontagem e' exatamente o que um SEGV intermitente parece.
+        //
+        // `static` aqui faz o objeto viver o processo inteiro — a mesma
+        // garantia que o caminho de conversa ja' tinha sem ter escrito a
+        // razao.
+        static std::unique_ptr<Motor> motor_enc = [] {
+            auto m = std::make_unique<Motor>();
+            m->encoder_motivo =
+                "instancia --so-encoder: este servidor nao faz conversa";
+            return m;
+        }();
         const char* dir_enc = std::getenv("WINNEX_EMBED_MODELO");
         if (dir_enc == nullptr || *dir_enc == '\0') {
             std::fprintf(stderr, "[sg-core] --so-encoder sem modelo\n");
@@ -2679,6 +2828,50 @@ int main(int argc, char** argv) {
             }
             std::fprintf(stderr, "[sg-core] encoder: %s (hidden %d)\n",
                          dir_enc, cfg_enc.hidden_size);
+            // ── A GPU LIGA AQUI TAMBÉM, E A FALHA DELA NÃO DERRUBA ──────
+            //
+            // MEDIDO 2026-12-10, na T4: `--so-encoder` carregava o encoder,
+            // anunciava "ouvindo" e morria com SIGSEGV numa thread criada
+            // por `pthread_create`. A pilha do despejo mostrou o caminho, e a
+            // diferença com o caminho principal (serve.cpp:3125) é esta:
+            //
+            //   · o principal chama `encoder->enable_gpu()` dentro de um
+            //     `try`, e cai para CPU com o motivo escrito;
+            //   · este NÃO ligava a GPU — o encoder rodava inteiro na CPU
+            //     enquanto a thread do servidor existia, e a primeira
+            //     requisição encontrava o estado pela metade.
+            //
+            // O `try` em volta é o que transforma uma falha de GPU num
+            // encoder mais lento em vez de um processo morto. Um serviço de
+            // embedding em CPU é pior que um em GPU; um serviço de embedding
+            // que some é pior que os dois.
+            if (usar_gpu) {
+                try {
+                    motor_enc->encoder->enable_gpu();
+                    std::fprintf(stderr, "[sg-core] encoder: GPU ligada\n");
+                } catch (const std::exception& e) {
+                    std::fprintf(stderr,
+                                 "[sg-core] encoder segue na CPU: %s\n", e.what());
+                }
+            }
+            // ── O RÓTULO DO ENCODER, QUE FALTAVA NESTE CAMINHO ──────────
+            //
+            // MEDIDO 2026-12-10: no modo `--so-encoder`, `/v1/embeddings`
+            // devolvia `"model": ""` — o caminho principal preenche
+            // `encoder_modelo` (serve.cpp:3090) e este, que constrói o
+            // `Motor` por conta própria, não preenchia.
+            //
+            // É a §84.2 outra vez, na forma mais barata de não notar: os
+            // VETORES estavam certos (1024 dims) e o rótulo estava vazio. Um
+            // cliente que grava o nome no índice vetorial grava "" e depois
+            // não sabe por que a busca degradou.
+            {
+                std::string nome = std::string(dir_enc);
+                const auto barra = nome.find_last_of('/');
+                if (barra != std::string::npos && barra + 1 < nome.size())
+                    nome = nome.substr(barra + 1);
+                motor_enc->encoder_modelo = nome;
+            }
         } catch (const std::exception& e) {
             std::fprintf(stderr, "[sg-core] encoder NAO carregou: %s\n", e.what());
             return 1;

@@ -135,6 +135,24 @@ void dense_matmul_int8(float* y, const float* x,
                        const std::vector<float>& scales,
                        int in_dim, int out_dim);
 
+// ── A MESMA CONTA, SEM EXIGIR UM `vector` (2026-12-11) ───────────────────
+//
+// A assinatura acima força TODO chamador a ter a matriz transposta dentro de
+// um `std::vector`. Para o cache de pesos int8 isso é proibitivo: o cache já
+// guarda os bytes, e copiá-los para um vetor temporário a cada token move
+// 4,03 GB por token — trocar um gargalo por outro.
+//
+// MEDIDO 2026-12-11: tentar assim derrubou o processo (`dumped core`) no
+// Qwen3-4B, porque 4,03 GB de cache MAIS 4,03 GB de cópia não cabem ao lado
+// dos 16 GB do modelo mapeado.
+//
+// Esta versão recebe o ponteiro e o passo. `passo_linha == in_dim` significa
+// `[out][in]` contíguo (o mesmo layout que a versão acima assume); um passo
+// maior ou menor serve qualquer matriz, inclusive a vista por strided access.
+void dense_matmul_int8_ptr(float* y, const float* x,
+                           const int8_t* q, const float* scales,
+                           int in_dim, int out_dim, long passo_linha);
+
 // ── ÁUDIO: STFT E MEL (peça 3, §112) ────────────────────────────────────────
 //
 // O QUE ISSO SUBSTITUI, MEDIDO (§112.8): 49 símbolos de mel/stft dentro de
