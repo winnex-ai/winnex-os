@@ -1,9 +1,14 @@
 # The horizontal stack in Docker
 
-**Images:** `winnexai/sg-core:v1` (134 MB) and `winnexai/gateway:v1` (469 MB)
+**Images:** `winnexai/sg-core:v2` (33.9 MB) and `winnexai/gateway:v2` (120.4 MB)
 **Measured:** 2026-12-11, with both images pulled from Docker Hub
 **Scope:** the **horizontal** stack — the path that answers a question.
 Verticals are not here; §7 says why.
+
+> `v1` is the earlier build and is still on the Hub. `v2` carries three
+> corrections: the image no longer ships the public demo's request log, the
+> context ceiling is no longer a constant when there is no GPU, and the turn
+> budget is declared instead of inherited. §10 has the measurements.
 
 ---
 
@@ -68,7 +73,7 @@ The compose variables:
 | `WINNEX_MODELO` | **yes** | checkpoint directory on the host, mounted `:ro` at `/modelo` |
 | `WINNEX_GATEWAY_TOKEN` | **yes** | what separates "published API" from "open API" |
 | `WINNEX_PORTA` | no | host port (defaults to `8084`) |
-| `TAG` | no | image tag (defaults to `v1`) |
+| `TAG` | no | image tag (defaults to `v2`) |
 
 The compose file uses `${WINNEX_MODELO:?...}`, so a missing variable fails
 immediately with the message instead of starting an engine with no model.
@@ -393,6 +398,8 @@ docker compose -f docker-compose.horizontal.yml down
 |---|---|---|
 | `no OpenCL platform` | ICD not mounted | mount `/etc/OpenCL/vendors:ro` |
 | `503 Serviço de IA indisponível` | see `docker logs winnex-gateway` — the real error is there; the client gets the version without file paths | |
+| `503` after exactly 120 s | the turn budget is the code default; `v1` never declared it | use `v2`, or set `WINNEX_TIMEOUT_S` (600 matches production) |
+| engine answers `400 ... excede o que a placa comporta (3072)` | `v1` used a floor constant as the ceiling when no GPU was in use | use `v2` — measured: a 3,210-token prompt now passes |
 | answer is `!!!!!!` | `.wnxf` with NaN scales (old writer) | regenerate with the current `sg_converter` |
 | `plain http is only allowed for a local server` | gateway without a shared namespace | `network_mode: "service:sg-core"` |
 | `asks for container mode, and the container could not start` | `WNNEX_FORCE_MODE` missing | set it to `device` |

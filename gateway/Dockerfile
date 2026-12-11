@@ -217,6 +217,22 @@ RUN mkdir -p /var/lib/winnex/workspace/publico /var/lib/winnex/workspace/admin \
 # Quem rodar o container FORA deste compose precisa sobrescrever as quatro:
 #   WINNEX_SG_CORE_URL, WNNEX_LOCAL_MODEL_URL, o `base_url` do credentials,
 #   e o `anthropic_base_url` do providers-container.json.
+#
+# ── O ORÇAMENTO DO TURNO É DECLARADO, NÃO HERDADO (MEDIDO 2026-12-11) ──────
+#
+# `gateway.py:13372` lê `WINNEX_TIMEOUT_S` e cai em **120** quando ninguém a
+# define. Esta imagem não a definia, então herdava 120 — enquanto a produção
+# define 600 no `~/.config/winnex-demo/env`.
+#
+# A diferença foi medida na primeira requisição autenticada da imagem: o motor
+# está em `cpu` (a placa estava ocupada), o prefill de um prompt de 3.210
+# tokens levou **509 s**, e o gateway cortou o turno em 120 s com
+# `503 Serviço de IA indisponível`. Nada estava quebrado: o orçamento é que
+# era de outro arranjo.
+#
+# 600 é o valor da produção, e é o teto que o operador já conhece. Com a placa
+# livre o mesmo pedido leva segundos; o número existe para o caminho de CPU não
+# mentir sobre ser inviável.
 ENV WINNEX_AI_OS_ROOT=/opt/winnex-ai-os \
     WINNEX_ENGINE=/opt/winnex-ai-os/core/winnex-code \
     WINNEX_BIND=0.0.0.0 \
@@ -226,6 +242,7 @@ ENV WINNEX_AI_OS_ROOT=/opt/winnex-ai-os \
     WNNEX_LOCAL_MODEL_NAME=qwen3-4b \
     WNNEX_LOCAL_MODEL_TIMEOUT=120 \
     WNNEX_API_KEY=local-sg-core-sem-chave \
+    WINNEX_TIMEOUT_S=600 \
     WINNEX_PERMISSION_MODE=default \
     WNNEX_FORCE_MODE=device \
     WNNEX_PROVIDERS=/opt/winnex-ai-os/gateway/providers-container.json \

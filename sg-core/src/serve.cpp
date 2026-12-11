@@ -1551,10 +1551,34 @@ void atender(int fd, Motor* motor, const std::string& nome_modelo) {
     // O menor dos dois é o que decide se a pergunta cabe. Um deles sem conta
     // é um limite que não limita — e o do host não tinha conta nenhuma.
     const int cabe_no_host = motor->forward->kv_positions_que_cabem_no_host();
-    int teto_de_memoria = cabe_no_device > 0 ? cabe_no_device : piso_medido;
-    if (cabe_no_host > 0 && cabe_no_host < teto_de_memoria) {
+    // ── SEM PLACA, O PISO NÃO É UM TETO (MEDIDO 2026-12-11) ───────────────
+    //
+    // A linha era `cabe_no_device > 0 ? cabe_no_device : piso_medido`, e o
+    // efeito foi medido quando a pilha Docker subiu sem GPU:
+    //
+    //   prompt de 3.210 tokens -> 400 "excede o que a placa comporta (3072)"
+    //
+    // O `grep no log` do agente mostra por que isso importa: o prompt dele —
+    // fundação, esquema das ferramentas, memória — tem 3.195 tokens. O motor
+    // recusava TODA pergunta por 123 tokens.
+    //
+    // A causa: em modo `cpu`, `kv_positions_que_cabem()` devolve 0
+    // (forward.cpp:3745, "não há placa"). O teto virava a constante
+    // `piso_medido`, QUE É UM PISO — o valor para "nenhuma das duas fronteiras
+    // respondeu". E o `cabe_no_host` não o corrigia, porque a condição abaixo
+    // só o aplica quando ele é MENOR.
+    //
+    // Um piso promovido a teto é um limite inventado: nesta máquina o host
+    // responde ~79.872 posições, oito vezes a constante, e a metade disso
+    // seria recusada com a memória sobrando.
+    //
+    // A regra nova: quem responde é o menor entre os que RESPONDERAM. A
+    // constante fica só para o caso em que nenhum dos dois respondeu.
+    int teto_de_memoria = cabe_no_device > 0 ? cabe_no_device : 0;
+    if (cabe_no_host > 0 && (teto_de_memoria == 0 || cabe_no_host < teto_de_memoria)) {
         teto_de_memoria = cabe_no_host;
     }
+    if (teto_de_memoria <= 0) teto_de_memoria = piso_medido;
     const int kTetoDeContextoPorMemoria = teto_de_memoria;
     const int limite_contexto =
         std::min(motor->forward->max_context(), kTetoDeContextoPorMemoria);
