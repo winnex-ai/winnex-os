@@ -100,6 +100,23 @@ demo/
 **/*.token
 **/.env
 
+# ── ESTADO DE VPN: CHAVE PRIVADA, E ELA ESTAVA NA IMAGEM (MEDIDO 2026-12-11) ─
+#
+# Depois de publicar a v2 e varrer a imagem, achei
+# `gateway/.removido-tailscale-20261115/ts-state.json` — 75 MB de um Tailscale
+# desativado em 15/11, com `_machinekey` dentro. Chave privada de máquina
+# dentro de uma imagem PÚBLICA no Docker Hub.
+#
+# A pasta não está no git (é resíduo de máquina, não de código), então nenhuma
+# revisão a viu; ela só existia no disco de quem construiu. O `.dockerignore`
+# é o único lugar que decide o que entra, e ele não a excluía.
+#
+# A regra casa o prefixo `.removido-`, que é a convenção desta árvore para
+# "tirado do ar, ainda no disco": o diretório fica, a imagem não o leva.
+**/.removido-*/
+**/ts-state.json
+**/tailscaled.state
+
 # Notes and scratch files that live beside the code.
 **/*.md~
 **/analises/
