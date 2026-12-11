@@ -101,6 +101,7 @@ add_library(winnex_code_cpp_core STATIC
   src/license.cpp
   src/fat32.cpp
   src/providers.cpp
+  src/prompts.cpp
   src/cli_options.cpp
   src/cli_dispatch.cpp
   src/app_boot.cpp
@@ -591,6 +592,24 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_worm.cpp")
   add_executable(test_worm tests/test_worm.cpp)
   target_link_libraries(test_worm PRIVATE winnex_code_cpp_core)
   add_test(NAME worm COMMAND test_worm)
+endif()
+
+# ── O CORPO DO PROMPT ESCOLHIDO POR NOME (2026-12-11) ────────────────────
+#
+# O teste compara o conjunto "agente" do prompts.json com o corpo que estava
+# compilado, BYTE A BYTE. Uma refatoração que muda um caractere muda o
+# comportamento do agente sem o produto parar de funcionar — e é essa a classe
+# de defeito que ele fecha.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_prompts.cpp")
+  add_executable(test_prompts tests/test_prompts.cpp)
+  target_link_libraries(test_prompts PRIVATE winnex_code_cpp_core)
+  # `WINNEX_SOURCE_DIR` VAI POR AMBIENTE: o teste compara o prompts.json DO
+  # REPOSITORIO com o corpo embutido, e o caminho tem de vir de fora — subir
+  # do build/ por conta propria seria adivinhar. Sem essa variavel o teste
+  # pula, e o ctest conta o pulo.
+  add_test(NAME prompts COMMAND test_prompts)
+  set_tests_properties(prompts PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60
+    ENVIRONMENT "WINNEX_SOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}")
 endif()
 
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_memory.cpp")

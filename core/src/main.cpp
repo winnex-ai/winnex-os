@@ -35,6 +35,7 @@
 #include "winnex/init.hpp"
 #include "winnex/credentials.hpp"
 #include "winnex/providers.hpp"
+#include "winnex/prompts.hpp"
 #include "winnex/license.hpp"
 #include "winnex/fleet.hpp"
 #include "winnex/stick.hpp"
@@ -147,6 +148,14 @@ int main(int argc, char** argv) {
     const std::string& protocol_override = options.protocol_override;
     const std::string& system_prompt = options.system_prompt;
     const std::string& append_prompt = options.append_prompt;
+    // A FLAG VENCE O AMBIENTE, e o ambiente existe para que um serviço escolha
+    // o conjunto sem mudar a linha de comando de quem o lança. Mesma ordem de
+    // precedência das outras opções desta árvore.
+    const std::string prompt_set_name = [&] {
+        if (!options.prompt_set.empty()) return options.prompt_set;
+        const char* do_ambiente = std::getenv("WNNEX_PROMPT_SET");
+        return std::string(do_ambiente != nullptr ? do_ambiente : "");
+    }();
     const std::string& settings_file = options.settings_file;
     std::string allowed = options.allowed;
     const std::string& denied = options.denied;
@@ -517,47 +526,58 @@ int main(int argc, char** argv) {
     // compactor therefore ran only after the provider had already refused the
     // request — the one place it is useless. The header documents this; a
     // copy of the wrong value here silently undid it.
-    // The built-in prompt is a default, not a law: --system-prompt replaces it
-    // and --append-system-prompt adds to whatever is in effect, including one
-    // that came from --settings.
-    const std::string default_prompt =
-        "You are an agent working with the user toward their goals, using your own judgment.\n"
-        "\n"
-        "# Harness\n"
-        " - Text you output outside of tool use is shown to the user as plain text.\n"
-        " - Prefer the dedicated file tools over shell commands when one fits.\n"
-        " - Reference code as file_path:line_number.\n"
-        " - For actions that are hard to reverse, confirm first unless told to proceed.\n"
-        " - Report outcomes faithfully: if a command failed, say so with its output.\n"
-        " - When the task is done, say so in one short sentence.\n"
-        "\n"
-        "# Context is your scarcest resource\n"
-        "Every tool result stays in the conversation and is re-sent on every later\n"
-        "turn. A single careless command can cost more than the whole task.\n"
-        "\n"
-        " - Never list a large directory in full (`ls -la`, `find`). Narrow first:\n"
-        "   `ls dir | head -20`, or `grep -l <term> dir/*` to find what you need.\n"
-        " - Never `cat` a file to read it; use Read, which numbers the lines and\n"
-        "   lets you take a range.\n"
-        " - When a corpus is large, search it instead of enumerating it:\n"
-        "   `grep -rl \"<term>\" corpus/ | head -10`, then Read only those files.\n"
-        " - One good search beats ten reads. If a result is long, say what you\n"
-        "   learned and move on rather than reading more of the same.\n"
-        "\n"
-        "# Turns are your second scarcest resource\n"
-        "Every turn re-sends the whole conversation. An agent that spends its\n"
-        "first three turns finding out what is in the directory has already paid\n"
-        "for the work once before starting it.\n"
-        "\n"
-        " - If you already know the file, Read it. Do not Glob, then Grep, then\n"
-        "   Read: that is three turns for one fact.\n"
-        " - When two tool calls do not depend on each other, send both in the same\n"
-        "   response instead of one per turn.\n"
-        " - For a task with more than two steps, call TodoWrite first. The list is\n"
-        "   re-stated to you every turn, and it is what you still have after the\n"
-        "   conversation is compacted.";
+    // O CORPO DO PROMPT NÃO MORA MAIS AQUI (2026-12-11).
+    //
+    // Era uma constante de 1.808 caracteres compilada no binário. Agora é um
+    // CONJUNTO NOMEADO em `prompts.json`, e quem opera escolhe qual usar com
+    // `--prompt-set <nome>` ou `WNNEX_PROMPT_SET`. Ver
+    // `include/winnex/prompts.hpp`: o corpo do prompt é decisão de produto,
+    // não do binário, e mudá-lo não pode exigir recompilar.
+    //
+    // O `--system-prompt` continua sendo a substituição total e
+    // `--append-system-prompt` continua somando. O que muda é o padrão: deixou
+    // de ser constante e passou a ser um conjunto escolhido.
+    //
+    // Sem o arquivo, o corpo embutido continua valendo — e o motivo vai para
+    // o stderr. Um binário que perde o arquivo não pode ficar mudo, e um
+    // operador que acha que está com o conjunto dele e está com o embutido é
+    // o defeito que esta troca existe para evitar.
+    std::string corpo_do_prompt;
+    std::string origem_do_prompt;
+    {
+        std::map<std::string, winnex::PromptSet> conjuntos;
+        std::string padrao_do_arquivo;
+        std::string erro_prompts;
+        winnex::PromptSet escolhido;
+        const std::string caminho = winnex::prompts_path();
+        if (winnex::prompts_load(caminho, &conjuntos, &padrao_do_arquivo, &erro_prompts)) {
+            std::string erro_pick;
+            if (winnex::prompts_pick(conjuntos, padrao_do_arquivo, prompt_set_name,
+                                     &escolhido, &erro_pick)) {
+                corpo_do_prompt = escolhido.corpo();
+                origem_do_prompt = "prompts.json: conjunto \"" + escolhido.nome + "\"";
+            } else {
+                // PEDIDO E NÃO ENCONTRADO É ERRO, NÃO QUEDA PARA O PADRÃO.
+                // Uma queda silenciosa faria a pessoa achar que escolheu um
+                // corpo e estar rodando outro.
+                std::fprintf(stderr, "error: %s\n", erro_pick.c_str());
+                return 2;
+            }
+        } else {
+            escolhido = winnex::prompts_embutido();
+            corpo_do_prompt = escolhido.corpo();
+            origem_do_prompt = std::string("embutido (") + erro_prompts + ")";
+            if (!prompt_set_name.empty()) {
+                std::fprintf(stderr, "warning: --prompt-set %s ignored: %s\n",
+                             prompt_set_name.c_str(), erro_prompts.c_str());
+            }
+        }
+        if (std::getenv("WNNEX_PROMPT_SOURCE") != nullptr) {
+            std::fprintf(stderr, "  [diag] corpo do prompt: %s\n", origem_do_prompt.c_str());
+        }
+    }
 
-    if (config.system_prompt.empty()) config.system_prompt = default_prompt;
+    if (config.system_prompt.empty()) config.system_prompt = corpo_do_prompt;
     if (!system_prompt.empty()) config.system_prompt = system_prompt;
     if (!append_prompt.empty()) config.system_prompt += "\n" + append_prompt;
 

@@ -269,6 +269,9 @@ int parse_arguments(int argc, char** argv, Options* options) {
         }
         if (arg == "--system-prompt") { options->system_prompt = value_of("--system-prompt"); continue; }
         if (arg == "--append-system-prompt") { options->append_prompt = value_of("--append-system-prompt"); continue; }
+        // O CONJUNTO DE PROMPT, ESCOLHIDO POR NOME (2026-12-11). O corpo do
+        // prompt deixou de ser constante no binário: ver `prompts.hpp`.
+        if (arg == "--prompt-set") { options->prompt_set = value_of("--prompt-set"); continue; }
         if (arg == "--settings") { options->settings_file = value_of("--settings"); continue; }
         if (arg == "--max-turns") { options->max_turns = std::atoi(value_of("--max-turns").c_str()); continue; }
         if (arg == "--temperature") { options->temperature = std::atof(value_of("--temperature").c_str()); continue; }
@@ -403,6 +406,8 @@ void print_usage(const char* program) {
         "\n"
         "  --system-prompt <text>      replace the built-in prompt\n"
         "  --append-system-prompt <text>  add to whatever prompt is in effect\n"
+        "  --prompt-set <name>         which set from prompts.json (default:"
+        " the file's \"default\")\n"
         "  --output-format text|json|stream-json   machine-readable result\n"
         "  --session <id> / --resume   keep and continue a session\n"
         "  --verbose                   show what the agent is doing\n"

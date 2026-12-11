@@ -53,7 +53,11 @@ set(WINNEX_PIECE_attachments  anexo anexos anexos_cli documento media ocr)
 # mudar sabe que a busca mudou — e uma base vetorial e a busca.
 set(WINNEX_PIECE_search       busca busca_madhava hrr memory_index madhava_bd)
 set(WINNEX_PIECE_runtime      environment stack init fleet fat32 checkpoint)
-set(WINNEX_PIECE_state        memory session worm credentials license foundation)
+# `prompts` entra em `state` pelo mesmo motivo de `providers` e `credentials`:
+# e arquivo de configuracao lido em tempo de execucao, nao codigo de agente.
+# Medido 2026-12-11: o corpo do prompt era constante compilada; agora e um
+# conjunto nomeado que o operador escolhe, e a peca muda quando a ESCOLHA muda.
+set(WINNEX_PIECE_state        memory session worm credentials license foundation prompts)
 # `entry` E O CLI, e agora ele tem camada.
 #
 # Medido 2026-11-19: `main.cpp` tinha 2170 linhas, e `main()` sozinho ocupava

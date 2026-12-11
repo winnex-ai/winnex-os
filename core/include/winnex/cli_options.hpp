@@ -202,6 +202,15 @@ struct Options {
     std::string system_prompt;
     std::string append_prompt;
     std::string settings_file;
+    //: QUAL CONJUNTO DE PROMPT USAR, do `prompts.json` (2026-12-11).
+    //:
+    //: Vazio significa o `default` declarado no arquivo. Um nome que não existe
+    //: é ERRO, não queda para o padrão: quem pediu um conjunto e recebeu outro
+    //: sem saber é o defeito que esta opção existe para evitar.
+    //:
+    //: `--system-prompt` continua vencendo tudo: ele SUBSTITUI o corpo, seja
+    //: qual for o conjunto escolhido.
+    std::string prompt_set;
 
     // --- output -----------------------------------------------------------
     // An enum, not three booleans: `--output-format json` and
