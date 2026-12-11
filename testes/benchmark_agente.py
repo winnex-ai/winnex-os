@@ -56,6 +56,8 @@ BSL 1.1 | Winnex Brasil Solucoes Empresariais LTDA-ME
 from __future__ import annotations
 
 import argparse
+import atexit
+import signal
 import json
 import os
 import random
@@ -66,6 +68,42 @@ import tempfile
 import time
 import uuid
 from pathlib import Path
+
+#: As credenciais temporárias vivas, para o `atexit` apagar mesmo quando o
+#: processo é interrompido. Ver `_credencial()`.
+_CREDENCIAIS: list[str] = []
+
+
+def _limpar_credenciais(*_args) -> None:
+    for caminho in list(_CREDENCIAIS):
+        try:
+            Path(caminho).unlink(missing_ok=True)
+        except OSError:
+            pass
+        _CREDENCIAIS.remove(caminho)
+
+
+atexit.register(_limpar_credenciais)
+# ── O `atexit` NÃO COBRE SIGTERM, E ISSO FOI MEDIDO (2026-12-11) ──────────
+#
+# A primeira correção foi só o `atexit`, e ela não bastou: `atexit` roda na
+# saída normal e no `KeyboardInterrupt`, e NÃO roda quando o Python recebe
+# SIGTERM — que é o que `kill`, `timeout` e um Ctrl+C mal capturado mandam.
+# Medido: `timeout -s TERM 6 python3 benchmark_agente.py …` deixou o arquivo
+# de credencial em /tmp. Com o handler abaixo, não deixa.
+#
+# O handler só limpa e sai: não tenta salvar resultado parcial, porque uma
+# medição interrompida no meio não é um resultado.
+def _ao_terminar(signum, _frame):
+    _limpar_credenciais()
+    raise SystemExit(128 + signum)
+
+
+for _sinal in (signal.SIGTERM, signal.SIGHUP):
+    try:
+        signal.signal(_sinal, _ao_terminar)
+    except (ValueError, OSError):
+        pass   # fora da thread principal, ou sinal indisponível: segue sem
 
 RAIZ = Path(__file__).resolve().parent.parent
 
@@ -80,12 +118,34 @@ PERGUNTAS = [
 
 
 def _credencial(base_url: str, modelo: str) -> Path:
-    """Arquivo de credencial temporário, 0600, apagado pelo chamador."""
+    """Arquivo de credencial temporário, 0600, apagado pelo chamador.
+
+    ── O `atexit` NÃO É PARANOIA (medido 2026-12-11) ─────────────────────────
+    A primeira versão apagava a credencial no `finally` do `rodar()`. Isso
+    cobre o caminho normal e o timeout — e NÃO cobre o processo ser morto, que
+    é exatamente o que acontece quando alguém mata uma medição de 20 minutos
+    com Ctrl+C ou `kill`. Ficou um `.wnxbench*.creds` com `api_key` em /tmp,
+    achado na limpeza.
+
+    Um arquivo de credencial que só é apagado quando o programa termina direito
+    é um arquivo que fica no disco no dia em que ele termina mal. O `atexit`
+    roda também no `SIGTERM` e no `SIGINT` tratado pelo Python.
+    """
     fd, caminho = tempfile.mkstemp(prefix=".wnxbench", suffix=".creds")
     with os.fdopen(fd, "w") as f:
         f.write(f"api_key=bench\nbase_url={base_url}\nmodel={modelo}\n")
     os.chmod(caminho, 0o600)
+    _CREDENCIAIS.append(caminho)
     return Path(caminho)
+
+
+def _limpar_credenciais() -> None:
+    for caminho in list(_CREDENCIAIS):
+        try:
+            Path(caminho).unlink(missing_ok=True)
+        except OSError:
+            pass
+        _CREDENCIAIS.remove(caminho)
 
 
 def rodar(binario: str, pergunta: str, cwd: Path, providers: str,
