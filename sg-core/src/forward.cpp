@@ -2590,20 +2590,32 @@ void ForwardEngine::lm_head_logits(const float* hnorm, float* logits,
         // `-V` = o payload é `[k][V]`, e a linha de saída é uma coluna dele.
         // Passar `+V` aqui lê fora do mapa e o processo trava sem erro —
         // medido, e é o motivo de o sinal existir.
-        if (n_positions == 1) {
-            winnex_nano::dense_matmul_int8_ptr(logits, hnorm, emp.q,
-                                               emp.escalas, H, V, -(long)V);
+        //
+        // ── A PORTA DO A/B (2026-12-11) ──────────────────────────────────
+        //
+        // `WINNEX_LMHEAD_F32=1` força o caminho de antes: desquantizar bloco
+        // a bloco e multiplicar em f32. Existe pelo mesmo motivo que
+        // `WINNEX_NO_INT8_CACHE` e `WINNEX_WEIGHT_QUANT=0`: sem uma porta,
+        // medir a correção exigiria dois binários, e a comparação passaria a
+        // ser entre builds em vez de entre caminhos. Um A/B que muda o
+        // binário muda também tudo o que não se queria mudar.
+        const char* forcar_f32 = std::getenv("WINNEX_LMHEAD_F32");
+        if (forcar_f32 == nullptr || forcar_f32[0] != '1') {
+            if (n_positions == 1) {
+                winnex_nano::dense_matmul_int8_ptr(logits, hnorm, emp.q,
+                                                   emp.escalas, H, V, -(long)V);
+                return;
+            }
+            // Multi-posição: o mesmo kernel por posição. Não há bloco, porque
+            // não há cópia — o benefício do bloco era caber no cache, e o
+            // payload quente já cabe.
+            for (int p = 0; p < n_positions; ++p) {
+                winnex_nano::dense_matmul_int8_ptr(logits + (size_t)p * V,
+                                                   hnorm + (size_t)p * stride,
+                                                   emp.q, emp.escalas, H, V, -(long)V);
+            }
             return;
         }
-        // Multi-posição: o mesmo kernel por posição. Não há bloco, porque não
-        // há cópia — o benefício do bloco era caber no cache, e o payload
-        // quente já cabe.
-        for (int p = 0; p < n_positions; ++p) {
-            winnex_nano::dense_matmul_int8_ptr(logits + (size_t)p * V,
-                                               hnorm + (size_t)p * stride,
-                                               emp.q, emp.escalas, H, V, -(long)V);
-        }
-        return;
     }
     for (int v0 = 0; v0 < V; v0 += BLOCK) {
         const int n = std::min(BLOCK, V - v0);
