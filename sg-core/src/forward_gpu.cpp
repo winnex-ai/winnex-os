@@ -1261,6 +1261,121 @@ void gemv_bias_int8_t(
         C[row] = v;
     }
 }
+
+// ── GEMM int8: O PREFILL TAMBEM QUER O BYTE (2026-12-11) ──────────────────
+//
+// MEDIDO e reproduzido neste servidor, em tres linhas de log e um erro:
+//
+//   [int8] cache de pesos ligado: ...
+//   [gpu] fit=1 warmed=1 total=14.99GB devbytes=3.39GB
+//   {"type":"error","error":{"message":"ForwardGpu: weight not resident: L0.q_proj"}}
+//
+// O `.wnxf` em modo `device` NAO SERVIA UMA UNICA REQUISICAO. A causa nao e'
+// a memoria nem o driver: e' que `warm_stream_layer_int8` sobe as sete
+// projecoes para `tagged_q8`, e `matmul_device` so' consulta `tagged_q8`
+// quando `seq == 1`. O prefill e' `seq > 1`, entao ele caia em
+// `weight_buffer(..., require_existing=true)`, procurava a tag em `tagged` —
+// onde o byte nunca esteve — e lancava.
+//
+// O caminho f32 nao tem esse buraco porque `warm_device_weights` sobe as
+// projecoes para `tagged` em todos os modos. O byte nasceu so' no decode, e
+// "so' no decode" quer dizer "em nenhuma requisicao", porque toda requisicao
+// comeca com um prefill.
+//
+// ── POR QUE UM KERNEL NOVO, E NAO O `gemm_bias` DE SEMPRE ─────────────────
+//
+// `gemm_bias` le `__global const float* W`. Apontar um buffer de `char` para
+// ele nao e' reinterpretacao de tipo em OpenCL — e' ler 4 bytes por peso, ou
+// seja, exatamente o que o formato `.wnxf` existe para nao fazer. O kernel
+// tem de carregar `char` e multiplicar pela escala por linha, como o
+// `gemm_bias_bf16` faz com `ushort`.
+//
+// O LAYOUT E' `[out][in]`, e isso e' uma ESCOLHA COM MEDICAO EM CIMA: o
+// `warm_stream_layer_int8` transpoe o payload `[in][out]` do arquivo uma vez
+// por camada antes de subir. A leitura crua (kernel `gemv_bias_int8_t`) perde
+// 9x de banda porque as lanes vizinhas passam a ler enderecos separados por
+// `out_dim` bytes — 0,252 ms contra 2,276 ms no gate_proj do 14B. Transpor
+// ganha, e o prefill herda o layout transposto.
+//
+// A ESCALA E' POR LINHA, aplicada DEPOIS da reducao: multiplicar cada termo
+// custaria `in_dim` multiplicacoes por linha em vez de uma, e o resultado
+// seria identico em float32 porque a escala e' constante na linha.
+__kernel __attribute__((reqd_work_group_size(16,16,1)))
+void gemm_bias_int8(
+    __global const float* A,
+    __global const char* W,      // [out, in] int8, simetrico por linha
+    __global const float* escala,// [out] uma por linha de saida
+    __global const float* bias,  // [out]
+    __global float* C,           // [seq, out]
+    int seq, int in_dim, int out_dim, int has_bias, int tile_m)
+{
+    const int TS_M = tile_m;
+    __local float Aw[TSK][128 + 1];
+    __local float Ww[TSK][TS_N + 1];
+
+    const int tx = (int)get_local_id(0);
+    const int ty = (int)get_local_id(1);
+    const int tid = ty * 16 + tx;
+    const int m0 = (int)get_group_id(1) * TS_M;
+    const int n0 = (int)get_group_id(0) * TS_N;
+
+    float acc[TMR][TNR];
+    for (int i = 0; i < TMR; ++i)
+        for (int j = 0; j < TNR; ++j) acc[i][j] = 0.0f;
+
+    const int nk = (in_dim + TSK - 1) / TSK;
+    for (int kb = 0; kb < nk; ++kb) {
+        const int k0 = kb * TSK;
+        // O fill e' emitido inline, e nao por macro, porque a leitura do peso
+        // e' `char` com escala por linha — a macro `FILL_JANELA` carrega float.
+        // As duas metades ficam explicitas de proposito: e' nelas que o layout
+        // e o tipo vivem, e esconder isso numa macro foi o que deixou o
+        // caminho int8 do 14B "medido" por duas semanas sem ser o do produto.
+        for (int e = tid; e < TSK * TS_M; e += 256) {
+            const int mm = e / TSK;
+            const int kk = e & (TSK - 1);
+            const int gm = m0 + mm, gk = k0 + kk;
+            Aw[kk][mm] = (gm < seq && gk < in_dim)
+                             ? A[(size_t)gm * in_dim + gk] : 0.0f;
+        }
+        for (int e = tid; e < TSK * TS_N; e += 256) {
+            const int nn = e / TSK;
+            const int kk = e & (TSK - 1);
+            const int gn = n0 + nn, gk = k0 + kk;
+            // `char` COM sinal: com `uchar` todo peso negativo viraria +128 e
+            // a saida seria um vetor plausivel e errado.
+            Ww[kk][nn] = (gn < out_dim && gk < in_dim)
+                             ? (float)W[(size_t)gn * in_dim + gk] : 0.0f;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        for (int kk = 0; kk < TSK; ++kk) {
+            float av[TMR], wv[TNR];
+            for (int i = 0; i < TMR; ++i) av[i] = Aw[kk][ty * TMR + i];
+            for (int j = 0; j < TNR; ++j) wv[j] = Ww[kk][tx * TNR + j];
+            for (int i = 0; i < TMR; ++i)
+                for (int j = 0; j < TNR; ++j) acc[i][j] += av[i] * wv[j];
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+
+    const int rm = m0 + ty * TMR;
+    const int cn = n0 + tx * TNR;
+    for (int i = 0; i < TMR; ++i) {
+        const int gm = rm + i;
+        if (gm >= seq) continue;
+        for (int j = 0; j < TNR; ++j) {
+            const int gn = cn + j;
+            if (gn >= out_dim) continue;
+            float v = acc[i][j];
+            // A escala entra AQUI, uma vez por elemento de saida — nao por
+            // termo do somatorio. Ver a nota acima do kernel.
+            v *= escala[gn];
+            if (has_bias) v += bias[gn];
+            C[(size_t)gm * out_dim + gn] = v;
+        }
+    }
+}
 )";
 
 } // namespace
@@ -1277,6 +1392,10 @@ struct ForwardGpu::Impl {
     cl_kernel k_gemv_bf16 = nullptr;  // seq==1, bf16: o caminho que o Kaggle mede
     cl_kernel k_gemv_int8 = nullptr;  // seq==1, int8: le o peso quantizado na placa
     cl_kernel k_gemv_int8_t = nullptr;  // idem, sobre o payload CRU (sem transpor)
+    //: seq>1, int8. Sem ele o `.wnxf` em modo `device` nao servia NENHUMA
+    //: requisicao: o byte subia para `tagged_q8` e o prefill procurava em
+    //: `tagged`. Ver o comentario acima de `gemm_bias_int8`.
+    cl_kernel k_gemm_int8 = nullptr;
     cl_kernel k_attn = nullptr;
     cl_kernel k_attn_split = nullptr;
     cl_kernel k_attn_res = nullptr;
@@ -1937,6 +2056,7 @@ struct ForwardGpu::Impl {
         if (k_gemv_bf16) g_api->clReleaseKernel(k_gemv_bf16);
         if (k_gemv_int8) g_api->clReleaseKernel(k_gemv_int8);
         if (k_gemv_int8_t) g_api->clReleaseKernel(k_gemv_int8_t);
+        if (k_gemm_int8) g_api->clReleaseKernel(k_gemm_int8);
         if (k_attn) g_api->clReleaseKernel(k_attn);
         if (k_attn_split) g_api->clReleaseKernel(k_attn_split);
         if (q_buf) g_api->clReleaseMemObject(q_buf);
@@ -2234,6 +2354,13 @@ ForwardGpu::ForwardGpu(const std::string& opencl_lib) : impl_(new Impl) {
     // motivo: sem ela o caminho cai na que exige transposicao no host.
     impl_->k_gemv_int8_t = g_api->clCreateKernel(impl_->prog, "gemv_bias_int8_t", &err);
     if (err != CL_SUCCESS) impl_->k_gemv_int8_t = nullptr;
+    // O par do prefill. Opcional pelo mesmo motivo que os outros: um motor que
+    // se recusa a subir porque um kernel de FORMATO nao compilou troca uma
+    // otimizacao ausente por um servico fora do ar. Quando ele falta,
+    // `matmul_device` recusa a tag e a camada cai no caminho float — que e' o
+    // de antes, nao um novo.
+    impl_->k_gemm_int8 = g_api->clCreateKernel(impl_->prog, "gemm_bias_int8", &err);
+    if (err != CL_SUCCESS) impl_->k_gemm_int8 = nullptr;
 
     g_reason = std::string("ok: ") + impl_->dev_name;
 }
@@ -2803,6 +2930,30 @@ void ForwardGpu::matmul_device(const char* tag, const float* A, int seq,
                     "ForwardGpu: escala int8 ausente para a tag ") + tag);
             lanca_gemv_int8_tag(q8it->second.first, escit->second, A, out_dim, in_dim,
                                 bias, C, a_bytes, c_bytes);
+            return;
+        }
+    }
+    // ── O PREFILL TAMBEM PROCURA O BYTE (2026-12-11) ─────────────────────
+    //
+    // O bloco acima so' vale para `seq == 1`. Para `seq > 1` a tag caia em
+    // `weight_buffer(..., require_existing=true)`, que procura em `tagged` —
+    // e o byte mora em `tagged_q8`. Resultado, medido: com o `.wnxf` em modo
+    // `device`, TODA requisicao morria com
+    //
+    //   ForwardGpu: weight not resident: L0.q_proj
+    //
+    // porque o prefill vem antes de qualquer token. O caminho f32 nao tinha o
+    // buraco porque `warm_device_weights` sobe para `tagged` em todos os modos;
+    // o byte subia so' para o decode, e "so' no decode" e' "nunca".
+    if (tag != nullptr && seq > 1) {
+        auto q8it = impl_->tagged_q8.find(tag);
+        if (q8it != impl_->tagged_q8.end()) {
+            auto escit = impl_->tagged_esc.find(tag);
+            if (escit == impl_->tagged_esc.end())
+                throw std::runtime_error(std::string(
+                    "ForwardGpu: escala int8 ausente para a tag ") + tag);
+            lanca_gemm_int8_tag(q8it->second.first, escit->second, A, seq, out_dim,
+                                in_dim, bias, C, a_bytes, c_bytes);
             return;
         }
     }
@@ -3819,6 +3970,122 @@ void ForwardGpu::lanca_gemv_int8_tag(void* bw_v, void* bes_v, const float* A,
             g_prof.kernel_ns += (double)(t1 - t0);
             g_prof.kernels += 1;
             g_prof.out_elems += (double)out_dim;
+        }
+    }
+    if (ev && g_api->clReleaseEvent) g_api->clReleaseEvent(ev);
+}
+
+// ── O PREFILL DO PESO INT8 (2026-12-11) ──────────────────────────────────
+//
+// O gemeo de `lanca_gemv_int8_tag` para `seq > 1`, e a razao de ele existir
+// esta' escrita por extenso acima de `gemm_bias_int8`: o `.wnxf` em modo
+// `device` subia o byte para `tagged_q8` e o prefill procurava em `tagged`.
+//
+// A estrutura e' a mesma do gemv de proposito — os buffers de scratch sao
+// compartilhados (`ba`, `bc`, `bb`), e a fila e' in-order, entao o que separa
+// os dois e' so' qual kernel e' enfileirado. Duplicar a alocacao criaria dois
+// conjuntos de scratch que nunca rodam juntos e sempre custam VRAM.
+void ForwardGpu::lanca_gemm_int8_tag(void* bw_v, void* bes_v, const float* A,
+                                     int seq, int out_dim, int in_dim,
+                                     const float* bias, float* C,
+                                     size_t a_bytes, size_t c_bytes) {
+    if (!impl_ || impl_->k_gemm_int8 == nullptr)
+        throw std::runtime_error("ForwardGpu: kernel GEMM int8 indisponivel");
+    cl_mem bw = static_cast<cl_mem>(bw_v);
+    cl_mem bes = static_cast<cl_mem>(bes_v);
+    cl_int err = CL_SUCCESS;
+
+    if (impl_->a_cap < a_bytes) {
+        if (impl_->ba) g_api->clReleaseMemObject(impl_->ba);
+        impl_->ba = g_api->clCreateBuffer(impl_->ctx, CL_MEM_READ_ONLY, a_bytes,
+                                          nullptr, &err);
+        if (err != CL_SUCCESS)
+            throw std::runtime_error("ForwardGpu: buffer A (gemm int8) falhou");
+        impl_->a_cap = a_bytes;
+    }
+    if (impl_->c_cap < c_bytes) {
+        if (impl_->bc) g_api->clReleaseMemObject(impl_->bc);
+        impl_->bc = g_api->clCreateBuffer(impl_->ctx, CL_MEM_WRITE_ONLY, c_bytes,
+                                          nullptr, &err);
+        if (err != CL_SUCCESS)
+            throw std::runtime_error("ForwardGpu: buffer C (gemm int8) falhou");
+        impl_->c_cap = c_bytes;
+    }
+    if (bias) {
+        if (impl_->bias_cap < (size_t)out_dim * sizeof(float) || impl_->bb == nullptr) {
+            if (impl_->bb) g_api->clReleaseMemObject(impl_->bb);
+            impl_->bb = g_api->clCreateBuffer(impl_->ctx, CL_MEM_READ_ONLY,
+                                              (size_t)out_dim * sizeof(float),
+                                              nullptr, &err);
+            if (err != CL_SUCCESS)
+                throw std::runtime_error("ForwardGpu: buffer bias (gemm int8) falhou");
+            impl_->bias_cap = (size_t)out_dim * sizeof(float);
+        }
+        g_api->clEnqueueWriteBuffer(impl_->q, impl_->bb, CL_TRUE, 0,
+                                    (size_t)out_dim * sizeof(float), bias, 0,
+                                    nullptr, nullptr);
+    } else if (impl_->bb == nullptr) {
+        float zero = 0.0f;
+        impl_->bb = g_api->clCreateBuffer(impl_->ctx,
+                                          CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
+                                          sizeof(float), &zero, &err);
+        if (err != CL_SUCCESS)
+            throw std::runtime_error("ForwardGpu: buffer bias (gemm int8) falhou");
+        impl_->bias_cap = sizeof(float);
+    }
+
+    g_api->clEnqueueWriteBuffer(impl_->q, impl_->ba, CL_TRUE, 0, a_bytes, A, 0,
+                                nullptr, nullptr);
+
+    const int has_bias = bias ? 1 : 0;
+    const int tile_m = 128;   // ver a nota de `tile_m` no caminho float
+    struct Arg { cl_uint idx; size_t sz; const void* p; };
+    const Arg args[] = {
+        {0, sizeof(cl_mem), &impl_->ba},
+        {1, sizeof(cl_mem), &bw},
+        {2, sizeof(cl_mem), &bes},
+        {3, sizeof(cl_mem), &impl_->bb},
+        {4, sizeof(cl_mem), &impl_->bc},
+        {5, sizeof(int), &seq},
+        {6, sizeof(int), &in_dim},
+        {7, sizeof(int), &out_dim},
+        {8, sizeof(int), &has_bias},
+        {9, sizeof(int), &tile_m},
+    };
+    for (const auto& a : args) {
+        err = g_api->clSetKernelArg(impl_->k_gemm_int8, a.idx, a.sz, a.p);
+        if (err != CL_SUCCESS)
+            throw std::runtime_error("ForwardGpu: clSetKernelArg gemm int8(" +
+                                     std::to_string(a.idx) + ") falhou (" +
+                                     std::to_string(err) + ")");
+    }
+    const size_t lws[2] = {(size_t)TSB, (size_t)TSB};
+    const size_t gsz[2] = {((size_t)out_dim + (size_t)kGemmTsN - 1) / (size_t)kGemmTsN * (size_t)TSB,
+                           ((size_t)seq + (size_t)tile_m - 1) / (size_t)tile_m * (size_t)TSB};
+    cl_event ev = nullptr;
+    const bool prof = g_api->clGetEventProfilingInfo && g_prof.on;
+    err = g_api->clEnqueueNDRangeKernel(impl_->q, impl_->k_gemm_int8, 2, nullptr,
+                                        gsz, lws, 0, nullptr, prof ? &ev : nullptr);
+    if (err != CL_SUCCESS)
+        throw std::runtime_error("ForwardGpu: enqueue gemm int8 falhou (" +
+                                 std::to_string(err) + ") out=" +
+                                 std::to_string(out_dim) + " in=" +
+                                 std::to_string(in_dim) + " seq=" +
+                                 std::to_string(seq));
+    err = g_api->clEnqueueReadBuffer(impl_->q, impl_->bc, CL_TRUE, 0, c_bytes, C,
+                                     0, nullptr, nullptr);
+    if (err != CL_SUCCESS)
+        throw std::runtime_error("ForwardGpu: leitura gemm int8 falhou (" +
+                                 std::to_string(err) + ")");
+    if (prof && ev) {
+        cl_ulong t0 = 0, t1 = 0;
+        if (g_api->clGetEventProfilingInfo(ev, CL_PROFILING_COMMAND_START,
+                                           sizeof(t0), &t0, nullptr) == CL_SUCCESS &&
+            g_api->clGetEventProfilingInfo(ev, CL_PROFILING_COMMAND_END,
+                                           sizeof(t1), &t1, nullptr) == CL_SUCCESS) {
+            g_prof.kernel_ns += (double)(t1 - t0);
+            g_prof.kernels += 1;
+            g_prof.out_elems += (double)seq * (double)out_dim;
         }
     }
     if (ev && g_api->clReleaseEvent) g_api->clReleaseEvent(ev);

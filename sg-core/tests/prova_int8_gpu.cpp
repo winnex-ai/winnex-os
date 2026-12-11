@@ -338,6 +338,85 @@ int main(int argc, char** argv) {
     checa("o int8 nao e' mais lento que o bf16 no mesmo kernel", ms <= ms_bf,
           std::to_string(ms_bf / ms) + "x");
 
+    // ── 6.5. O PREFILL: A MESMA TAG, `seq > 1` (2026-12-11) ──────────────
+    //
+    // MEDIDO e reproduzido, com um `.wnxf` em modo `device` e uma requisicao
+    // comum:
+    //
+    //   [int8] cache de pesos ligado: ...
+    //   [gpu] fit=1 warmed=1 total=14.99GB devbytes=3.39GB
+    //   {"type":"error","error":{"message":"ForwardGpu: weight not resident: L0.q_proj"}}
+    //
+    // O motor NAO SERVIA UMA UNICA REQUISICAO. `warm_stream_layer_int8` sobe
+    // as sete projecoes para `tagged_q8`; `matmul_device` so' consultava
+    // `tagged_q8` quando `seq == 1`. O prefill e' `seq > 1`, entao caia em
+    // `weight_buffer(..., require_existing=true)`, procurava a tag em
+    // `tagged`, nao achava, e lancava. E toda requisicao comeca com um
+    // prefill — "so' no decode" quer dizer "nunca".
+    //
+    // Por que as secoes acima nao pegaram: todas medem `seq == 1`. O caminho
+    // do prefill nao existia, entao nenhum teste o exercitava — o mesmo
+    // padrao do `tile_m=256` (ver o cabecalho de `test_gpu_paridade`), e a
+    // mesma licao: um teste cujo `seq` nao chega no caminho novo nao o cobre.
+    //
+    // A pergunta e' a mesma da secao 3 — o device concorda com o host? — com
+    // `seq = 64` e a tag SUBINDO pelo caminho de producao (`matmul_device_int8`,
+    // que e' quem grava em `tagged_q8`), nao por um atalho do teste.
+    {
+        std::printf("\n=== 6.5 o prefill (seq > 1) da mesma tag int8 ===\n");
+        const int seq = 64;
+        std::vector<float> X((size_t)seq * in_dim);
+        for (auto& v : X) v = act(rng);
+
+        // O oraculo: as mesmas contas no host, posicao por posicao.
+        std::vector<float> Y_h((size_t)seq * out_dim, 0.0f);
+        for (int t = 0; t < seq; ++t) {
+            float* yt = Y_h.data() + (size_t)t * out_dim;
+            winnex_nano::dense_matmul_int8(yt, X.data() + (size_t)t * in_dim,
+                                           q8, escala, in_dim, out_dim);
+            for (int o = 0; o < out_dim; ++o) yt[o] += bias[(size_t)o];
+        }
+
+        // Sobe a tag pelo caminho de producao. `matmul_device_int8` grava em
+        // `tagged_q8` e em `tagged_esc`, que e' onde o prefill precisa achar.
+        std::vector<float> descarte((size_t)out_dim, 0.0f);
+        gpu->matmul_device_int8("prova.prefill", X.data(), out_dim, in_dim,
+                                bias.data(), descarte.data(), q8.data(),
+                                escala.data());
+
+        // E agora o `matmul_device` — o que o `run_layer` usa — com seq > 1.
+        // Antes da correcao esta chamada lancava "weight not resident".
+        std::vector<float> Y_d((size_t)seq * out_dim, 0.0f);
+        bool ok_prefill = true;
+        std::string motivo;
+        try {
+            gpu->matmul_device("prova.prefill", X.data(), seq, out_dim, in_dim,
+                               bias.data(), Y_d.data());
+        } catch (const std::exception& e) {
+            ok_prefill = false;
+            motivo = e.what();
+        }
+        checa("o prefill acha o peso int8 residente (seq > 1)", ok_prefill,
+              ok_prefill ? "sim" : motivo);
+
+        if (ok_prefill) {
+            double pior_p = 0.0;
+            int onde_p = 0;
+            for (size_t i = 0; i < Y_h.size(); ++i) {
+                const double d = std::fabs((double)Y_h[i] - (double)Y_d[i]);
+                if (d > pior_p) { pior_p = d; onde_p = (int)i; }
+            }
+            std::printf("  max|d| no prefill  %.3e   (indice %d de %zu)\n",
+                        pior_p, onde_p, Y_h.size());
+            // O criterio e' o mesmo da secao 3: os dois caminhos fazem a mesma
+            // soma em float, com ordens diferentes (o kernel reduz por
+            // work-group, o host soma em sequencia). A divergencia de bit e'
+            // esperada; divergencia de VALOR nao e'.
+            checa("o prefill bate com o host", pior_p < 1e-3,
+                  "max|d| = " + std::to_string(pior_p));
+        }
+    }
+
     // ── 7. A PROJECAO REAL: O BYTE QUE O SERVICO CARREGA ────────────────
     //
     // Tudo acima roda numa matriz gerada por este teste. O kernel pode passar

@@ -326,6 +326,19 @@ private:
     void lanca_gemv_int8_tag(void* bw, void* bes, const float* A, int out_dim,
                              int in_dim, const float* bias, float* C,
                              size_t a_bytes, size_t c_bytes);
+
+    // ── O GEMM INT8, PARA O PREFILL (2026-12-11) ────────────────────────
+    //
+    // O par de `lanca_gemv_int8_tag` para `seq > 1`. Existe porque o peso
+    // int8 fica em `tagged_q8` e o despacho de `matmul_device` so' olhava
+    // ali quando `seq == 1` — entao o prefill, que vem ANTES de todo token,
+    // procurava a tag em `tagged`, nao achava e recusava a requisicao
+    // inteira com "weight not resident". Medido e reproduzido.
+    //
+    // Mesma convencao de `void*` do irmao acima, e pelo mesmo motivo.
+    void lanca_gemm_int8_tag(void* bw, void* bes, const float* A, int seq,
+                             int out_dim, int in_dim, const float* bias,
+                             float* C, size_t a_bytes, size_t c_bytes);
     Impl* impl_;
 };
 
