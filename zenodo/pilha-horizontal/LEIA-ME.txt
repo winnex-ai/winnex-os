@@ -1,0 +1,33 @@
+Este diretorio e' o deposito pronto, ainda nao publicado.
+
+BLOQUEIO (2026-12-11): o Zenodo devolve HTTP 403 para TODO trafego deste IP,
+inclusive autenticado:
+
+    Access to this resource has been restricted due to unusual traffic
+    from your network.
+    Reference: 4d9ac9dd4985279044de0aec9eb66265
+
+O token de producao autentica — antes do bloqueio a API respondeu 200. O que
+falta e' o ticket, nao a credencial.
+
+PARA PUBLICAR QUANDO O BLOQUEIO CAIR
+
+    cp -r zenodo/pilha-horizontal ~/deposito
+    cd ~/deposito
+    python3 publicar.py          # producao
+    python3 publicar.py --sandbox # ensaio (precisa de token de SANDBOX:
+                                  # e' outra instancia, outra conta)
+
+O token e' lido de ~/.zenodo_token (modo 0600) e vai so' em cabecalho
+`Authorization: Bearer`. Nunca em argv, URL ou log.
+
+O QUE VAI NO DEPOSITO
+
+  README.md                           o documento do deposito (ingles)
+  ANATOMIA_DO_TOKEN_20261211.md       a decomposicao por fase
+  INT8_GPU_DOIS_BUGS_20261211.md      os dois defeitos do int8 na GPU
+  DOCKER.md                           o guia de implantacao
+  docker-compose.horizontal.yml       a definicao da pilha
+
+  metadata.json                       instrucao de envio, NAO sobe
+  publicar.py                         o script, NAO sobe

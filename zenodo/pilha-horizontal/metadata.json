@@ -1,0 +1,40 @@
+{
+  "metadata": {
+    "title": "The Horizontal Stack of a Native Inference Engine: Docker Deployment, Per-Phase Token Anatomy, and the int8 Weight-Format Bugs Found by Building It",
+    "upload_type": "publication",
+    "publication_type": "technicalnote",
+    "description": "Documents the horizontal serving stack of Winnex AI OS — a C++17/C++20 inference engine with no machine-learning runtime underneath it — packaged as two Docker images and published to Docker Hub. Contains a per-phase decomposition of the cost of one decoded token at per-layer granularity with an explicit unmeasured residual; three cases in which the aggregate throughput figure pointed at the wrong bottleneck and the decomposition refuted it; two real defects in the engine's own int8 weight format on GPU, with reproduction and the regression tests that now guard them; and a measured account of what a container gives up when it hosts an agent that normally isolates itself with bubblewrap. Every figure was measured on the published images, not copied from an earlier write-up.",
+    "creators": [
+      {
+        "name": "Winnex AI",
+        "affiliation": "Winnex AI"
+      }
+    ],
+    "license": "other-bsl-1.1",
+    "version": "1.0",
+    "language": "eng",
+    "keywords": [
+      "inference engine",
+      "OpenCL",
+      "int8 quantisation",
+      "per-layer profiling",
+      "transformer",
+      "Docker",
+      "Qwen3",
+      "performance measurement"
+    ],
+    "related_identifiers": [
+      {
+        "relation": "isSupplementTo",
+        "identifier": "https://github.com/winnex-ai/winnex-os",
+        "scheme": "url"
+      },
+      {
+        "relation": "isSupplementedBy",
+        "identifier": "https://hub.docker.com/u/winnexai",
+        "scheme": "url"
+      }
+    ],
+    "notes": "BSL 1.1. Measured 2026-12-11 on an NVIDIA RTX 5060 Ti (16 GB) and an NVIDIA T4 (16 GB)."
+  }
+}
