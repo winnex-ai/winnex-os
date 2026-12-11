@@ -36,7 +36,7 @@
 
 services:
   sg-core:
-    image: winnexai/sg-core:${TAG:-v1}
+    image: winnexai/sg-core:${TAG:-v2}
     build:
       context: .
       dockerfile: sg-core/Dockerfile
@@ -93,7 +93,7 @@ services:
       retries: 3
 
   gateway:
-    image: winnexai/gateway:${TAG:-v1}
+    image: winnexai/gateway:${TAG:-v2}
     build:
       context: .
       dockerfile: gateway/Dockerfile
