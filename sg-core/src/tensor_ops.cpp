@@ -378,7 +378,29 @@ void dense_matmul_int8_ptr(float* y, const float* x,
                            const int8_t* q, const float* scales,
                            int in_dim, int out_dim, long passo_linha) {
     if (!y || !x || !q || !scales || in_dim <= 0 || out_dim <= 0) return;
-    if (passo_linha <= 0) passo_linha = in_dim;
+    if (passo_linha == 0) passo_linha = in_dim;
+    // ── O PASSO NEGATIVO É O LAYOUT CRU DO `.wnxf` (2026-12-11) ──────────
+    //
+    // O payload do arquivo é `q[k * out_dim + o]`: `k` percorre a ENTRADA e
+    // `o` percorre a SAÍDA, e a linha de saída pedida por este kernel é uma
+    // COLUNA daquele arranjo. Ler com passo positivo ali dá um endereço fora
+    // do mapa e o processo trava — foi o que aconteceu no `lm_head`, e o
+    // motor parou no primeiro token sem escrever erro nenhum.
+    //
+    // O laço é o mesmo; muda de onde sai cada byte. A leitura passeia por
+    // `out_dim` posições com passo 1 na entrada, e o que era `qrow[j]` vira
+    // `q[j * out_dim + o]` — pior para o cache, e ainda assim melhor que
+    // desquantizar 580 MB por token.
+    if (passo_linha < 0) {
+#pragma omp parallel for schedule(static)
+        for (int o = 0; o < out_dim; ++o) {
+            float s = 0.0f;
+            for (int j = 0; j < in_dim; ++j)
+                s += x[j] * (float)q[(size_t)j * (size_t)out_dim + (size_t)o];
+            y[o] = s * scales[(size_t)o];
+        }
+        return;
+    }
 #pragma omp parallel for schedule(static)
     for (int o = 0; o < out_dim; ++o) {
         const int8_t* qrow = q + (size_t)o * (size_t)passo_linha;

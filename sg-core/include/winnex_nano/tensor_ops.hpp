@@ -147,8 +147,16 @@ void dense_matmul_int8(float* y, const float* x,
 // dos 16 GB do modelo mapeado.
 //
 // Esta versão recebe o ponteiro e o passo. `passo_linha == in_dim` significa
-// `[out][in]` contíguo (o mesmo layout que a versão acima assume); um passo
-// maior ou menor serve qualquer matriz, inclusive a vista por strided access.
+// `[out][in]` contíguo (o mesmo layout que a versão acima assume). Um
+// `passo_linha` NEGATIVO significa o layout `[in][out]` do payload cru do
+// `.wnxf`: a linha de saída `o` é a COLUNA `o` de uma matriz `[k][out]`, e
+// `passo_linha = -out_dim` diz isso sem ambiguidade.
+//
+// O sinal não é elegância: sem ele, um chamador que passasse o payload cru
+// com um passo positivo leria `q[o*passo + j]` onde os bytes estão em
+// `q[j*out + o]` — o índice sai do mapa e o processo trava. MEDIDO
+// 2026-12-11, no `lm_head`: exatamente isso, e o motor parou no primeiro
+// token sem escrever uma linha de erro.
 void dense_matmul_int8_ptr(float* y, const float* x,
                            const int8_t* q, const float* scales,
                            int in_dim, int out_dim, long passo_linha);

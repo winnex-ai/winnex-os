@@ -491,8 +491,15 @@ const std::vector<int8_t>* ForwardEngine::int8_cache(int camada, int qual) const
 //
 // Três correções foram encontradas por este caminho, em ordem de tamanho:
 //   1. a transposição por token (esta) — 2.679 ms por token;
-//   2. o `lm_head` lendo linha a linha — 1.448 ms por token, ainda aberto;
-//   3. o MLP: `gate=4,8 ms` e `up_proj` construído e descartado, aberto.
+//   2. o `lm_head` desquantizando 580 MB por token — 1.448 ms, CORRIGIDO no
+//      mesmo dia: o payload int8 vai direto ao kernel, sem materializar f32.
+//      `lm_head` caiu a 137 ms e o token a 238,8 ms (4,2 tok/s);
+//   3. o MLP: `gate=4,8 ms` e `up_proj` construído e descartado, ABERTO.
+//
+// A cadeia inteira, no mesmo pedido de 192 tokens: 275,6 s antes, 47,1 s
+// depois — 5,86×. E o teto de banda não foi quem limitou em nenhum passo:
+// cada correção moveu o gargalo de lugar, que é o que se quer de uma
+// correção e o que um número agregado nunca mostra.
 //
 // É o que um instrumento faz quando funciona: cada resposta é a próxima
 // pergunta, e não uma nota de rodapé.
@@ -2564,6 +2571,39 @@ void ForwardEngine::lm_head_logits(const float* hnorm, float* logits,
     } else {
         BLOCK = (int)std::min<size_t>(16384, std::max<size_t>(
             2048, (48u * 1024u * 1024u) / ((size_t)H * sizeof(float))));
+    }
+    // ── O INT8 DIRETO: SEM DESQUANTIZAR 580 MB POR TOKEN (2026-12-11) ─────
+    //
+    // Depois que o cache tirou a transposição do caminho, o `[decode]` passou
+    // a apontar o `lm_head` como 96% do token: 1.448 ms. O laço abaixo é a
+    // razão. Ele pede `read_rows_interface` em blocos, e para INT8 essa
+    // função CONVERTE cada bloco para f32 — 151.669 × 2.560 valores, 580 MB
+    // de saída, alocados e preenchidos a cada token, para produzir 151.669
+    // logits que ninguém mais lê.
+    //
+    // O payload já está no arquivo, emprestado, sem cópia. A conta que o
+    // `dense_matmul_int8_ptr` faz é a mesma, com o passo `V` porque o payload
+    // é `[k][o]` (entrada por saída) e não `[out][in]`. O ganho é de memória,
+    // e ele é o mesmo do resto do motor: 1 byte por peso em vez de 4, e zero
+    // alocação por token.
+    if (const auto emp = st_->int8_emprestado(t.nome)) {
+        // `-V` = o payload é `[k][V]`, e a linha de saída é uma coluna dele.
+        // Passar `+V` aqui lê fora do mapa e o processo trava sem erro —
+        // medido, e é o motivo de o sinal existir.
+        if (n_positions == 1) {
+            winnex_nano::dense_matmul_int8_ptr(logits, hnorm, emp.q,
+                                               emp.escalas, H, V, -(long)V);
+            return;
+        }
+        // Multi-posição: o mesmo kernel por posição. Não há bloco, porque não
+        // há cópia — o benefício do bloco era caber no cache, e o payload
+        // quente já cabe.
+        for (int p = 0; p < n_positions; ++p) {
+            winnex_nano::dense_matmul_int8_ptr(logits + (size_t)p * V,
+                                               hnorm + (size_t)p * stride,
+                                               emp.q, emp.escalas, H, V, -(long)V);
+        }
+        return;
     }
     for (int v0 = 0; v0 < V; v0 += BLOCK) {
         const int n = std::min(BLOCK, V - v0);
