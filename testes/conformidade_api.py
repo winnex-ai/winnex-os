@@ -56,8 +56,19 @@ def auth(cabecalhos=None):
 
 
 def pedido(**extra):
+    """O pedido que exercita a BASE, não só o transporte.
+
+    A pergunta mudou em 2026-12-11. Era *"o que é o rio Araguaia?"*, e o
+    corpus do demo (`core/corpus.wnxc`, 11 artigos sobre rios de Goiás) tem
+    `Rio_Araguaia.txt` — então a resposta certa vinha de um artigo que estava
+    lá por coincidência, e o teste ficava verde mesmo com a recuperação
+    devolvendo os trechos errados. A pergunta agora é do assunto que a base
+    cobre como conjunto, e `test_resposta_usa_a_base_e_nao_desconversa` exige
+    que a resposta cite um rio que está nela.
+    """
     corpo = {"model": MODELO, "max_tokens": 24,
-             "messages": [{"role": "user", "content": "Em uma frase, o que e o rio Araguaia?"}]}
+             "messages": [{"role": "user",
+                           "content": "Quais rios de Goiás você conhece?"}]}
     corpo.update(extra)
     return corpo
 
@@ -205,6 +216,34 @@ def test_resposta_tem_texto_nao_vazio(resposta_real):
     # Não é um teste semântico — é o que pega o modo de falha medido antes
     # (o modelo devolvendo `\n` repetido e nada mais).
     assert any(c.isalpha() for c in texto), f"resposta sem letra: {texto[:80]!r}"
+
+
+def test_resposta_usa_a_base_e_nao_desconversa(resposta_real):
+    """A resposta fala do assunto perguntado — não de outro.
+
+    ── POR QUE ESTE TESTE MUDOU DE PERGUNTA (2026-12-11) ────────────────────
+    Ele perguntava *"o que é o rio Araguaia?"*. MEDIDO: o corpus do demo é
+    sobre rios de Goiás e tem `Rio_Araguaia.txt`, então a resposta certa vinha
+    de UM artigo que estava lá por coincidência do assunto — e o teste passava
+    mesmo que a recuperação devolvesse os 552 trechos errados.
+
+    A pergunta passou a ser sobre o assunto que o corpus realmente cobre como
+    CONJUNTO (os rios de Goiás), e a asserção passou a exigir que a resposta
+    cite algum rio da base. É o que distingue "usou a base" de "escreveu uma
+    frase plausível".
+
+    O que ainda NÃO é provado aqui: se o trecho certo chegou ao prompt. Isso é
+    `testes/test_recuperacao_corpus.py`, que lê o `.wnxd` e mede a recuperação
+    documento por documento, sem GPU e em 0,2 s.
+    """
+    d, _ = resposta_real
+    texto = d["choices"][0]["message"]["content"].lower()
+    rios = {"araguaia", "tocantins", "paranaíba", "paranaiba", "corumbá",
+            "corumba", "das almas", "são marcos", "sao marcos", "rio verde"}
+    citados = {r for r in rios if r in texto}
+    assert citados, (
+        "a resposta não cita nenhum rio da base — ela não usou o corpus. "
+        f"Texto: {texto[:200]!r}")
 
 
 def test_encoding_e_utf8_valido(resposta_real):
