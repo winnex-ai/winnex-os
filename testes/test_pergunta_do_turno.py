@@ -148,8 +148,14 @@ def test_o_encoder_responde_e_o_prefixo_importa(corpus):
     sem = embed(pergunta)
     c_com = float(com @ corpus["consulta"])
     c_sem = float(sem @ corpus["consulta"])
-    # Medido em 2026-12-11: 0,9119 com o prefixo, 0,8128 sem. A diferença não
-    # é ruído — é a assinatura do encoder assimétrico.
+    # Medido em 2026-12-11, SEM acento (que é como o corpus foi vetorizado):
+    # 0,9119 com o prefixo, 0,8128 sem. A diferença não é ruído — é a
+    # assinatura do encoder assimétrico.
+    #
+    # O prefixo move ~0,05 aqui; o ACENTO move ~0,13 (0,9119 → 0,7823 com a
+    # mesma string acentuada). São duas variáveis diferentes, e confundi-las
+    # custou uma correção: ver `test_a_ingestao_nao_normaliza_acento` em
+    # `test_recuperacao_corpus.py`.
     assert abs(c_com - c_sem) > 0.05, (
         f"o prefixo de instrução não mudou o cosseno ({c_com:.4f} contra "
         f"{c_sem:.4f}). Ou o encoder passou a ser simétrico, ou o prefixo "

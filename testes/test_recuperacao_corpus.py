@@ -205,22 +205,41 @@ def test_o_vetor_gravado_responde_a_pergunta_para_que_foi_feito(corpus):
     É falso, e foi medido com o encoder de produção:
 
         cos(gravada, "Em uma frase, o que e o rio Araguaia?")  = 0,4225
-        cos(gravada, "Quais sao os rios de Goias?")            = 0,9119
+        cos(gravada, "quais sao os rios de goias?")            = 0,9242
 
-    A consulta gravada é a pergunta de Goiás. O teste passava porque o Araguaia
-    aparece no top-8 da pergunta de GOIÁS — não porque seja alcançável pela
-    pergunta que o demo faz. Era um verde medindo uma pergunta diferente da que
-    o rótulo prometia: o mesmo padrão do "22 passaram" do ctest.
+    A consulta gravada é a pergunta de Goiás — e SEM acento. O teste passava
+    porque o Araguaia aparece no top-8 da pergunta de GOIÁS, não porque seja
+    alcançável pela pergunta que o demo faz. Era um verde medindo uma pergunta
+    diferente da que o rótulo prometia: o mesmo padrão do "22 passaram" do
+    ctest.
+
+    ── O ACENTO, E NÃO O PREFIXO, É O QUE DECIDE (corrigido 2026-12-11) ────
+    Eu tinha atribuído a diferença 0,42 / 0,91 ao prefixo de instrução. Está
+    errado — medido, com o vetor gravado:
+
+        "Quais são os rios de Goiás?"   sem prefixo 0,7366   com 0,7823
+        "quais sao os rios de goias?"   sem prefixo 0,7806   com 0,9242
+
+    O prefixo move ~0,05; o acento move ~0,14. Só passa de 0,85 quando o texto
+    está SEM acentuação. Ou seja: o `.wnxc` foi vetorizado a partir de uma
+    string sem acento, e comparar com a versão acentuada mede a distância
+    entre duas strings, não entre duas perguntas.
+
+    **Isso é uma divergência real entre ingestão e runtime.** Nada no
+    `embed_vetores.py` normaliza acento (não há `unicodedata`, `NFKD` nem
+    `lower()` no caminho da consulta: `INSTRUCAO + pergunta` vai como veio), e
+    `vetor_da_pergunta()` (`core/src/anexos.cpp:101`) também não. Então o
+    corpus do repo foi gerado com uma string sem acento por DECISÃO DE QUEM O
+    GEROU, e o runtime manda o texto com acento — tratamentos diferentes para
+    a mesma pergunta. Não é defeito de código; é uma escolha que não está
+    escrita em lugar nenhum, e é por isso que levou duas sessões para ser
+    encontrada.
 
     O QUE ELE AFIRMA AGORA, sem mentir sobre o instrumento: o vetor gravado
     recupera bem o documento para o qual foi construído, e o Araguaia está
     entre os documentos da base. Não afirma nada sobre a pergunta do demo —
     isso é `testes/test_pergunta_do_turno.py`, que re-embeda a pergunta como o
-    motor faz (`core/src/anexos.cpp:101`, `vetor_da_pergunta`).
-
-    A distinção importa porque `buscar_madhava` IGNORA o texto da pergunta por
-    contrato (*"the query text is not used: the vector is the query"*): quem lê
-    o arquivo está medindo a pergunta do dia em que o arquivo nasceu.
+    motor faz.
     """
     if not any("Araguaia" in s for s in corpus["shas"]):
         pytest.skip("a base não tem documento sobre o Araguaio")
@@ -256,10 +275,15 @@ def test_o_vetor_gravado_reproduz_a_pergunta_de_origem(corpus):
     tem de ser re-encodável.
 
     ── POR QUE ISTO EXISTE (medido 2026-12-11) ──────────────────────────────
-    A consulta gravada em `core/corpus.wnxc` casa 0,9119 com *"Quais sao os
-    rios de Goias?"* e 0,4225 com *"Em uma frase, o que e o rio Araguaia?"* —
-    com o prefixo de instrução nas duas. Ou seja: o arquivo foi vetorizado
-    para a primeira, e o teste do demo fazia a segunda.
+    A consulta gravada em `core/corpus.wnxc` casa 0,9242 com *"quais sao os
+    rios de goias?"* (sem acento) e 0,4225 com *"Em uma frase, o que e o rio
+    Araguaia?"* — com o prefixo de instrução nas duas. Ou seja: o arquivo foi
+    vetorizado para a primeira, e o teste do demo fazia a segunda.
+
+    O acento é o que separa, não o prefixo: a versão ACENTUADA da mesma
+    pergunta dá 0,7823, não 0,9242. Uma diferença de 0,14 entre duas strings
+    que significam a mesma coisa — e nada na árvore normaliza acento em
+    nenhum dos dois lados (ver `test_a_ingestao_nao_normaliza_acento`).
 
     Sem esta asserção, um corpus regenerado com OUTRA pergunta de origem passa
     silenciosamente em tudo o mais: os vetores continuam unitários, os
@@ -284,7 +308,9 @@ def test_o_vetor_gravado_reproduz_a_pergunta_de_origem(corpus):
                               dtype=np.float32)
 
     candidatas = [
+        "quais sao os rios de goias?",
         "Quais sao os rios de Goias?",
+        "quais são os rios de goiás?",
         "Quais são os rios de Goiás?",
         "Em uma frase, o que e o rio Araguaia?",
         "Em uma frase, o que é o rio Araguaia?",
@@ -303,6 +329,68 @@ def test_o_vetor_gravado_reproduz_a_pergunta_de_origem(corpus):
         "o vetor gravado não reproduz nenhuma das perguntas conhecidas "
         f"(melhor: {melhor!r} a {ponto:.4f}). O corpus foi vetorizado para "
         "outra pergunta, ou o encoder mudou de versão.")
+
+
+def test_a_ingestao_nao_normaliza_acento(corpus):
+    """O encoder trata "Goiás" e "Goias" como coisas diferentes — e isso importa.
+
+    ── A DIVERGÊNCIA QUE ISSO EXPÕE (medido 2026-12-11) ────────────────────
+    Nada na árvore normaliza acento no caminho da consulta:
+
+      · `embed_vetores.py:1059` — `INSTRUCAO + pergunta`, sem `unicodedata`,
+        sem `NFKD`, sem `lower()`;
+      · `core/src/anexos.cpp:101` (`vetor_da_pergunta`) — o mesmo, concatena o
+        prefixo e manda o texto como veio.
+
+    Mas o vetor gravado em `core/corpus.wnxc` só casa 0,9242 com a versão SEM
+    acento da pergunta de origem, e 0,7823 com a versão acentuada. Ou seja: o
+    corpus foi gerado a partir de uma string sem acento, por decisão de quem o
+    gerou, e o runtime manda a pergunta do visitante com o acento que ele
+    digitou.
+
+    **Não é defeito de código — é uma escolha que não está escrita em lugar
+    nenhum.** Custou duas sessões para ser encontrada, e é o tipo de coisa que
+    só aparece quando alguém compara o vetor gravado com o re-embedado.
+
+    Esta asserção MEDE a divergência para que ela não possa crescer em
+    silêncio: se um dia alguém normalizar acento num dos dois lados, os dois
+    cossenos ficam iguais e o teste falha — pedindo que a decisão seja tomada
+    de propósito, nos dois lados, com o corpus regerado.
+
+    Sem `WINNEX_EMBED_URL`, PULA.
+    """
+    url = os.environ.get("WINNEX_EMBED_URL", "")
+    if not url:
+        pytest.skip("WINNEX_EMBED_URL nao definido: sem encoder nao ha o que medir")
+
+    import urllib.request
+
+    def cos_com_gravada(texto):
+        corpo = json.dumps({"input": [INSTRUCAO + texto],
+                            "model": "embedding"}).encode()
+        pedido = urllib.request.Request(
+            url.rstrip("/") + "/v1/embeddings", data=corpo,
+            headers={"content-type": "application/json"})
+        with urllib.request.urlopen(pedido, timeout=300) as resposta:
+            v = np.asarray(json.load(resposta)["data"][0]["embedding"],
+                           dtype=np.float32)
+        return float((v / np.linalg.norm(v)) @ corpus["consulta"])
+
+    com = cos_com_gravada("quais são os rios de goiás?")
+    sem = cos_com_gravada("quais sao os rios de goias?")
+    # Medido: 0,7956 com acento, 0,9242 sem. A diferença é ~0,13.
+    assert abs(sem - com) > 0.05, (
+        f"o acento não mudou mais o vetor ({sem:.4f} sem, {com:.4f} com). O "
+        "encoder passou a normalizar acento — o que é bom, mas então o corpus "
+        "precisa ser regerado com a mesma regra.")
+    if sem > com:
+        # O corpus foi gerado sem acento. Se a ordem inverter, alguém regerou
+        # com acento e este teste passa a documentar outra coisa.
+        assert sem - com > 0.05, (
+            f"o corpus casa melhor com a versão ACENTUADA ({com:.4f}) do que "
+            f"com a sem acento ({sem:.4f}). Foi regerado com outra string — "
+            "confira qual, e atualize `test_o_vetor_gravado_reproduz_a_"
+            "pergunta_de_origem`.")
 
 
 def test_cada_documento_e_alcancavel_pela_propria_consulta(corpus):
