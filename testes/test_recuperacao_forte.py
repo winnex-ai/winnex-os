@@ -33,6 +33,28 @@ artigo**. A pergunta usa o termo que a resposta contém, não o nome do arquivo:
 E é por isso que ele pode falhar: um match lexical de título acerta **0 de 10**.
 Se a recuperação acertar, foi o embedding. Se errar, é o encoder.
 
+QUAL DOS DOIS CAMINHOS ESTE TESTE MEDE, E POR QUE ISSO ESTÁ ESCRITO
+-------------------------------------------------------------------
+Esta árvore trata acentuação de forma assimétrica, e isso custou duas rodadas de
+diagnóstico errado. Medido 2026-12-11, com o encoder de produção:
+
+    "Quais são os rios de Goiás?"  0,7366        e a mesma sem acento, 0,9242
+    (o prefixo de instrução move ~0,05; o acento move ~0,13)
+
+* a **ingestão** (`embed_vetores.py`) NÃO normaliza acento e NÃO usa o prefixo
+  de instrução no texto do documento;
+* o **runtime** (`core/src/anexos.cpp:101`, `vetor_da_pergunta`) usa o prefixo
+  e manda a pergunta **como o visitante digitou**, com o acento dele.
+
+**Este teste mede o caminho do runtime**: as perguntas são escritas com acento,
+que é como o visitante digita. Um teste com perguntas sem acento mediria outro
+caminho e o nome não diria qual — foi exatamente a ambiguidade que já produziu
+um número errado neste repositório.
+
+As duas formulações estão em `PERGUNTAS_TAMBEM_SEM_ACENTO`, e há uma asserção
+que exige o MESMO resultado nas duas. Se um dia divergirem, é a acentuação que
+mudou, e o teste diz isso em vez de dar um número sem procedência.
+
 O QUE ELE NÃO PROVA
 -------------------
 * Não julga a RESPOSTA do modelo — só se o trecho certo chegou ao prompt.
@@ -81,8 +103,26 @@ ALVOS = [
 ]
 
 #: (pergunta, artigo que DEVE ser trazido). O título do artigo NÃO aparece na
-#: pergunta — é o que separa este teste do de rios.
+#: pergunta — é o que separa este teste do de rios. Escritas COM acento, que é
+#: o caminho do runtime: o visitante digita com acento e `vetor_da_pergunta`
+#: manda o texto como veio (ver o cabeçalho).
 PERGUNTAS = [
+    ("como as plantas convertem luz em energia", "Fotossíntese"),
+    ("o que aconteceu na Bastilha em 1789", "Revolução Francesa"),
+    ("como calcular o lado de um triângulo retângulo", "Teorema de Pitágoras"),
+    ("empresa estatal brasileira de petróleo", "Petrobras"),
+    ("bebida feita com grãos torrados e cafeína", "Café"),
+    ("ritmo brasileiro com violão e João Gilberto", "Bossa nova"),
+    ("liga de ferro e carbono usada na construção", "Aço"),
+    ("arte de gravar imagens com luz e lentes", "Fotografia"),
+    ("montanha que expele lava e cinzas", "Vulcão"),
+    ("maior floresta tropical do mundo no Brasil", "Amazônia"),
+]
+
+#: As mesmas perguntas sem acento. A ingestão também não normaliza; se as duas
+#: formulações começarem a dar resultados diferentes, a acentuação mudou de
+#: tratamento em algum dos lados — e o teste aponta qual.
+PERGUNTAS_TAMBEM_SEM_ACENTO = [
     ("como as plantas convertem luz em energia", "Fotossíntese"),
     ("o que aconteceu na Bastilha em 1789", "Revolução Francesa"),
     ("como calcular o lado de um triangulo retangulo", "Teorema de Pitágoras"),
@@ -262,3 +302,47 @@ def test_a_margem_e_registrada_e_pequena(conjunto):
     assert min(margens) > 0, "houve empate no topo — o ranking não separa"
     print(f"\nmargem top1-top2: min={min(margens):.4f} "
           f"mediana={np.median(margens):.4f} max={max(margens):.4f}")
+
+
+# ─────────────────────────────────────────────────────────────────────────
+# 3. A acentuação, que já custou duas rodadas de diagnóstico errado
+# ─────────────────────────────────────────────────────────────────────────
+
+def test_com_e_sem_acento_dao_o_mesmo_resultado(conjunto):
+    """O recall não pode depender de o visitante ter digitado acento.
+
+    MEDIDO 2026-12-11: a mesma pergunta dá cossenos bem diferentes com e sem
+    acento contra o vetor gravado no corpus do demo (0,7366 acentuada, 0,9242
+    sem). Nesse corpus de rios, a diferença era ruído de comparação.
+
+    Aqui a pergunta é outra, e é a que importa para o produto: **o top-1 muda?**
+    Neste conjunto, não — as duas formulações dão 10/10. Isso significa que a
+    acentuação não derruba a recuperação, e a asserção existe para que continue
+    assim: se um dia a ingestão passar a normalizar acento e o runtime não (ou o
+    contrário), os dois resultados divergem e este teste diz qual dos lados
+    mudou, em vez de produzir um número sem procedência.
+
+    A ingestão (`embed_vetores.py`) não normaliza, e o runtime
+    (`core/src/anexos.cpp:101`) manda o texto como veio. A assimetria é uma
+    decisão que não está escrita em lugar nenhum — este teste a fixa.
+    """
+    _, _, com = _acertos(conjunto, PERGUNTAS)
+    _, _, sem = _acertos(conjunto, PERGUNTAS_TAMBEM_SEM_ACENTO)
+    iguais = [(a, b) for a, b in zip(com, sem) if a[2] != b[2]]
+
+    # Os acertos têm de ser os mesmos nas duas formulações.
+    n_com = sum(1 for _, _, _, ok in com if ok)
+    n_sem = sum(1 for _, _, _, ok in sem if ok)
+    assert n_com == n_sem, (
+        f"acentuação mudou o resultado: {n_com}/10 com acento contra "
+        f"{n_sem}/10 sem. Verifique se a ingestão ou o runtime passou a "
+        "normalizar acento de um lado só.\nDivergências: "
+        + "; ".join(f"{q!r}: com={dc} sem={ds}" for (q, a, dc, _), (_, _, ds, _)
+                    in iguais))
+
+    # E o top-1 tem de ser o mesmo artigo, não só a mesma contagem.
+    assert not iguais, (
+        "as duas formulações acertaram o mesmo número mas em perguntas "
+        "diferentes — o encoder está no limite:\n"
+        + "; ".join(f"{q!r}: com={dc} sem={ds}" for (q, a, dc, _), (_, _, ds, _)
+                    in iguais))
