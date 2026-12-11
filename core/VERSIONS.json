@@ -7,8 +7,8 @@
 {
   "project_version": "0.1.0",
   "agent_loop": {
-    "version": "0.1.0+0c3de7cf",
-    "fingerprint": "0c3de7cf141c34669fafa07c0f207f2876efb77b387c5bb296eb852215a3e881",
+    "version": "0.1.0+7868ef0f",
+    "fingerprint": "7868ef0f06e77fec522152230312e6f2af48b713459962634d068d50decac008",
     "files": 18
   },
   "tools": {
