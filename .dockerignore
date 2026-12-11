@@ -84,3 +84,23 @@ core/dist/
 # Notes and scratch files that live beside the code.
 **/*.md~
 **/analises/
+
+# ── A PILHA É HORIZONTAL, E ISSO É UMA DECISÃO DE ESCOPO ───────────────────
+#
+# A pilha horizontal é o caminho que atende uma pergunta: o gateway recebe, o
+# winnex-code (o agente) monta, o sg-core (o motor) gera. As VERTICAIS são
+# conteúdo de domínio, não componente da pilha, e não entram na imagem: quem
+# quiser uma vertical monta um volume, o mesmo mecanismo que monta o modelo.
+nosso-direito-previdenciario/
+
+# ── O QUE ENCHE O CONTEXTO E NÃO MUDA UM BYTE DO BINÁRIO ──────────────────
+#
+# MEDIDO 2026-12-11: a árvore tem 6,2 GB e o código é menos de 1% disso.
+# Copiar 6 GB para compilar 2 MB custa dez minutos em cada build.
+#
+# `**/build/` acima já cobre os diretórios de build. O que falta são os
+# payloads de teste e o terceiro do OCR, que o sg-core não linka.
+**/*.wnxf
+**/*.safetensors
+**/*.gguf
+ocr/llama.cpp/

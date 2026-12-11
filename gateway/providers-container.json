@@ -1,0 +1,324 @@
+{
+  "_comment": [
+    "Providers in the same shape claude-code-router uses, so one file can be read",
+    "by both tools. The fields are the router's: name, type, api_base_url, models,",
+    "api_key.",
+    "",
+    "THREE FIELDS ARE THIS PROGRAM'S OWN, because the router has no use for them:",
+    "  anthropic_base_url  where the same provider speaks the Anthropic wire",
+    "                      format. This agent talks /v1/messages; the router's",
+    "                      api_base_url points at /chat/completions. The key is",
+    "                      the same and the URL is not.",
+    "  protocol            what this agent speaks to it. Only anthropic is",
+    "                      implemented.",
+    "  key_prefix          a hint for spotting a key against the wrong endpoint.",
+    "                      A convention, never a rule.",
+    "",
+    "A provider with an empty anthropic_base_url is listed and marked: choosing it",
+    "is refused with the reason, instead of configuring a key against a wire",
+    "format nothing here sends.",
+    "",
+    "PRICING is this program's own too: what the provider bills per million",
+    "tokens. Without it a session reports a confident US$ 0,0000 — worse than a",
+    "note, because it is believed. cache_write_per_million is 0 where the",
+    "provider does not bill cache writes separately (DeepSeek); Anthropic",
+    "charges 1.25x the input rate."
+  ],
+  "default": "sg-core",
+  "_default_reason": [
+    "O PADRAO E' O SG-CORE, A INFERENCIA NATIVA DENTRO DA ARVORE — e nao um",
+    "provedor externo.",
+    "",
+    "MEDIDO 2026-11-20: o padrao era `deepseek`. Como `providers.json` e' o que",
+    "o motor le DEPOIS que a credencial esta vazia, todo caminho que nao",
+    "enxergasse a credencial (um container, um `--settings` sem base_url, um",
+    "checkout novo) apontava para `api.deepseek.com` — o mesmo arquivo que",
+    "declara os modelos locais entregava a geracao a um provedor pago.",
+    "",
+    "O sg-core nao cobra nada, nao sai da maquina e e' o unico caminho cujo",
+    "servidor esta nesta arvore (`winnex-sg-core.service`, 10.100.0.1:30001).",
+    "Quem quiser outro provedor escolhe um explicitamente —",
+    "`winnex-code key --provider <id>` escreve o `base_url` na credencial, que",
+    "vence este padrao."
+  ],
+  "Providers": [
+    {
+      "name": "sg-core",
+      "display_name": "sg-core (nativo, dentro da arvore)",
+      "type": "anthropic",
+      "anthropic_base_url": "http://127.0.0.1:30001",
+      "protocol": "anthropic",
+      "models": [
+        "qwen3-4b"
+      ],
+      "model": "qwen3-4b",
+      "aceita_documento": false,
+      "pricing": {
+        "input_per_million": 0.0,
+        "output_per_million": 0.0,
+        "cache_read_per_million": 0.0,
+        "cache_write_per_million": 0.0
+      },
+      "model_pricing": {
+        "qwen3-4b": {
+          "input_per_million": 0.0,
+          "output_per_million": 0.0,
+          "cache_read_per_million": 0.0,
+          "cache_write_per_million": 0.0
+        }
+      },
+      "pricing_note": "native inference inside the tree: nothing is billed, so the honest price is zero. The model entry exists because without it every session printed 'no price for model qwen3-4b' and fell back to the provider block.",
+      "api_base_url": "http://127.0.0.1:30001",
+      "aceita_tools": false
+    },
+    {
+      "name": "deepseek",
+      "display_name": "DeepSeek",
+      "type": "openai",
+      "api_base_url": "https://api.deepseek.com/chat/completions",
+      "anthropic_base_url": "https://api.deepseek.com/anthropic",
+      "protocol": "anthropic",
+      "models": [
+        "deepseek-flash",
+        "deepseek-v4-pro"
+      ],
+      "api_key": "",
+      "key_prefix": "sk-",
+      "pricing": {
+        "input_per_million": 0.15,
+        "output_per_million": 0.6,
+        "cache_read_per_million": 0.003,
+        "cache_write_per_million": 0.0
+      },
+      "pricing_note": "OFF-PEAK rates from the DeepSeek table; peak is 2x (01:00-04:00 and 06:00-10:00 UTC, Mon-Fri)",
+      "model_pricing": {
+        "deepseek-flash": {
+          "input_per_million": 0.15,
+          "output_per_million": 0.6,
+          "cache_read_per_million": 0.003,
+          "cache_write_per_million": 0.0
+        },
+        "deepseek-v4-pro": {
+          "input_per_million": 0.66,
+          "output_per_million": 1.98,
+          "cache_read_per_million": 0.022,
+          "cache_write_per_million": 0.0
+        }
+      },
+      "aceita_documento": false
+    },
+    {
+      "name": "anthropic",
+      "display_name": "Anthropic (Claude)",
+      "type": "anthropic",
+      "api_base_url": "https://api.anthropic.com/v1/messages",
+      "anthropic_base_url": "https://api.anthropic.com",
+      "protocol": "anthropic",
+      "models": [
+        "claude-fable-5-2",
+        "claude-opus-5-5",
+        "claude-sonnet-5-5",
+        "claude-haiku-5-5"
+      ],
+      "api_key": "",
+      "key_prefix": "sk-ant-",
+      "pricing": {
+        "input_per_million": 0.1,
+        "output_per_million": 0.5,
+        "cache_read_per_million": 0.01,
+        "cache_write_per_million": 0.125
+      },
+      "model_pricing": {
+        "claude-fable-5-2": {
+          "input_per_million": 8.0,
+          "output_per_million": 40.0,
+          "cache_read_per_million": 0.2,
+          "cache_write_per_million": 10.0
+        },
+        "claude-opus-5-5": {
+          "input_per_million": 4.0,
+          "output_per_million": 20.0,
+          "cache_read_per_million": 0.2,
+          "cache_write_per_million": 5.0
+        },
+        "claude-sonnet-5-5": {
+          "input_per_million": 2.0,
+          "output_per_million": 10.0,
+          "cache_read_per_million": 0.1,
+          "cache_write_per_million": 2.5
+        },
+        "claude-haiku-5-5": {
+          "input_per_million": 0.1,
+          "output_per_million": 0.5,
+          "cache_read_per_million": 0.01,
+          "cache_write_per_million": 0.125
+        }
+      },
+      "pricing_note": "list prices 2026-11; haiku tier shown is the <=100K-token bracket (above it: 0,50 in / 2,50 out / 0,05 read / 0,625 write)"
+    },
+    {
+      "name": "moonshot",
+      "display_name": "Moonshot (Kimi)",
+      "type": "openai",
+      "api_base_url": "https://api.moonshot.cn/v1/chat/completions",
+      "anthropic_base_url": "https://api.moonshot.cn/anthropic",
+      "protocol": "anthropic",
+      "models": [
+        "kimi-k2"
+      ],
+      "api_key": "",
+      "key_prefix": "sk-",
+      "pricing": {
+        "input_per_million": 0.6,
+        "output_per_million": 2.5,
+        "cache_read_per_million": 0.15,
+        "cache_write_per_million": 0.0
+      }
+    },
+    {
+      "name": "zhipu",
+      "display_name": "Zhipu (GLM)",
+      "type": "openai",
+      "api_base_url": "https://open.bigmodel.cn/api/paas/v4/chat/completions",
+      "anthropic_base_url": "https://open.bigmodel.cn/api/anthropic",
+      "protocol": "anthropic",
+      "models": [
+        "glm-4.6"
+      ],
+      "api_key": "",
+      "key_prefix": "",
+      "pricing": {
+        "input_per_million": 0.6,
+        "output_per_million": 2.2,
+        "cache_read_per_million": 0.11,
+        "cache_write_per_million": 0.0
+      }
+    },
+    {
+      "name": "grok",
+      "display_name": "xAI (Grok)",
+      "type": "openai",
+      "api_base_url": "https://api.x.ai/v1/chat/completions",
+      "anthropic_base_url": "https://api.x.ai",
+      "protocol": "anthropic",
+      "models": [
+        "grok-4"
+      ],
+      "api_key": "",
+      "key_prefix": "xai-",
+      "pricing": {
+        "input_per_million": 3.0,
+        "output_per_million": 15.0,
+        "cache_read_per_million": 0.75,
+        "cache_write_per_million": 0.0
+      }
+    },
+    {
+      "name": "openrouter",
+      "display_name": "OpenRouter",
+      "type": "openai",
+      "api_base_url": "https://openrouter.ai/api/v1/chat/completions",
+      "anthropic_base_url": "https://openrouter.ai/api/v1",
+      "protocol": "anthropic",
+      "models": [],
+      "api_key": "",
+      "key_prefix": "sk-or-",
+      "pricing": {
+        "input_per_million": 0.0,
+        "output_per_million": 0.0,
+        "cache_read_per_million": 0.0,
+        "cache_write_per_million": 0.0
+      }
+    },
+    {
+      "name": "ollama",
+      "display_name": "Local (ollama)",
+      "type": "openai",
+      "api_base_url": "http://127.0.0.1:11434/v1/chat/completions",
+      "anthropic_base_url": "http://127.0.0.1:11434",
+      "protocol": "anthropic",
+      "models": [],
+      "api_key": "",
+      "key_prefix": "",
+      "pricing": {
+        "input_per_million": 0.0,
+        "output_per_million": 0.0,
+        "cache_read_per_million": 0.0,
+        "cache_write_per_million": 0.0
+      }
+    },
+    {
+      "name": "openai",
+      "display_name": "OpenAI",
+      "type": "openai",
+      "api_base_url": "https://api.openai.com/v1/chat/completions",
+      "anthropic_base_url": "",
+      "protocol": "openai",
+      "models": [
+        "gpt-5"
+      ],
+      "api_key": "",
+      "key_prefix": "sk-",
+      "pricing": {
+        "input_per_million": 1.25,
+        "output_per_million": 10.0,
+        "cache_read_per_million": 0.125,
+        "cache_write_per_million": 0.0
+      }
+    },
+    {
+      "name": "local-router",
+      "display_name": "Local router (any OpenAI/Anthropic proxy)",
+      "type": "openai",
+      "api_base_url": "http://host.docker.internal:3462/chat/completions",
+      "anthropic_base_url": "http://host.docker.internal:3462",
+      "protocol": "anthropic",
+      "models": [
+        "deepseek-flash",
+        "deepseek-v4-pro"
+      ],
+      "api_key": "",
+      "key_prefix": "",
+      "model_pricing": {
+        "deepseek-flash": {
+          "input_per_million": 0.15,
+          "output_per_million": 0.6,
+          "cache_read_per_million": 0.003,
+          "cache_write_per_million": 0.0
+        },
+        "deepseek-v4-pro": {
+          "input_per_million": 0.66,
+          "output_per_million": 1.98,
+          "cache_read_per_million": 0.022,
+          "cache_write_per_million": 0.0
+        },
+        "deepseek-chat": {
+          "input_per_million": 0.15,
+          "output_per_million": 0.6,
+          "cache_read_per_million": 0.003,
+          "cache_write_per_million": 0.0
+        },
+        "deepseek-reasoner": {
+          "input_per_million": 0.15,
+          "output_per_million": 0.6,
+          "cache_read_per_million": 0.003,
+          "cache_write_per_million": 0.0
+        }
+      },
+      "pricing": {
+        "input_per_million": 0.15,
+        "output_per_million": 0.6,
+        "cache_read_per_million": 0.003,
+        "cache_write_per_million": 0.0
+      },
+      "pricing_note": "off-peak DeepSeek rates; the router serves deepseek-chat via the V4.1-Flash model"
+    }
+  ],
+  "_container_note": [
+    "Esta copia existe para a IMAGEM DOCKER da pilha horizontal.",
+    "A unica diferenca em relacao a core/providers.json e' o endereco do",
+    "sg-core: `10.100.0.1` e' o IP do tunel WireGuard da maquina de origem,",
+    "que nao existe numa rede de compose. Aqui o nome do servico basta.",
+    "WNNEX_PROVIDERS aponta para este arquivo (ver o Dockerfile do gateway)."
+  ]
+}

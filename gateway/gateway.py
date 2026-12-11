@@ -15413,9 +15413,23 @@ async def responder_com_motor(pergunta: str, historico: list | None = None,
 
     async with _vagas_motor:
         inicio = time.monotonic()
+        # ── O `cwd` É O DA CONTA, NÃO UMA VARIÁVEL QUE PODE SER VAZIA ─────
+        #
+        # MEDIDO 2026-12-11, na primeira imagem Docker desta pilha: com
+        # `WINNEX_WORKSPACE` não definida (o padrão é ""), `cwd=""` faz o
+        # `asyncio.create_subprocess_exec` levantar `FileNotFoundError`, que a
+        # rota traduz em 503 "Serviço de IA indisponível" — a mesma resposta de
+        # "o modelo caiu", para um diretório ausente.
+        #
+        # As rotas que usam `gerar_eventos_motor` já faziam o certo
+        # (`workspace_da_conta(...)`); esta, que é a do `/v1/chat/completions`,
+        # ficou para trás. `workspace_da_conta` SEMPRE devolve um diretório
+        # existente — ela cria —, e o `or WINNEX_WORKSPACE` mantém o
+        # comportamento antigo para quem definiu a variável de propósito.
         processo = await asyncio.create_subprocess_exec(
             *argv,
-            cwd=WINNEX_WORKSPACE,
+            cwd=(workspace_da_conta(auth.papel_de(conta or ""), conta or "")
+                 or WINNEX_WORKSPACE),
             env=ambiente,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,

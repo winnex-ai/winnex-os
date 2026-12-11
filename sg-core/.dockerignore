@@ -1,0 +1,24 @@
+# O que é o contexto de build do sg-core, decidido num lugar só.
+#
+# MEDIDO 2026-12-11: a árvore do `sg-core` tem 4,0 GB, e 3,8 GB são `build/` —
+# com 2 GB de `.wnxf` de teste dentro. Mandar isso para o daemon a cada build
+# custa minutos e não muda um byte do binário.
+#
+# O binário do host também não pode entrar: ele carrega RUNPATH para
+# `/home/wnnx_user/...`, um caminho que não existe na imagem. O compilador
+# dentro do container produz o dele.
+
+build/
+*.wnxf
+*.safetensors
+*.o
+*.a
+
+# Histórico e artefatos de editor.
+.git/
+.gitignore
+__pycache__/
+*.pyc
+
+# O `TREE.md` é gitignored e local; não é fonte.
+TREE.md
