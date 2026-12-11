@@ -462,16 +462,17 @@ The test that counts is the one that **does not** use the local build cache:
 
 ```bash
 docker compose -f docker-compose.horizontal.yml down
-docker rmi winnexai/sg-core:v1 winnexai/gateway:v1 \
+docker rmi winnexai/sg-core:v2 winnexai/gateway:v2 \
            winnexai/sg-core:latest winnexai/gateway:latest
 docker compose -f docker-compose.horizontal.yml up -d   # pulls from Docker Hub
 ```
 
-That is how the §8 numbers were produced. The digests match what was pushed:
+The digests below were read back **from the Hub**, after deleting the local
+images — what follows is what a stranger downloads, not what this machine kept:
 
 ```
-winnexai/sg-core:v1   sha256:93bdc79c81bd...   (also :latest)
-winnexai/gateway:v1   sha256:c20f4ed30251...   (also :latest)
+winnexai/sg-core:v2   sha256:19bc5c85ad4a...   33.9 MB   (also :latest)
+winnexai/gateway:v2   sha256:6c52ae82065a...   79.5 MB   (also :latest)
 ```
 
 And what was measured by running, not by reading:
@@ -481,11 +482,23 @@ And what was measured by running, not by reading:
 | `/health` | 200, `engine_present: true` |
 | no token | 401 |
 | invalid token | 401 |
-| with token | 200, correct PT-BR, 2.0 s |
-| streaming | `data: {...}` token by token |
-| engine mode | `device` |
-| VRAM | 7,980 MiB |
-| card | RTX 5060 Ti, 16 GB |
+| with token, Qwen3-4B, `modo=stream` on the card | **200 in 266 s**, 88 tokens, coherent PT-BR |
+| with token, prompt above 3,072 tokens | **accepted** (v1 answered `400` in milliseconds) |
+| engine image, no `demo/` | `/opt/winnex-ai-os` has `core/`, `gateway/`, `config.example.json` — nothing else |
+| gateway image, no VPN state | `find / -name ts-state.json` → empty |
+| turning budget | `WINNEX_TIMEOUT_S=600` in the image, not the code default of 120 |
+
+### The 266 s is the CPU tax, not the engine
+
+The request above ran while the production stack held 10.5 GB of a 16.3 GB
+card, so the engine fell to `cpu` — `modo=cpu` in its log, and it says so
+instead of failing. Measured on that path, the prefill ran at 1.3 tok/s and a
+3,210-token prompt took **509 s**.
+
+With the card free the same request is seconds. `WINNEX_WEIGHT_MODE=stream`
+fits one layer in the 4.7 GB that were left, and that is how the 200 was
+produced. The image does not set it: `auto` is right when the model fits, and
+`stream` is a tuning choice, not a default.
 
 ---
 
