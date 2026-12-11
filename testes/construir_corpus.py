@@ -307,10 +307,41 @@ def main() -> int:
 
     shas, textos, dono, paginas = [], [], [], []
     for indice, (titulo, texto) in enumerate(escolhidos):
-        cabeca = f"{titulo}. {primeira_frase(texto)} "
+        # ── O CABEÇALHO NÃO PODE IR EM TODOS OS TRECHOS (medido 2026-12-11) ─
+        #
+        # O `men-nano` põe `titulo + primeira_frase` no INÍCIO DE CADA TRECHO,
+        # e a razão dele é boa: sem ela a definição do artigo se perde e a
+        # busca não acha "a capital é Paris". Apliquei igual — e o resultado
+        # foi o oposto do pretendido.
+        #
+        # MEDIDO nos dois trechos do mesmo artigo, com o encoder de produção:
+        #
+        #     sem cabeçalho:  cosseno 0,2247   <- são trechos diferentes
+        #     com cabeçalho:  cosseno 0,9294   <- parecem o mesmo trecho
+        #
+        # O cabeçalho tem 175 caracteres e o trecho 900, então ele é ~20% do
+        # texto e o encoder pesa a repetição. O efeito no corpus inteiro:
+        #
+        #     cosseno médio DENTRO do mesmo documento: 0,8272
+        #     (o corpus antigo, montado sem cabeçalho por trecho: 0,4465)
+        #
+        # E o sintoma que aparece na busca: os 6 melhores trechos para "o que
+        # é o rio Araguaia" eram SEIS TRECHOS DO MESMO ARTIGO, todos com a
+        # mesma abertura. O bloco que vai ao prompt fica com um documento só e
+        # o modelo nunca vê o resto da base — a diversidade que a recuperação
+        # existe para dar é zerada pelo cabeçalho.
+        #
+        # A definição continua disponível, mas UMA vez: no primeiro trecho do
+        # artigo, que é o que a busca traz quando a pergunta é sobre o artigo
+        # em si. É o mesmo motivo do `men-nano` sem o custo que ele tem.
+        # O título é o ENDEREÇO do documento no prompt — o motor distingue sha
+        # de nome pelo tamanho (64 hex = sha256, senão nome), e é por ele que o
+        # modelo cita a fonte. Ele continua indo para a lista de documentos;
+        # o que sai do corpo dos trechos é a REPETIÇÃO do cabeçalho, não o nome.
         shas.append(f"{titulo}.txt")
+        cabeca = f"{titulo}. {primeira_frase(texto)} "
         for n, parte in enumerate(cortar(texto)):
-            textos.append(cabeca + parte)
+            textos.append((cabeca if n == 0 else "") + parte)
             dono.append(indice)
             paginas.append(n)
 

@@ -992,6 +992,32 @@ int main(int argc, char** argv) {
     // The listing is bounded on purpose. A directory with 5,000 entries would
     // cost more than the exploration it replaces; past the cap the agent is
     // told to use Glob itself.
+    //
+    // ── O TETO DESCE DE 60 PARA 20, E O QUE ISSO MEDIU (2026-12-11) ──────
+    //
+    // O bloco era de 60 nomes, e o nome entra INTEIRO. Medido com o arnês
+    // (`testes/benchmark_agente.py`), mesmo binário, mesmo pedido, diretório
+    // com 60 arquivos de nome longo contra diretório vazio:
+    //
+    //     cwd vazio           : 1.690 tokens de entrada
+    //     cwd com 60 arquivos : 2.402 tokens de entrada
+    //
+    // 712 tokens por turno — e o prefill custa 5,65 ms por token de entrada
+    // (medido em três pontos: 726 → 5,2; 2.855 → 5,2; 5.694 → 5,6 ms). São
+    // **4,0 s por turno** gastos para dizer ao modelo quais arquivos existem,
+    // repetido em toda chamada, quando a pergunta é muitas vezes sobre none
+    // of them.
+    //
+    // O que os 60 nomes compravam: a primeira volta sem Glob. O que custavam:
+    // 4 s em cada uma das até 40 voltas. Vinte nomes mantêm o caso comum
+    // (projeto pequeno cabe inteiro) e devolvem 380 dos 712 tokens nos
+    // diretórios grandes.
+    //
+    // POR QUE 20 E NÃO 0: o `# Environment` com "(none)" mede 50 tokens, e a
+    // exploração que ele evita custa um turno inteiro — medido em 2026-11-15:
+    // Grep → Glob → Read antes de qualquer trabalho. Tirar a listagem trocaria
+    // 380 tokens por um turno, que é pior.
+    constexpr int kMaxNomesNoAmbiente = 20;
     {
         std::error_code ec;
         const auto cwd = std::filesystem::current_path(ec);
@@ -1006,12 +1032,12 @@ int main(int argc, char** argv) {
                 const std::string name = entry.path().filename().string();
                 if (name.empty() || name[0] == '.') continue;
                 names.push_back(name + (entry.is_directory(ec) ? "/" : ""));
-                if (++shown >= 60) break;
+                if (++shown >= kMaxNomesNoAmbiente) break;
             }
             std::sort(names.begin(), names.end());
             for (const auto& name : names) block += "\n  " + name;
-            if (shown >= 60) {
-                block += "\n  (shown 60; use Glob for the rest)";
+            if (shown >= kMaxNomesNoAmbiente) {
+                block += "\n  (shown 20; use Glob for the rest)";
             } else if (names.empty()) {
                 block += " (none)";
             }

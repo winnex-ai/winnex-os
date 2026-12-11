@@ -110,6 +110,65 @@ void test_render_is_grouped_by_scope() {
           "the widest scope is written first");
 }
 
+// ── O TETO DE CARACTERE DA MEMÓRIA (2026-12-11) ─────────────────────────
+//
+// POR QUE ESTE TESTE EXISTE: `relevant(prompt, 8)` limita a OITO notas, mas
+// nada limitava o tamanho de cada uma. Medido no arquivo real desta árvore
+// (129 notas): a maior tem 610 caracteres, a mediana 350, e as oito maiores
+// somam 4.854 caracteres — ~1.213 tokens. Com o prefill medido a 5,65 ms por
+// token de entrada, oito notas longas custam **6,9 s por turno**, em até 40
+// turnos. O custo é por TURNO: a memória é recalculada a cada chamada.
+//
+// O teto é por CARACTERE porque é o caractere que vira token, não a nota.
+void test_render_has_a_character_ceiling() {
+    section("render ceiling");
+
+    auto nota = [](std::size_t tamanho, const char* marca) {
+        winnex::MemoryEntry e;
+        e.tier = "source";
+        e.text = std::string(tamanho, 'x') + marca;
+        return e;
+    };
+
+    // (a) oito notas grandes: o render não pode passar do teto.
+    std::vector<winnex::MemoryEntry> grandes;
+    for (int i = 0; i < 8; ++i) grandes.push_back(nota(600, " grande"));
+    const std::string r1 = winnex::render_memory(grandes);
+    check(r1.size() <= 1600, "oito notas de 600 chars cabem no teto de 1600");
+    check(r1.size() > 200, "e o teto não zerou a memória");
+
+    // (b) uma nota ENORME sozinha: é truncada, e DIZ isso.
+    std::vector<winnex::MemoryEntry> enorme{nota(5000, "")};
+    const std::string r2 = winnex::render_memory(enorme);
+    check(r2.size() <= 1600, "uma nota de 5000 chars é truncada");
+    check(r2.find("(truncada)") != std::string::npos,
+          "e a nota truncada avisa que foi truncada");
+
+    // (c) O CASO QUE A PRIMEIRA VERSÃO ERRAVA: duas curtas e uma enorme.
+    //
+    // A primeira implementação contava quantas notas INTEIRAS cabiam e parava
+    // na que estourava — a enorme era DESCARTADA em vez de truncada. O teto
+    // existe para limitar o custo, não para escolher o que o modelo pode ler:
+    // a nota longa é justamente a que tem mais conteúdo.
+    std::vector<winnex::MemoryEntry> misto{nota(10, " curta"), nota(10, " curta"),
+                                           nota(3000, " enorme")};
+    const std::string r3 = winnex::render_memory(misto);
+    check(r3.size() <= 1600, "duas curtas + uma enorme cabem no teto");
+    check(r3.find("(truncada)") != std::string::npos,
+          "a enorme entra TRUNCADA, não descartada");
+
+    // (d) notas pequenas passam inteiras e sem o aviso.
+    std::vector<winnex::MemoryEntry> pequenas;
+    for (int i = 0; i < 3; ++i) pequenas.push_back(nota(20, " fato"));
+    const std::string r4 = winnex::render_memory(pequenas);
+    check(r4.find("(truncada)") == std::string::npos,
+          "notas que cabem inteiras não ganham o aviso de truncamento");
+    check(r4.find("fato") != std::string::npos, "e o texto delas está lá");
+
+    // (e) vazio continua vazio: um teto não pode INVENTAR memória.
+    check(winnex::render_memory({}).empty(), "lista vazia rende string vazia");
+}
+
 }  // namespace
 
 int main() {
@@ -124,6 +183,7 @@ int main() {
     test_entries_are_read_back_per_tier();
     test_recall_picks_the_right_tier();
     test_render_is_grouped_by_scope();
+    test_render_has_a_character_ceiling();
 
     fs::remove_all(sandbox);
     std::printf("\n%s\n", failures ? "FAILURES" : "ALL TESTS PASSED");

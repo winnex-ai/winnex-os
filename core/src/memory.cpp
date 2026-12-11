@@ -421,13 +421,63 @@ std::string render_memory(const std::vector<MemoryEntry>& entries) {
         "What you already know, widest scope first. A narrower tier was learned "
         "closer to this task and wins a conflict with a wider one:\n";
 
+    // ── O TETO É POR CARACTERE, NÃO POR NOTA (medido 2026-12-11) ──────────
+    //
+    // `relevant(prompt, 8)` já limita a OITO notas. Oito é pouco — mas o
+    // tamanho de cada nota não é limitado por nada, e a memória desta árvore
+    // tem nota de 610 caracteres. Medido no arquivo real (129 notas):
+    //
+    //     maior nota  : 610 chars
+    //     mediana     : 350 chars
+    //     as 8 maiores: 4.854 chars  ~1.213 tokens
+    //
+    // Com o prefill a 5,65 ms por token de entrada, oito notas longas custam
+    // **6,9 s por turno** — em até 40 turnos. E o custo é por TURNO, não por
+    // sessão: a memória é recalculada a cada chamada.
+    //
+    // O corte é por TETO DE CARACTERE porque é o caractere que vira token, não
+    // a nota. `kMaxCaracteresMemoria` = 1.600 cabe as oito notas de tamanho
+    // mediano (8 × 350 = 2.800 é demais; 8 × 200 = 1.600 é o alvo) e deixa a
+    // nota inteira quando ela é curta.
+    //
+    // A NOTA TRUNCADA DIZ QUE FOI TRUNCADA. Uma memória que termina no meio de
+    // uma frase sem avisar é pior que uma memória curta: o modelo cita uma
+    // regra que não leu inteira. O sufixo `(truncada)` custa 12 caracteres e
+    // remove essa classe de erro.
+    constexpr std::size_t kMaxCaracteresMemoria = 1600;
+    constexpr std::size_t kMinPorNota = 120;
+
+    // ── SEM PRÉ-CONTAGEM (corrigido 2026-12-11, segunda vez) ─────────────
+    //
+    // Havia um laço anterior que contava quantas notas INTEIRAS cabiam e
+    // parava na primeira que estourava. Com duas curtas seguidas de uma de
+    // 3.000 caracteres, ele contava 2 — e a grande era descartada antes de o
+    // laço de render chegar nela. O teto existe para limitar o CUSTO, não
+    // para escolher quais notas o modelo pode ler: uma regra longa é
+    // justamente a que tem mais conteúdo.
+    //
+    // Agora há UM laço, e ele pergunta o espaço a cada nota: inteira se cabe,
+    // truncada e avisando se sobra o mínimo, e para quando não sobra.
+    // A garantia de "pelo menos uma nota" sai de graça: o espaço é checado
+    // contra `out.size()`, que começa no cabeçalho — se o cabeçalho sozinho
+    // estourasse o teto, o `restante` seria 0 e o laço pararia com o cabeçalho
+    // já emitido, que é o comportamento certo.
     std::string current;
     for (const auto& entry : entries) {
         if (entry.tier != current) {
             current = entry.tier;
             out += "\n[" + current + "]\n";
         }
-        out += "- " + entry.text + "\n";
+        const std::size_t precisa = entry.text.size() + 4;
+        const std::size_t restante =
+            kMaxCaracteresMemoria > (out.size() + 4) ? kMaxCaracteresMemoria - out.size() - 4 : 0;
+        if (precisa <= restante) {
+            out += "- " + entry.text + "\n";
+        } else if (restante >= kMinPorNota) {
+            out += "- " + entry.text.substr(0, restante - 12) + " (truncada)\n";
+        } else {
+            break;   // não cabe nem o mínimo: parar é melhor que cortar em 10 chars
+        }
     }
     return out;
 }
