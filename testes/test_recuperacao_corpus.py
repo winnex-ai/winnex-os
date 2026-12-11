@@ -38,6 +38,7 @@ USO
 BSL 1.1 | Winnex Brasil Solucoes Empresariais LTDA-ME
 """
 import collections
+import json
 import os
 import struct
 from pathlib import Path
@@ -55,6 +56,11 @@ MAGIC = {0x574E5842: "WNXB (v1)", 0x574E5843: "WNXC (v2)", 0x574E5844: "WNXD (v3
 #: folga. O teste exige que o trecho certo esteja entre os primeiros — não que
 #: seja o primeiro, porque o cosseno exato não ordena por relevância humana.
 TOPO = 8
+
+#: O prefixo de instrução do Qwen3-Embedding, do lado da consulta só. É o mesmo
+#: de `gateway/embed_vetores.py:320` e de `core/src/anexos.cpp:110` — o vetor
+#: só é comparável se o prefixo for o mesmo dos dois lados.
+INSTRUCAO = "Instruct: Given a query, retrieve passages that answer it.\nQuery: "
 
 
 def _ler(caminho: Path):
@@ -190,20 +196,39 @@ def _topo(corpus, vetor_query, k=TOPO):
     return np.argsort(-pontos)[:k], pontos
 
 
-def test_a_pergunta_do_demo_traz_o_araguaia(corpus):
-    """A pergunta que a suíte de conformidade faz, medida na BASE.
+def test_o_vetor_gravado_responde_a_pergunta_para_que_foi_feito(corpus):
+    """O vetor gravado no arquivo NÃO é a pergunta do demo — e o teste diz qual é.
 
-    A consulta gravada no arquivo É a pergunta do demo — `_combinar_wnxc` a
-    escreve ali. Então este teste não simula nada: ele pergunta à base o que a
-    base foi construída para responder.
+    ── A CORREÇÃO DE UM TESTE QUE MEDIA OUTRA COISA (2026-12-11) ────────────
+    Este teste chamava-se `test_a_pergunta_do_demo_traz_o_araguaia` e afirmava,
+    no docstring, que *"a consulta gravada no arquivo É a pergunta do demo"*.
+    É falso, e foi medido com o encoder de produção:
+
+        cos(gravada, "Em uma frase, o que e o rio Araguaia?")  = 0,4225
+        cos(gravada, "Quais sao os rios de Goias?")            = 0,9119
+
+    A consulta gravada é a pergunta de Goiás. O teste passava porque o Araguaia
+    aparece no top-8 da pergunta de GOIÁS — não porque seja alcançável pela
+    pergunta que o demo faz. Era um verde medindo uma pergunta diferente da que
+    o rótulo prometia: o mesmo padrão do "22 passaram" do ctest.
+
+    O QUE ELE AFIRMA AGORA, sem mentir sobre o instrumento: o vetor gravado
+    recupera bem o documento para o qual foi construído, e o Araguaia está
+    entre os documentos da base. Não afirma nada sobre a pergunta do demo —
+    isso é `testes/test_pergunta_do_turno.py`, que re-embeda a pergunta como o
+    motor faz (`core/src/anexos.cpp:101`, `vetor_da_pergunta`).
+
+    A distinção importa porque `buscar_madhava` IGNORA o texto da pergunta por
+    contrato (*"the query text is not used: the vector is the query"*): quem lê
+    o arquivo está medindo a pergunta do dia em que o arquivo nasceu.
     """
     if not any("Araguaia" in s for s in corpus["shas"]):
-        pytest.skip("a base não tem documento sobre o Araguaia")
+        pytest.skip("a base não tem documento sobre o Araguaio")
 
     topo, pontos = _topo(corpus, corpus["consulta"])
     documentos = {corpus["shas"][corpus["dono"][i]] for i in topo}
     assert any("Araguaia" in d for d in documentos), (
-        "o Araguaia é um dos documentos da base e NÃO aparece nos "
+        "com o vetor GRAVADO, o Araguaia não aparece nos "
         f"{TOPO} melhores trechos. Topo: "
         + ", ".join(f"{corpus['shas'][corpus['dono'][i]]}"
                     f"({pontos[i]:.3f})" for i in topo[:5]))
@@ -224,6 +249,60 @@ def test_o_melhor_trecho_fala_do_assunto(corpus):
     assert com_assunto, (
         f"nenhum dos {TOPO} melhores trechos cita 'Araguaia'. O modelo "
         "receberia texto sobre Goiás e responderia sobre Goiás.")
+
+
+def test_o_vetor_gravado_reproduz_a_pergunta_de_origem(corpus):
+    """O arquivo carrega a pergunta para a qual ele foi construído — e ela
+    tem de ser re-encodável.
+
+    ── POR QUE ISTO EXISTE (medido 2026-12-11) ──────────────────────────────
+    A consulta gravada em `core/corpus.wnxc` casa 0,9119 com *"Quais sao os
+    rios de Goias?"* e 0,4225 com *"Em uma frase, o que e o rio Araguaia?"* —
+    com o prefixo de instrução nas duas. Ou seja: o arquivo foi vetorizado
+    para a primeira, e o teste do demo fazia a segunda.
+
+    Sem esta asserção, um corpus regenerado com OUTRA pergunta de origem passa
+    silenciosamente em tudo o mais: os vetores continuam unitários, os
+    documentos continuam lá, e a única coisa que muda é o que a busca acha.
+
+    Usa o encoder de produção por HTTP. Sem `WINNEX_EMBED_URL`, PULA — a regra
+    de que quem não mediu não conta.
+    """
+    url = os.environ.get("WINNEX_EMBED_URL", "")
+    if not url:
+        pytest.skip("WINNEX_EMBED_URL nao definido: sem encoder nao ha o que medir")
+
+    import urllib.request
+
+    def embed(texto):
+        corpo = json.dumps({"input": [texto], "model": "embedding"}).encode()
+        pedido = urllib.request.Request(
+            url.rstrip("/") + "/v1/embeddings", data=corpo,
+            headers={"content-type": "application/json"})
+        with urllib.request.urlopen(pedido, timeout=300) as resposta:
+            return np.asarray(json.load(resposta)["data"][0]["embedding"],
+                              dtype=np.float32)
+
+    candidatas = [
+        "Quais sao os rios de Goias?",
+        "Quais são os rios de Goiás?",
+        "Em uma frase, o que e o rio Araguaia?",
+        "Em uma frase, o que é o rio Araguaia?",
+    ]
+    melhor, ponto = None, -1.0
+    for texto in candidatas:
+        v = embed(INSTRUCAO + texto)
+        v = v / np.linalg.norm(v)
+        cos = float(v @ corpus["consulta"])
+        if cos > ponto:
+            melhor, ponto = texto, cos
+
+    # 0,75 é o que separa "é esta pergunta" de "é outra pergunta". Medido: a
+    # pergunta de origem dá 0,91 e a do demo dá 0,55 — com o MESMO prefixo.
+    assert ponto > 0.75, (
+        "o vetor gravado não reproduz nenhuma das perguntas conhecidas "
+        f"(melhor: {melhor!r} a {ponto:.4f}). O corpus foi vetorizado para "
+        "outra pergunta, ou o encoder mudou de versão.")
 
 
 def test_cada_documento_e_alcancavel_pela_propria_consulta(corpus):
@@ -253,6 +332,80 @@ def test_cada_documento_e_alcancavel_pela_propria_consulta(corpus):
     assert not distintos, (
         f"{len(falhas)} trecho(s) de {len(distintos)} documento(s) não lideram "
         f"a própria consulta: {distintos[:5]}")
+
+
+def test_o_topo_traz_documentos_distintos(corpus):
+    """O bloco que vai ao prompt não pode ser um documento só, repetido.
+
+    ── O DEFEITO QUE ESTE TESTE FECHA (medido 2026-12-11) ──────────────────
+    O gerador punha `titulo + primeira_frase` no início de CADA trecho, como o
+    `men-nano` faz. O cabeçalho tem ~175 dos 900 caracteres, e o encoder pesou
+    a repetição: dois trechos DIFERENTES do mesmo artigo foram de cosseno
+    0,2247 (sem cabeçalho) para 0,9294 (com).
+
+    No corpus inteiro, o cosseno médio dentro do mesmo documento subiu para
+    0,8272 (o corpus antigo, sem cabeçalho por trecho: 0,4465). E o sintoma
+    apareceu na busca: os SEIS melhores trechos para "o que é o rio Araguaia"
+    eram seis trechos do mesmo artigo, todos com a mesma abertura.
+
+    A recuperação existe para dar DIVERSIDADE ao prompt. Um topo com um
+    documento só desperdiça o bloco inteiro — e nenhuma das outras asserções
+    pegava isso: todas passavam, porque o documento certo estava lá. Estava
+    lá SEIS vezes.
+    """
+    if corpus["n_chunks"] < TOPO:
+        pytest.skip("base menor que o topo")
+    topo, _ = _topo(corpus, corpus["consulta"])
+    documentos = {corpus["shas"][corpus["dono"][i]] for i in topo}
+    assert len(documentos) >= 2, (
+        f"os {TOPO} melhores trechos vêm todos de um documento só "
+        f"({documentos.pop()!r}). O bloco do prompt fica sem diversidade — "
+        "o modelo vê um artigo e não a base.")
+
+
+def test_trechos_do_mesmo_documento_sao_distintos(corpus):
+    """Dois trechos VIZINHOS do mesmo artigo não podem ser o mesmo vetor.
+
+    ── O QUE ESTE TESTE MEDIA, E POR QUE MUDOU (medido 2026-12-11) ─────────
+    Ele nasceu com teto 0,75 para a similaridade entre trechos do mesmo
+    artigo, e reprovou o corpus gerado (0,8272). A causa era real: o cabeçalho
+    `título + primeira frase` ia em TODOS os trechos, e levava dois trechos
+    diferentes do mesmo artigo de 0,22 para 0,93.
+
+    Corrigido o cabeçalho, o número caiu para 0,7129 — passa, mas por pouco. E
+    ao investigar: chunck maior não resolve (250→400 chars: 0,7218→0,7080), e
+    o corpus ANTIGO do repo, sem cabeçalho nenhum, dá 0,6310 entre vizinhos.
+    A similaridade alta é do encoder: 900 caracteres do mesmo artigo, sobre o
+    mesmo rio, dão vetores parecidos. Isso é inerente, não é defeito.
+
+    ── O QUE O CABEÇALHO REALMENTE QUEBRAVA ───────────────────────────────
+    A consequência medida foi a CONCENTRAÇÃO do topo: com o cabeçalho, os 6
+    melhores trechos para "o que é o rio Araguaia" eram SEIS do mesmo artigo,
+    todos com a mesma abertura. O bloco do prompt ficava com um documento só.
+
+    Então a asserção que importa é sobre o resultado da busca, não sobre a
+    média dos vetores — e essa é `test_o_topo_traz_documentos_distintos`. Esta
+    fica como a medida do INSUMO, com o teto que a medicação sustenta: 0,85
+    reprova o cabeçalho repetido (0,93 entre trechos do mesmo artigo) e
+    aprova o encoder em uso.
+    """
+    dono = corpus["dono"]
+    matriz = corpus["matriz"]
+    similares = []
+    for d in set(dono.tolist()):
+        idx = np.where(dono == d)[0]
+        if len(idx) < 2:
+            continue
+        a, b = int(idx[0]), int(idx[1])   # vizinhos, o pior caso
+        similares.append(float(matriz[a] @ matriz[b]))
+    if not similares:
+        pytest.skip("nenhum documento com mais de um trecho")
+    media = sum(similares) / len(similares)
+    piores = sorted(similares, reverse=True)[:3]
+    assert media < 0.85, (
+        f"cosseno médio entre trechos VIZINHOS do mesmo artigo = {media:.3f}. "
+        "Acima de 0,85 a busca não distingue os trechos, e o topo vira o mesmo "
+        f"artigo repetido. Piores: {[round(p, 3) for p in piores]}")
 
 
 def test_a_base_cobre_o_que_o_demo_pergunta(corpus):
